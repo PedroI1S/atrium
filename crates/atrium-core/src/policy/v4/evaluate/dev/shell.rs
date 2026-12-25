@@ -665,8 +665,8 @@ pub(super) enum EnvRead {
 pub(super) struct LexCache {
     texts: HashMap<(String, u8), Rc<Lexed>>,
     env: EnvRead,
-    /// The line gives `HOME`, `PWD` or `SHELL` a value, or may.
-    names_set: bool,
+    /// The folder variables whose value the line leaves alone.
+    folders: Folders,
     /// An unknown variable was read at or before a command's name: the
     /// `Unset` reading may differ from the `Kept` one.
     env_vars: bool,
@@ -709,9 +709,11 @@ pub(super) fn lex(line: &str, m: &mut ComputeBudget) -> Lexed {
 pub(super) fn lex_as(line: &str, env: EnvRead, m: &mut ComputeBudget) -> (Lexed, bool) {
     let mut cache = LexCache {
         env,
-        names_set: env != EnvRead::AsBefore && sets_known_names(line, m),
         ..LexCache::default()
     };
+    if env != EnvRead::AsBefore {
+        cache.folders = known_folders(line, m);
+    }
     let l = lex_depth_uncached(line, 0, false, &mut cache, m);
     (l, cache.env_vars)
 }
@@ -2857,8 +2859,11 @@ const MAX_UNKNOWN_STARTS: usize = 24;
 const MAX_UNKNOWN_EMIT: usize = 32;
 /// The intermediate commands [`unwrap_steps`] keeps.
 pub(super) const MAX_STEPS: usize = 64;
-/// The wrappers (and substituted names) [`unwrap_reading_steps`] reads
-/// through, one behind the other.
+/// The wrappers that may be read more than one way, or that hold an `env`
+/// text or a substituted name, [`unwrap_reading_steps`] reads through. Any
+/// number of plain ones (`nohup nice -n 5 …`) is read: they cost their own
+/// length (issue 109, round 1; it was 12 of any kind, and the command behind
+/// one more was not read).
 const MAX_WRAPPERS: usize = 12;
 /// The options read both ways, all together, that every reading is made of.
 const MAX_CHOICES: u32 = 4;
@@ -3165,7 +3170,15 @@ fn unwrap_reading_steps(
     let mut a: Vec<String> = own_vec(argv, m);
     let mut unknown = false;
     let mut choices = 0u32;
+    // where what is left of `a` starts: the wrappers before it are read, and
+    // go at the end in one go, so a long row of them is not moved up for each
+    let mut at = 0usize;
+    // the wrappers passed, and those left that may be read more than one way
+    // or whose words change (a plain one costs its own length)
+    let mut passed = 0usize;
     let mut left = MAX_WRAPPERS;
+    // whether `a` from `at` on is no longer the end of `argv`
+    let mut changed = false;
     // The choices made before the first wrapper with an unknown option. The
     // caller reads that one from every word it may run
     // (`expand_unknown_env_cmd`), so what is left out behind it is noted
@@ -3175,7 +3188,7 @@ fn unwrap_reading_steps(
         if spent(m, 1) {
             break;
         }
-        let Some(first) = a.first() else { break };
+        let Some(first) = a.get(at) else { break };
         if left == 0 {
             // a wrapper is still in front: what it runs was not reached
             // (issue 109)
@@ -3184,7 +3197,6 @@ fn unwrap_reading_steps(
                     || (resolve.is_some() && has_command_substitution(first, m)));
             break;
         }
-        left -= 1;
         if let Some(d) = resolve
             && has_command_substitution(first, m)
             && let Some(name) = match cache.as_deref_mut() {
@@ -3192,15 +3204,21 @@ fn unwrap_reading_steps(
                 None => substituted_program_at(first, d, &mut local_cache, m),
             }
         {
-            a[0] = name;
+            left -= 1;
+            changed = true;
+            a[at] = name;
             continue;
         }
-        if let Some(st) = steps.as_deref_mut()
-            && st.takes(&a, m)
-        {
-            st.kept.push(own_vec(&a, m));
-        }
         let b = base(first, m).into_owned();
+        // (only an `env` step is read any further, so past the first ones
+        // the others take no room)
+        if let Some(st) = steps.as_deref_mut()
+            && (passed < MAX_WRAPPERS || b == "env")
+            && st.takes(&a[at..], m)
+        {
+            st.kept.push(own_vec(&a[at..], m));
+        }
+        passed += 1;
         if !unwraps(&b) {
             break;
         }
@@ -3212,7 +3230,7 @@ fn unwrap_reading_steps(
                      unk: &mut bool,
                      m: &mut ComputeBudget|
          -> usize {
-            let mut j = 1;
+            let mut j = at + 1;
             while j < a.len() {
                 if spent(m, 1) {
                     return a.len();
@@ -3233,20 +3251,27 @@ fn unwrap_reading_steps(
             (j + operands).min(a.len())
         };
         let mut step_unknown = false;
+        let mut spliced = false;
         let choices_here = choices;
-        let orig_a = (unknown_invs.is_some()
-            && (b == "env" || b == "arch" || wrapper_opts(&b).is_some())
-            && a[1..].iter().any(|w| is_option(w)))
-        .then(|| own_vec(&a, m));
-        let n = match b.as_str() {
+        // The words as they are now, for the wrapper that turns out to have
+        // an unknown option: `argv`'s own while no word has changed.
+        let words_before = a.len();
+        let orig_a = (changed && unknown_invs.is_some()).then(|| own_vec(&a[at..], m));
+        let copied = orig_a.is_some();
+        let orig = |m: &mut ComputeBudget| match orig_a {
+            Some(o) => o,
+            None => own_vec(argv.get(at..).unwrap_or_default(), m),
+        };
+        // the index of the command behind it, or `at` when it has none
+        let next = match b.as_str() {
             "{" | "}" | "!" | "do" | "then" | "else" | "elif" | "if" | "while" | "until"
-            | "coproc" => 1,
+            | "coproc" => at + 1,
             "time" | "nohup" | "builtin" | "command" | "setsid" | "unbuffer" | "caffeinate"
             | "sandbox-exec" | "exec" | "nice" | "ionice" | "stdbuf" | "xargs" | "busybox"
             | "toybox" => {
                 let o = wrapper_opts(&b).unwrap_or(NO_OPTS);
                 if matches!(b.as_str(), "busybox" | "toybox") {
-                    1
+                    at + 1
                 } else {
                     table(&mut a, &o, 0, &mut choices, &mut step_unknown, m)
                 }
@@ -3255,19 +3280,19 @@ fn unwrap_reading_steps(
                 let o = wrapper_opts(&b).unwrap_or(NO_OPTS);
                 // `chrt -p` / `taskset -p` act on a process: no command
                 if b != "timeout"
-                    && a[1..]
+                    && a[at + 1..]
                         .iter()
                         .take_while(|w| is_option(w))
                         .any(|w| !w.starts_with("--") && w.contains('p') || w == "--pid")
                 {
-                    0
+                    at
                 } else {
                     table(&mut a, &o, 1, &mut choices, &mut step_unknown, m)
                 }
             }
             "arch" => {
                 // `arch [-32|-64|-x86_64|-arm64|…] [-c] [-e VAR=v] [-d VAR] CMD`
-                let mut j = 1;
+                let mut j = at + 1;
                 while j < a.len() && is_option(&a[j]) {
                     if spent(m, 1) {
                         break;
@@ -3289,7 +3314,7 @@ fn unwrap_reading_steps(
                 // starts a shell (see `reads_stdin_as_script`).
                 let o = wrapper_opts(&b).unwrap_or(NO_OPTS);
                 let j = table(&mut a, &o, 0, &mut choices, &mut step_unknown, m);
-                if j + 1 < a.len() { j + 1 } else { 0 }
+                if j + 1 < a.len() { j + 1 } else { at }
             }
             "flock" | "script" => {
                 // `flock [opts] FILE COMMAND…` / `flock [opts] FILE -c 'string'`;
@@ -3300,7 +3325,7 @@ fn unwrap_reading_steps(
                 // command starts belongs to the command
                 // (`flock l git -c x=y push`, `script f sudo sh -c id`).
                 let o = wrapper_opts(&b).unwrap_or(NO_OPTS);
-                let mut j = 1;
+                let mut j = at + 1;
                 let mut file_seen = false;
                 let mut shell_string: Option<String> = None;
                 while j < a.len() {
@@ -3354,27 +3379,26 @@ fn unwrap_reading_steps(
                     }
                 }
                 if let Some(cmd) = shell_string {
-                    if step_unknown
-                        && let Some(orig) = orig_a
-                        && let Some(invs) = unknown_invs.as_deref_mut()
-                    {
+                    if step_unknown && let Some(invs) = unknown_invs.as_deref_mut() {
                         choices_before.get_or_insert(choices_here);
-                        let entry = (orig, false);
+                        let entry = (orig(m), false);
                         if !invs.contains(&entry) {
                             invs.push(entry);
                         }
                     }
                     a = vec!["sh".into(), "-c".into(), cmd];
+                    at = 0;
+                    changed = true;
                     unknown |= step_unknown;
                     continue;
                 }
-                if file_seen && j < a.len() { j } else { 0 }
+                if file_seen && j < a.len() { j } else { at }
             }
             "env" => {
                 let c = cache.as_deref_mut().unwrap_or(&mut local_cache);
                 let scan = scan_env(
                     &mut a,
-                    1,
+                    at + 1,
                     mask,
                     &mut choices,
                     &mut step_unknown,
@@ -3383,32 +3407,35 @@ fn unwrap_reading_steps(
                     m,
                 );
                 *unbounded |= scan.unbounded;
+                spliced = !scan.split_texts.is_empty();
                 scan.cmd_index.min(a.len())
             }
             _ => break,
         };
         unknown |= step_unknown;
-        if step_unknown
-            && let Some(orig) = orig_a
-            && let Some(invs) = unknown_invs.as_deref_mut()
-        {
+        if step_unknown && let Some(invs) = unknown_invs.as_deref_mut() {
             choices_before.get_or_insert(choices_here);
-            let entry = (orig, b == "env");
+            let entry = (orig(m), b == "env");
             if !invs.contains(&entry) {
                 invs.push(entry);
             }
         }
-        if n == 0 {
+        changed |= spliced || a.len() != words_before;
+        if step_unknown || spliced || copied || choices != choices_here {
+            left -= 1;
+        }
+        if next == at {
             break;
         }
-        if n >= a.len() {
-            a.clear();
+        at = next;
+        if at >= a.len() {
             break;
         }
-        if spent(m, a.len()) {
-            break;
-        }
-        a.drain(..n);
+    }
+    if at >= a.len() {
+        a.clear();
+    } else if at > 0 && !spent(m, a.len()) {
+        a.drain(..at);
     }
     // more ways to read them than the callers try (issue 109: noted only when
     // no option was unknown, though another wrapper's says nothing of these)
@@ -3495,25 +3522,70 @@ const VAR_AGAIN: char = '\u{FDD1}';
 const VAR_END: char = '\u{FDD2}';
 const VARS: [char; 2] = [VAR, VAR_AGAIN];
 
-/// Whether `line` may give `HOME`, `PWD` or `SHELL` a value: one of the
-/// names stands in it other than as `$NAME` or `${NAME}`, quotes and
-/// backslashes aside.
-fn sets_known_names(line: &str, m: &mut ComputeBudget) -> bool {
-    if spent(m, line.len().saturating_mul(4)) || spent_alloc(m, line.len()) {
-        return true;
+/// The variables that hold a folder (`FOLDERS`): whether each is known to.
+type Folders = [bool; 2];
+const FOLDERS: [&str; 2] = ["HOME", "PWD"];
+
+/// Which of [`FOLDERS`] keep their value in `line`, quotes and backslashes
+/// aside. One does not when its name stands there other than as `$NAME` or
+/// `${NAME}`. None does when a command that gives a variable a value builds
+/// its name (`export ${A}ME=…`, `read $N`).
+fn known_folders(line: &str, m: &mut ComputeBudget) -> Folders {
+    const NONE: Folders = [false; 2];
+    if spent(m, line.len().saturating_mul(8)) || spent_alloc(m, line.len().saturating_mul(3)) {
+        return NONE;
     }
-    let plain = line.replace(['\'', '"', '\\'], "");
-    ["HOME", "PWD", "SHELL"].iter().any(|name| {
-        plain.match_indices(name).any(|(at, _)| {
-            let before = &plain[..at];
-            !(before.ends_with('$') || before.ends_with("${"))
+    // (`\_` separates words in an `env` text)
+    let plain = line.replace("\\\n", "").replace("\\_", " ");
+    let plain = plain.replace(['\'', '"', '\\'], "");
+    let built = |w: &str| w.contains(['$', '`', '{']);
+    let mut names = false;
+    let mut last = "";
+    for command in plain.split([';', '&', '|', '\n']) {
+        for w in command.split([' ', '\t', '(', ')', '<', '>']) {
+            let sets = match w.split_once('=') {
+                // (`https://$H/?a=b` names no variable)
+                Some((name, _)) => built(name) && !name.contains('/'),
+                None => {
+                    (names || matches!(last, "-v" | "-u" | "--unset") || w.starts_with("-u"))
+                        && built(w)
+                }
+            };
+            if sets {
+                return NONE;
+            }
+            names |= matches!(
+                w,
+                "export"
+                    | "unset"
+                    | "declare"
+                    | "typeset"
+                    | "local"
+                    | "readonly"
+                    | "read"
+                    | "mapfile"
+                    | "readarray"
+                    | "getopts"
+            );
+            last = w;
+        }
+        names = false;
+    }
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    FOLDERS.map(|name| {
+        !plain.match_indices(name).any(|(at, _)| {
+            let (before, after) = (&plain[..at], &plain[at + name.len()..]);
+            !(before.ends_with('$')
+                || before.ends_with("${")
+                || before.ends_with(in_name)
+                || after.starts_with(in_name))
         })
     })
 }
 
 /// Splits a text as `env -S` does, reading more than either build where they
-/// differ or refuse it. Sources: `split_string` in GNU coreutils' `env.c`
-/// and `split_spaces` in FreeBSD's (and Apple's) `envopts.c`.
+/// differ or refuse it. Sources: `parse_split_string` in GNU coreutils'
+/// `env.c` and `split_spaces` in FreeBSD's (and Apple's) `envopts.c`.
 ///
 /// - Blanks separate words. `'…'` keeps all but `\'` and `\\`; `"…"` keeps
 ///   blanks. `""` is a word.
@@ -3522,11 +3594,12 @@ fn sets_known_names(line: &str, m: &mut ComputeBudget) -> bool {
 ///   are those characters, in the word. A `\` before a blank keeps it
 ///   (macOS; GNU refuses it). Before anything else it is dropped (both
 ///   refuse most of those).
-/// - `${NAME}` is the variable's value outside `'…'`, never split here. A
-///   known one stays as written, since `dev` reads it itself; any other is
-///   marked (`VAR`).
+/// - `${NAME}` is the variable's value outside `'…'`, never split here. One
+///   of `known` that starts a path (`${HOME}/x`) stays as written, since
+///   `dev` reads it itself; any other is marked (`VAR`), also `r${HOME}m`:
+///   it may be empty, or not set at all.
 /// - What both refuse (an open quote, a last `\`) is read up to its end.
-pub(super) fn split_env_text(text: &str, names_set: bool, m: &mut ComputeBudget) -> Vec<String> {
+pub(super) fn split_env_text(text: &str, known: Folders, m: &mut ComputeBudget) -> Vec<String> {
     let mut words: Vec<String> = vec![];
     // (the marks take twice the room of `${}`; a growing word is copied
     // once more)
@@ -3557,6 +3630,14 @@ pub(super) fn split_env_text(text: &str, names_set: bool, m: &mut ComputeBudget)
             _ if quote == Some(c) => quote = None,
             '\\' => {
                 let Some(e) = rest.chars().next() else { break };
+                if VARS.contains(&e) {
+                    // the value goes on with what the `\` starts: the arm
+                    // for the variable below marks it as split again
+                    if quote == Some('\'') {
+                        word.get_or_insert_default().push('\\');
+                    }
+                    continue;
+                }
                 rest = &rest[e.len_utf8()..];
                 let w = match (quote, e) {
                     (Some('\''), '\'' | '\\') => e,
@@ -3591,10 +3672,20 @@ pub(super) fn split_env_text(text: &str, names_set: bool, m: &mut ComputeBudget)
                     continue;
                 };
                 rest = after;
-                if matches!(name, "HOME" | "PWD" | "SHELL") && !names_set {
+                let path = match quote {
+                    Some(_) => after.strip_prefix('"').unwrap_or(after),
+                    None => after,
+                };
+                let folder = FOLDERS.iter().zip(known).any(|(f, k)| k && *f == name);
+                if folder && w.is_empty() && path.starts_with('/') {
                     w.push_str("${");
                     w.push_str(name);
                     w.push('}');
+                } else if name.contains(VARS) {
+                    // the name is made of another one's value
+                    w.push(VAR_AGAIN);
+                    w.extend(name.chars().filter(|c| !VARS.contains(c) && *c != VAR_END));
+                    w.push(VAR_END);
                 } else {
                     w.push(VAR);
                     w.push_str(name);
@@ -3662,6 +3753,26 @@ fn var_names_any(w: &str) -> bool {
         })
 }
 
+/// **Pedro's choice (issue 109).** Whether a line asks under Full Access when
+/// the command itself is a variable that `env -S` fills in (`env -S
+/// '${EDITOR} x.txt'`). `false` lets it through, as `dev` does with the
+/// shell's own `$EDITOR x.txt` (D-P003). Either way the line is also read
+/// without the variable, so `s${NOPE}udo id` and `${NOPE} sudo id` are
+/// denied, and one with the variable in the middle of the name still asks.
+const UNKNOWN_COMMAND_ASKS: bool = true;
+
+/// Whether `w`, in the place of a command's name, makes the line ask.
+fn unknown_command_asks(w: &str) -> bool {
+    w.contains(VAR_AGAIN) || (var_names_any(w) && (UNKNOWN_COMMAND_ASKS || !w.starts_with(VAR)))
+}
+
+/// Whether nothing is left of `w` when its variables are unset or empty.
+fn vanishes(w: &str) -> bool {
+    w.starts_with(VARS)
+        && w.split(VAR_END)
+            .all(|part| part.is_empty() || part.starts_with(VARS))
+}
+
 /// Whether [`read_env_argv`] may read a command of `units` otherwise than
 /// `dev` does: behind a word that is or may be `env`, a `-S` in any form, a
 /// `--`, or a word with a `=` after something else than a name (`a.b=1`, an
@@ -3699,9 +3810,14 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///   value. One no build knows may take the next word: from there on every
 ///   word is kept, and each `-S` split wherever it stands (`doubt`);
 /// - then a `-`, and every word with a `=`, whatever is before it (GNU and
-///   macOS), also after `--`. A `-S` after an assignment is read too, as
-///   `dev` does, though no build does;
-/// - then the command, which may be a wrapper or an `env` again.
+///   macOS), also after `--`: the first of these ends the options, so
+///   `--split-string=x` behind it is an assignment (`dev`'s own reading
+///   splits it, and stays). On macOS a lone `-` ends nothing, as measured
+///   (`env - -S 'echo a'`), so short options are read behind it, and one
+///   with a `=` in it as an assignment too (`doubt`);
+/// - then the command, which may be a wrapper or an `env` again. A wrapper's
+///   own options and operands are passed, never another command's words:
+///   `find_exec_units` reads an `-exec` once it knows where it ends.
 ///
 /// Each text is charged before it is split. One is shorter than the word it
 /// came from, and a text inside `n` others that still has something to
@@ -3710,10 +3826,13 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///
 /// **Variables.** An unknown one that may change the command is noted in
 /// `left_out`, so the line asks everywhere: in the place of an option or of
-/// the command's name, or split again by a later `-S`. In the value of an
-/// option it may only be there or not, and before a plain program name
-/// (`/opt/${V}/node`) only make the word an assignment: `EnvRead::Unset`
-/// reads those. After the command's name it is a word like the shell's `$X`.
+/// the command's name (`UNKNOWN_COMMAND_ASKS`), or split again by a later
+/// `-S`. In the value of an option it may only be there or not, and before a
+/// plain program name (`/opt/${V}/node`) only make the word an assignment:
+/// `EnvRead::Unset` reads those. Two readings tell all of them absent from
+/// all of them present, so at a second such word in one reading every word
+/// left may be the command (`doubt`). After the command's name it is a word
+/// like the shell's `$X`.
 fn read_env_argv(
     argv: &[String],
     depth: u8,
@@ -3747,7 +3866,11 @@ fn read_env_argv(
     let mut opaque = false;
     // the first word after a wrapper that `env` runs
     let mut wrapped: Option<usize> = None;
-    let mut behind_wrapper = false;
+    let mut numbers: Vec<usize> = vec![];
+    let mut folders = cache.folders;
+    // the words after a wrapper's own that may still be its: an option it
+    // doesn't know, or one that may take a value or not, came before
+    let mut maybe_its = 0usize;
     while let Some(w) = todo.pop() {
         let name = if has_command_substitution(&w, m) {
             substituted_program_at(&w, depth, cache, m)
@@ -3758,17 +3881,24 @@ fn read_env_argv(
         if grow(&mut out, m) {
             return None;
         }
+        // (an unset variable leaves no word)
+        let gone = vanishes(&w);
         out.push(w);
         if b == "env" {
             any_env = true;
-            behind_wrapper = false;
-            opaque |= read_env_options(&mut todo, &mut out, unset, cache, m);
+            maybe_its = 0;
+            opaque |= read_env_options(&mut todo, &mut out, unset, &mut folders, cache, m);
         } else if unwraps(&b) {
-            behind_wrapper = true;
             if any_env && wrapped.is_none() {
                 wrapped = Some(out.len());
             }
-        } else if !behind_wrapper {
+            match pass_wrapper(&b, &mut todo, &mut out, &mut numbers, m) {
+                Some(n) => maybe_its = n,
+                None => break,
+            }
+        } else if maybe_its > 0 && b != "find" {
+            maybe_its -= 1;
+        } else if !gone {
             break;
         }
         if m.is_exhausted() {
@@ -3781,46 +3911,99 @@ fn read_env_argv(
     if spent(m, todo.len()) || spent_alloc(m, todo.len() * std::mem::size_of::<String>()) {
         return None;
     }
+    let read_to = out.len().saturating_sub(1);
     out.extend(todo.into_iter().rev());
     // a variable among the words of a wrapper that `env` runs
-    // (its index, whether it may name any program, whether it is split again)
-    let vars: Vec<(usize, bool, bool)> = match wrapped {
-        Some(from)
-            if !unset
-                && !spent(m, strings_bytes(&out).saturating_mul(2))
-                && !spent_alloc(m, out.len().saturating_mul(16)) =>
-        {
-            out.iter()
-                .enumerate()
-                .skip(from)
-                .filter(|(_, w)| w.contains(VARS))
-                .map(|(k, w)| (k, var_names_any(w), w.contains(VAR_AGAIN)))
-                .collect()
+    let wrapped = wrapped.filter(|&from| {
+        !spent(m, strings_bytes(&out).saturating_mul(4))
+            && out.iter().skip(from).any(|w| w.contains(VARS))
+    });
+    let Some(from) = wrapped else {
+        let words = out.into_iter().map(|w| show_vars(w, false, m)).collect();
+        if opaque {
+            note_left_out(left_out, vec!["env".into(), "${}".into()], piped, m);
         }
-        _ => vec![],
+        return Some(words);
     };
-    let words: Vec<String> = out.into_iter().map(|w| show_vars(w, false, m)).collect();
-    if !vars.is_empty() {
-        // the words before the command the wrappers run, as `dev` reads them
-        let (eff, unknown) = unwrap_checked_at(&words, depth, cache, m);
-        let command = words.len().saturating_sub(eff.len());
-        if spent(m, strings_bytes(&eff)) {
-            return None;
+    cache.env_vars = true;
+    if unset {
+        // without the variables: those that are whole words of the wrappers'
+        // are gone, and the command's name is what is left of it
+        let mut kept: Vec<String> = Vec::new();
+        let mut own_words = true;
+        for (k, w) in out.into_iter().enumerate() {
+            if grow(&mut kept, m) {
+                return None;
+            }
+            // (as far as the reading above went)
+            own_words &= k < from || k <= read_to;
+            if k < from || !own_words {
+                kept.push(show_vars(w, false, m));
+            } else if !vanishes(&w) {
+                kept.push(show_vars(w, true, m));
+            }
         }
-        let may_hide = |&(k, any, again): &(usize, bool, bool)| {
-            (k == command && any) || (k < command && again)
+        if opaque {
+            note_left_out(left_out, vec!["env".into(), "${}".into()], piped, m);
+        }
+        return Some(kept);
+    }
+    if spent_alloc(m, strings_bytes(&out)) {
+        return None;
+    }
+    let words: Vec<String> = out.iter().map(|w| show_vars(own(w, m), false, m)).collect();
+    // the words before the command the wrappers run, as `dev` reads them
+    let (eff, unknown) = unwrap_checked_at(&words, depth, cache, m);
+    let command = words.len().saturating_sub(eff.len());
+    if spent(m, strings_bytes(&eff)) {
+        return None;
+    }
+    let before = || (from..command).filter(|&k| out[k].contains(VARS));
+    let split_again = before().any(|k| out[k].contains(VAR_AGAIN));
+    let unknown_name = out.get(command).is_some_and(|w| unknown_command_asks(w));
+    if unknown || split_again || unknown_name || !words.ends_with(&eff) {
+        opaque = true;
+    }
+    // One that may be there or not, or be an option that takes the next
+    // word: any word after it may be the command, so they are all looked at.
+    // (Not one with something before it: `5${T}` is always one word.)
+    let mut moves = before()
+        .filter(|&k| out[k].starts_with(VAR) || (is_option(&out[k]) && !out[k].contains('=')));
+    if let Some(first) = moves.next() {
+        // A wrapper's number, and what follows is none: without the variable
+        // the wrapper stops at it (`timeout ${T} make`, `nice -n ${N} make`)
+        let number = |w: Option<&String>| {
+            w.is_some_and(|w| {
+                let w = w.trim_start_matches([' ', '\t', '+']).to_ascii_lowercase();
+                w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | '$'))
+                    || w.starts_with("inf")
+                    || w.starts_with("nan")
+            })
         };
-        if unknown || !words.ends_with(&eff) || vars.iter().any(may_hide) {
-            opaque = true;
-        } else if vars.iter().any(|&(k, ..)| k < command) {
-            // it may be there or not, or take the next word: any word after
-            // it may be the command, so they are all looked at
-            let rest = words.iter().enumerate().skip(wrapped.unwrap_or(0));
+        let fixed = moves.next().is_none()
+            && numbers.contains(&first)
+            && !number(words.get(first + 1))
+            && !number(words.get(first + 2));
+        if !fixed {
+            // a number is no program: the words have moved, and the variable
+            // behind it is the command
+            opaque |= number(words.get(command))
+                && out[command..].iter().any(|w| unknown_command_asks(w));
             let mut entry = vec!["env".to_string()];
-            for (k, w) in rest {
-                // (both are in the words' order)
-                if vars.binary_search_by_key(&k, |v| v.0).is_err() && !grow(&mut entry, m) {
-                    entry.push(own(w, m));
+            for (k, w) in words.iter().enumerate().skip(from) {
+                if k < command && out[k].contains(VARS) {
+                    continue;
+                }
+                if grow(&mut entry, m) {
+                    return None;
+                }
+                // (an argument that is only a variable is like the shell's `$X`)
+                let w = match out[k].contains(VARS) {
+                    true => show_vars(own(&out[k], m), true, m),
+                    false => own(w, m),
+                };
+                if !w.is_empty() {
+                    entry.push(w);
                 }
             }
             note_left_out(left_out, entry, piped, m);
@@ -3830,6 +4013,139 @@ fn read_env_argv(
         note_left_out(left_out, vec!["env".into(), "${}".into()], piped, m);
     }
     Some(words)
+}
+
+/// Moves the options and operands of the wrapper `b` from `todo` to `out`,
+/// for [`read_env_argv`]. How many words behind them may still be the
+/// wrapper's, or `None` when no command follows (`flock l -c '…'`, `taskset
+/// -p 1`). `numbers`: where in `out` a number of the wrapper's stands.
+fn pass_wrapper(
+    b: &str,
+    todo: &mut Vec<String>,
+    out: &mut Vec<String>,
+    numbers: &mut Vec<usize>,
+    m: &mut ComputeBudget,
+) -> Option<usize> {
+    let o = match b {
+        "busybox" | "toybox" => return Some(0),
+        "arch" => NO_OPTS,
+        // (a reserved word has no options)
+        _ => match wrapper_opts(b) {
+            Some(o) => o,
+            None => return Some(0),
+        },
+    };
+    let mut operand = matches!(
+        b,
+        "timeout" | "chrt" | "taskset" | "chroot" | "flock" | "script"
+    );
+    let mut maybe = 0usize;
+    macro_rules! pass {
+        () => {
+            if let Some(w) = todo.pop()
+                && push_grown(out, w, m)
+            {
+                return None;
+            }
+        };
+    }
+    loop {
+        let Some(w) = todo.last() else {
+            return Some(maybe);
+        };
+        if spent(m, w.len().saturating_mul(2)) {
+            return None;
+        }
+        let ends = w == "--";
+        if ends {
+            pass!();
+        }
+        if ends || !is_option(w_of(todo)) {
+            let runs = base(w_of(todo), m);
+            let runs = runs == "find" || unwraps(&runs);
+            // (`script CMD…`: read from FILE on too, as `dev` does)
+            if runs && (maybe > 0 || b == "script") {
+                return Some(maybe + usize::from(operand));
+            }
+            if !operand {
+                // an option's value, when more options follow it
+                let more = todo.len() > 1 && is_option(&todo[todo.len() - 2]);
+                if maybe == 0 || runs || ends || !more {
+                    return Some(maybe);
+                }
+                maybe -= 1;
+                pass!();
+                continue;
+            }
+            operand = false;
+            maybe += usize::from(vanishes(w_of(todo)));
+            if b == "timeout" && !grow(numbers, m) {
+                numbers.push(out.len());
+            }
+            pass!();
+            // `flock` and `script` may have options behind FILE too
+            if ends || !matches!(b, "flock" | "script") {
+                return Some(maybe);
+            }
+            continue;
+        }
+        let w = w_of(todo);
+        if matches!(b, "chrt" | "taskset")
+            && ((!w.starts_with("--") && w.contains('p')) || w == "--pid")
+        {
+            return None;
+        }
+        let next = todo.len().checked_sub(2).map(|k| todo[k].as_str());
+        let read = if b == "arch" {
+            match w {
+                "-arch" | "-e" | "-d" => Opt::Words(2),
+                "-c" | "-h" | "-32" | "-64" | "-x86_64" | "-arm64" | "-arm64e" | "-i386"
+                | "-x86_64h" => Opt::Words(1),
+                _ => Opt::Unknown,
+            }
+        } else {
+            let shell_c = matches!(b, "flock" | "script");
+            let mut pair = vec![own(w, m)];
+            pair.extend(next.map(|n| own(n, m)));
+            read_opt(&pair, 0, &o, shell_c, m)
+        };
+        // where the option's own letters end
+        let before = w.split(VARS).next().unwrap_or("");
+        let number = match b {
+            "nice" => true,
+            "xargs" => !w.starts_with("--") && before.ends_with(['n', 'P', 'L', 's']),
+            _ => false,
+        };
+        let filled = w.contains(VARS) && !before.contains('=');
+        let no_value = w.contains('=');
+        match read {
+            Opt::Shell(_) => return None,
+            Opt::Words(n) => {
+                if number && !grow(numbers, m) {
+                    numbers.push(out.len() + n - 1);
+                }
+                maybe += usize::from(filled || (n > 1 && next.is_some_and(vanishes)));
+                pass!();
+                if n > 1 {
+                    pass!();
+                }
+            }
+            // the rest of it is the operand, or the next word is
+            Opt::Split(_) => {
+                maybe += usize::from(std::mem::take(&mut operand));
+                pass!();
+            }
+            Opt::Unknown | Opt::Either => {
+                maybe += usize::from(!no_value && next.is_some_and(|n| !is_option(n)));
+                pass!();
+            }
+        }
+    }
+}
+
+/// The next word of [`read_env_argv`]'s `todo`; none is an empty one.
+fn w_of(todo: &[String]) -> &str {
+    todo.last().map_or("", String::as_str)
 }
 
 /// Adds the words to `left_out`, once.
@@ -3879,17 +4195,31 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
 /// them off `todo` (its next word last), and leaves the command there. What
 /// `dev` needs of them goes to `out` as it reads them: the options but its
 /// flags, and the assignments under a plain name. Whether an unknown
-/// variable may change the command.
+/// variable may change the command. `folders`: those it still knows; an
+/// `env -i` leaves none, also for the commands behind it.
 fn read_env_options(
     todo: &mut Vec<String>,
     out: &mut Vec<String>,
     unset: bool,
+    folders: &mut Folders,
     cache: &mut LexCache,
     m: &mut ComputeBudget,
 ) -> bool {
     let mut opaque = false;
     let mut ended = false;
+    let mut assigned = false;
+    // behind a lone `-`: only macOS reads options there
+    let mut dashed = false;
     let mut doubt = false;
+    // a word that may be there or not, or be the command or an assignment,
+    // was read as this reading takes it (`EnvRead`)
+    let mut moved = false;
+    // `doubt` comes from such words, not from an unknown option
+    let mut by_moves = false;
+    // The words that no text gave, and whether an `-exec` is among those
+    // kept in doubt: its end is one of them too, never a text's `;` or `+`.
+    let mut outer = todo.len();
+    let mut exec = false;
     // the next word is a text that was split into itself
     let mut as_split = false;
     macro_rules! emit {
@@ -3901,12 +4231,30 @@ fn read_env_options(
             out.push(w);
         }};
     }
+    // every word from here on may be the command
+    macro_rules! doubt {
+        () => {
+            if !std::mem::replace(&mut doubt, true) {
+                emit!("-Z".to_string());
+            }
+        };
+    }
+    // one more word that may be read two ways: from the second on, the two
+    // readings don't tell them apart (issue 109, round 1)
+    macro_rules! moves {
+        () => {
+            if std::mem::replace(&mut moved, true) {
+                by_moves |= !doubt;
+                doubt!();
+            }
+        };
+    }
     // the next word, as an option's value: an unset variable alone is none
     macro_rules! value {
         () => {
             loop {
                 let Some(v) = todo.pop() else { break None };
-                if spent(m, v.len()) {
+                if spent(m, v.len().saturating_mul(2)) {
                     break None;
                 }
                 if !v.contains(VARS) {
@@ -3914,6 +4262,14 @@ fn read_env_options(
                 }
                 cache.env_vars = true;
                 opaque |= v.contains(VAR_AGAIN);
+                if vanishes(&v) {
+                    // with the first one gone, this one may be the command
+                    opaque |= moved && unknown_command_asks(&v);
+                    moves!();
+                    if unset && doubt {
+                        break None;
+                    }
+                }
                 if !unset {
                     break Some(v);
                 }
@@ -3927,7 +4283,7 @@ fn read_env_options(
     macro_rules! split {
         ($text:expr) => {{
             let text: String = $text;
-            let words = split_env_text(&text, cache.names_set, m);
+            let words = split_env_text(&text, *folders, m);
             as_split = matches!(&words[..], [one] if *one == text);
             for w in words.into_iter().rev() {
                 if push_grown(todo, w, m) {
@@ -3936,16 +4292,21 @@ fn read_env_options(
             }
         }};
     }
-    while let Some(mut w) = todo.pop() {
-        if spent(m, w.len().saturating_mul(2)) {
+    while !todo.is_empty() {
+        let outside = todo.len() <= outer;
+        let Some(mut w) = todo.pop() else { break };
+        outer = outer.min(todo.len());
+        if spent(m, w.len().saturating_mul(3)) {
             return opaque;
         }
         if std::mem::take(&mut as_split) && !ended {
             let (at, unknown) = glued_splits(&w, doubt);
+            if w[..at].contains('i') {
+                *folders = Folders::default();
+            }
             w.drain(..at);
             if unknown {
-                doubt = true;
-                emit!("-Z".to_string());
+                doubt!();
             }
         }
         if w.contains(VARS) {
@@ -3953,29 +4314,63 @@ fn read_env_options(
             // where the variable stands, and what is surely before it
             let before = w.split(VARS).next().unwrap_or("");
             let option = !ended && before.starts_with('-');
-            let plain = if option {
-                match before.strip_prefix("--") {
-                    // (`--unset=${X}`; any other name is doubted below)
-                    Some(long) => long.contains('='),
-                    None => before.contains(['u', 'C', 'P', 'a', 'S', 'L', 'U']),
-                }
-            } else {
-                before.contains('=') || !var_names_any(&w)
+            let assigns = !option && before.contains('=');
+            let long = before.starts_with("--");
+            let value = match before.strip_prefix("--") {
+                // (`--unset=${X}`; any other name is doubted below)
+                Some(long) => long.contains('='),
+                None => before.contains(['u', 'C', 'P', 'a', 'S', 'L', 'U']),
             };
-            opaque |= !plain || w.contains(VAR_AGAIN);
-            if unset {
-                // `/opt/${V}/node`: an assignment when the value has a `=`
-                if !option && !before.contains('=') && plain {
-                    continue;
+            opaque |= w.contains(VAR_AGAIN) || (option && !value);
+            if doubt {
+                // behind an option no build knows it may be the command, or
+                // an option; behind other variables it is a word like them
+                opaque |= !by_moves && !option && !assigns && unknown_command_asks(&w);
+            } else if option {
+                // `-u${X}`: the next word is its value when `X` is unset
+                if !long && vanishes(&w[before.len()..]) {
+                    moves!();
                 }
-                w = show_vars(w, true, m);
-                if w.is_empty() {
-                    continue;
+            } else if !assigns {
+                // In the place of the command. The `Kept` reading has it
+                // there; without a word before it, so has the `Unset` one.
+                opaque |= !unset && unknown_command_asks(&w);
+                if unset {
+                    let path = !var_names_any(&w);
+                    let gone = vanishes(&w);
+                    if path || gone || moved {
+                        moves!();
+                    }
+                    // `/opt/${V}/node`: an assignment when `V` has a `=`
+                    if (path || gone) && !doubt {
+                        continue;
+                    }
+                } else if moved {
+                    moves!();
                 }
             }
         }
-        if w == "-" && !doubt {
+        if w.contains(VARS) && unset {
+            w = show_vars(w, true, m);
+            if w.is_empty() {
+                continue;
+            }
+        }
+        if doubt && !outside && exec && (w == ";" || w == "+") {
+            w = "_".to_string();
+        }
+        exec |= doubt && outside && matches!(&*w, "-exec" | "-execdir" | "-ok" | "-okdir");
+        if w == "-" && !doubt && !assigned {
+            *folders = Folders::default();
+            dashed = true;
             continue;
+        }
+        if dashed && !ended && !doubt && w.contains('=') {
+            if w.starts_with("--") {
+                ended = true;
+            } else if w.starts_with('-') {
+                doubt!();
+            }
         }
         if !ended && w == "--" {
             if doubt {
@@ -4009,7 +4404,11 @@ fn read_env_options(
                 | ("--block-signal" | "--default-signal" | "--ignore-signal", _) => {
                     emit!(full.unwrap_or_default());
                 }
-                (n, None) if !n.is_empty() => {}
+                (n, None) if !n.is_empty() => {
+                    if n == "--ignore-environment" {
+                        *folders = Folders::default();
+                    }
+                }
                 _ => {
                     doubt = true;
                     emit!(w);
@@ -4019,7 +4418,13 @@ fn read_env_options(
         }
         if doubt && is_option(&w) {
             // an option of `env`'s or of the command
-            match w.split_once('S') {
+            let text_at = w
+                .find(|c| c == 'S' || VARS.contains(&c))
+                .filter(|at| w[*at..].starts_with('S'));
+            if w[..text_at.unwrap_or(w.len())].contains('i') {
+                *folders = Folders::default();
+            }
+            match text_at.map(|at| (&w[..at], &w[at + 1..])) {
                 Some((before, text)) => {
                     let text = if text.is_empty() {
                         value!()
@@ -4043,7 +4448,8 @@ fn read_env_options(
             while let Some(c) = w[k..].chars().next() {
                 k += c.len_utf8();
                 match c {
-                    'i' | '0' | 'v' => {}
+                    'i' => *folders = Folders::default(),
+                    '0' | 'v' => {}
                     'S' => {
                         let text = if k < w.len() {
                             Some(own(&w[k..], m))
@@ -4076,12 +4482,16 @@ fn read_env_options(
                 }
             }
             if unknown {
-                doubt = true;
-                emit!("-Z".to_string());
+                doubt!();
             }
             continue;
         }
         if let Some((name, val)) = w.split_once('=') {
+            // (in doubt it may be another command's word)
+            if !doubt {
+                ended = true;
+                assigned = true;
+            }
             if is_name(name) {
                 emit!(w);
             } else if !doubt {

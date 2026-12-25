@@ -37,7 +37,7 @@ use atrium_protocol::agent::ToolKind;
 use crate::policy::limits::HARD_DENY_RESERVE;
 use crate::policy::model::{
     BestEffortRedirectKind, BestEffortUnit, ComputeBudget, ExhaustReason, Exhausted, Hit, HitMatch,
-    HitSource, PartId, PartOutcome, PartResult, ProtectedSet, UnreadReason,
+    HitSource, PartId, PartOutcome, PartResult, ProtectedSet, Target, UnreadReason,
 };
 use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
@@ -378,12 +378,62 @@ pub(super) fn check_command_noting_cd(
         &mut checked,
         &mut texts,
     )?;
+    // The user's rules are matched after this pass, on what it leaves, so
+    // the second reading has a budget of its own: a Deny rule's answer is
+    // never lost to it (issue 109, round 1).
+    let bytes = texts.iter().fold(0usize, |n, l| n.saturating_add(l.len()));
+    let mut second = budget_beside_the_rules(&texts, bytes, m);
+    let (units_given, alloc_given) = (second.remaining_units(), second.remaining_alloc_bytes());
+    // (its words were counted for that)
+    let mut read = second.charge(bytes as u64);
     for (line, a) in texts.into_iter().zip(checked) {
-        if shell::env_reads_more(&a.units, m) {
-            check_env_texts(line, &start, &facts, &s, m, out, changes_dir.as_deref_mut())?;
+        if read.is_ok() && shell::env_reads_more(&a.units, &mut second) {
+            let cd = changes_dir.as_deref_mut();
+            read = check_env_texts(line, &start, &facts, &s, &mut second, out, cd);
         }
+        read = read.and_then(|()| finish(&second));
     }
-    finish(m)
+    m.charge(units_given - second.remaining_units())?;
+    m.charge_alloc(alloc_given - second.remaining_alloc_bytes())?;
+    if read.is_err() {
+        // As when the call's budget ends in this pass: the commands that
+        // weren't reached are matched on the reserve. (The caller only does
+        // that when `m` itself is spent.)
+        let mut reserve = m.take_hard_deny_reserve();
+        check_on_reserve(
+            lines,
+            units,
+            start_cwd,
+            kind,
+            protected,
+            hooks,
+            &mut reserve,
+            out,
+        );
+    }
+    read
+}
+
+/// What the second reading of `lines` may spend of `m`: half of it at most,
+/// and never what the call needs to hand its paths to the user's rules (one
+/// target for each word, or two for a link, moved in one go). `bytes`: the
+/// length of the lines, which the caller charges to it.
+fn budget_beside_the_rules(lines: &[&str], bytes: usize, m: &ComputeBudget) -> ComputeBudget {
+    let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+    // (counted only when there is room for that)
+    if units / 2 < bytes as u64 {
+        return ComputeBudget::new(0, 0);
+    }
+    let words = lines
+        .iter()
+        .map(|l| l.split_ascii_whitespace().count())
+        .fold(0usize, usize::saturating_add);
+    let targets = words.saturating_mul(2);
+    let moved = targets.saturating_mul(std::mem::size_of::<Target>());
+    ComputeBudget::new(
+        (units / 2).min(units.saturating_sub(targets as u64)),
+        (alloc / 2).min(alloc.saturating_sub(moved)),
+    )
 }
 
 /// Issue 109: a line whose `env -S` texts `env` may split otherwise than

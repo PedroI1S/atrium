@@ -1836,8 +1836,8 @@ fn i48_steps_are_noted_only_when_one_is_left_out() {
     // one reading. They make 1 + 5 * 11 steps, and the words at the end one
     // each. The words that may start a command add 5 more, the last one an
     // `env` that no other list has. (With `-S` for the long name the steps are
-    // the same, but the gate denies the line as too large to check.) No text
-    // has more than 12 wrappers, which would be noted too (issue 109).
+    // the same, but the gate denies the line as too large to check. Only the
+    // first 12 commands of a reading are steps, and every `env`.)
     let text = |command| format!(" -Z '--split-string={}{command}'", "nohup ".repeat(11));
     let start = ["x1", "x2", "x3", "x4"].map(text).concat();
     for (end, left_out) in [
@@ -1850,10 +1850,19 @@ fn i48_steps_are_noted_only_when_one_is_left_out() {
         assert!(!m.is_exhausted(), "{end}");
         let noted = l.unbounded_unknown_words.len();
         assert_eq!(noted, usize::from(left_out), "{end}");
-        // (both ask everywhere since issue 109: with the texts split, more
-        // than `MAX_UNKNOWN_STARTS` words follow the unknown `-Z`)
+    }
+    // What the gate makes of it. (Those lines ask with 64 steps too since
+    // issue 109: with the texts split, more than `MAX_UNKNOWN_STARTS` words
+    // follow the unknown `-Z`. Here every step is an `env`, with no text.)
+    for (n, left_out) in [(shell::MAX_STEPS, false), (shell::MAX_STEPS + 1, true)] {
+        let line = format!("{}git status", "env ".repeat(n));
         for (preset, v) in i48_verdicts(&line) {
-            assert!(matches!(v, PolicyVerdict::Ask), "{end} [{preset:?}]: {v:?}");
+            let ok = if preset == Preset::FullAccess && !left_out {
+                matches!(v, PolicyVerdict::Allow { .. })
+            } else {
+                matches!(v, PolicyVerdict::Ask)
+            };
+            assert!(ok, "{n} [{preset:?}]: {v:?}");
         }
     }
 }
@@ -2339,8 +2348,11 @@ fn i109_a_text_is_split_as_env_splits_it() {
         (r#""" '' a"" "b c"d"#, &["", "", "a", "b cd"]),
         (r#""a # b" c"#, &["a # b", "c"]),
         ("# a", &[]),
-        // a variable Atrium knows stays as `dev` reads it
-        ("${HOME}/x ${SHELL}", &["${HOME}/x", "${SHELL}"]),
+        // a folder Atrium knows stays as `dev` reads it, where a path starts
+        (
+            r#"${HOME}/x "${PWD}"/y "${PWD}/z""#,
+            &["${HOME}/x", "${PWD}/y", "${PWD}/z"],
+        ),
         // both refuse these: read up to their end
         (r"a\", &["a"]),
         ("'a b", &["a b"]),
@@ -2348,12 +2360,24 @@ fn i109_a_text_is_split_as_env_splits_it() {
         ("$X ${X", &["$X", "${X"]),
     ] {
         let mut m = budget();
-        assert_eq!(shell::split_env_text(text, false, &mut m), words, "{text}");
+        assert_eq!(
+            shell::split_env_text(text, [true; 2], &mut m),
+            words,
+            "{text}"
+        );
         assert!(!m.is_exhausted());
     }
-    // an unknown one is marked, also `HOME` when the line may set it
-    for (text, names_set) in [("a${X}b", false), ("a${HOME}b", true)] {
-        let words = shell::split_env_text(text, names_set, &mut budget());
+    // Any other is marked: also `HOME` when the line may set it, and inside
+    // a word or as a whole one, where an empty value changes the word.
+    for (text, known) in [
+        ("a${X}b", [true; 2]),
+        ("${HOME}/b", [false, true]),
+        ("${PWD}/b", [true, false]),
+        ("a${HOME}/b", [true; 2]),
+        ("${HOME}", [true; 2]),
+        ("${SHELL}", [true; 2]),
+    ] {
+        let words = shell::split_env_text(text, known, &mut budget());
         assert_eq!(words.len(), 1);
         assert!(!words[0].contains('$'), "{words:?}");
     }
@@ -2375,7 +2399,12 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         (r#"env -S '-S "a b" c' d"#, "env a b c d"),
         (r#"env -iS '-u X -S "a b"'"#, "env -u X a b"),
         (r#"env -S '-C d --uns=X "a"'"#, "env -C d --unset=X a"),
-        (r#"env -S '-- a.b=1 A=2 - "a"'"#, "env _a_b=1 A=2 a"),
+        (r#"env -S '-- - a.b=1 A=2 "a"'"#, "env _a_b=1 A=2 a"),
+        // the first assignment ends the options, and a `-` (GNU)
+        (r#"env -S 'A=2 --s=x a'"#, "env A=2 ___s=x a"),
+        (r#"env -S '- --s=x a'"#, "env ___s=x a"),
+        // (macOS reads short ones behind a `-`)
+        (r#"env - -S '-S "a b"'"#, "env a b"),
         (
             r#"nohup env -S 'nice env -S "a b"'"#,
             "nohup env nice env a b",
@@ -2391,9 +2420,20 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         let before = i109_argvs(line, EnvRead::AsBefore);
         assert!(before[0].iter().any(|w| w.contains('S')), "{line}");
     }
-    // without the unknown variables, up to the command's name
-    let argv = i109_argvs("env -S '${X} -u ${X} N a${X}b ${X}'", EnvRead::Unset);
-    assert_eq!(argv[0], ["env", "-u", "N", "ab", "${X}"]);
+    // Without the unknown variables, up to the command's name. At the second
+    // word that may be there or not, every word left is kept, behind a `-Z`.
+    for (line, words) in [
+        ("env -S '-u ${X} N a${X}b ${X}'", "env -u N -Z ab"),
+        ("env -S '-u N a${X}b ${X}'", "env -u N ab ${X}"),
+        ("env -S '-u ${X} N ab ${X}'", "env -u N ab ${X}"),
+        (
+            "env -S 'nice -n ${X} 5 a${X}b ${X}'",
+            "env nice -n 5 ab ${X}",
+        ),
+    ] {
+        let argv = i109_argvs(line, EnvRead::Unset);
+        assert_eq!(argv[0].join(" "), words, "{line}");
+    }
 }
 
 /// A line of a given size.
@@ -2506,7 +2546,8 @@ fn i109_the_new_reading_never_takes_the_budget_of_a_hit() {
             m,
             &mut out,
         );
-        (ids(&out), r.is_err())
+        let asks = |p: &PartResult| matches!(p.outcome, PartOutcome::Exhausted(_));
+        (ids(&out), r.is_err() || out.iter().any(asks))
     };
     let whole = i48_cost(|m| {
         before(m);
@@ -2559,10 +2600,32 @@ fn i109_the_reserve_reads_nested_texts_too() {
     }
 }
 
+/// Issue 109 (review round 1): any number of plain wrappers is read through,
+/// so nothing behind them is left out, and it costs units in proportion to
+/// their number.
+#[test]
+fn i109_a_long_row_of_wrappers_is_read_through() {
+    for wrapper in ["nohup ", "command ", "nice -n 5 ", "timeout 5 ", "env A=1 "] {
+        let cost = |n: usize| {
+            let line = format!("{}\"sudo\" id", wrapper.repeat(n));
+            i48_cost(|m| {
+                let l = shell::lex(&line, m);
+                let first = l.units[0].eff.first().map(String::as_str);
+                assert_eq!(first, Some("sudo"), "{wrapper}{n}");
+                if !wrapper.starts_with("env") {
+                    assert!(l.unbounded_unknown_words.is_empty(), "{wrapper}{n}");
+                }
+            })
+        };
+        let (one, two) = (cost(400), cost(800));
+        assert!(two <= 2 * one + one / 4, "{wrapper}: {one}, {two}");
+    }
+}
+
 /// Issue 109: the ways a reading ends early are noted, so the words left
-/// decide whether the line asks: more than `MAX_WRAPPERS` wrappers, and more
-/// options read both ways than every reading is made of, also when another
-/// wrapper has an unknown option.
+/// decide whether the line asks: more than `MAX_WRAPPERS` wrappers with an
+/// option that may be read more than one way, and more such options than
+/// every reading is made of, also when another wrapper has an unknown one.
 #[test]
 fn i109_a_reading_that_ends_early_is_noted() {
     let noted = |line: &str| {
@@ -2573,7 +2636,9 @@ fn i109_a_reading_that_ends_early_is_noted() {
     };
     for (line, is_noted) in [
         (format!("{}make", "nohup ".repeat(12)), false),
-        (format!("{}make", "nohup ".repeat(13)), true),
+        (format!("{}make", "nohup ".repeat(13)), false),
+        (format!("{}make", "script f ".repeat(4)), false),
+        (format!("{}make", "script f ".repeat(13)), true),
         ("xargs -i -i -i -i make".into(), false),
         ("xargs -i -i -i -i -i make".into(), true),
         ("xargs -i -i -i -i -i nice --zz make".into(), true),

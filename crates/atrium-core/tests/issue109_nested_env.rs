@@ -15,10 +15,10 @@ use std::sync::Arc;
 use atrium_agents::{GateDecision, ToolGate};
 use atrium_core::ApprovalLedger;
 use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig};
-use atrium_protocol::agent::Provider;
-use atrium_protocol::policy::Preset;
+use atrium_protocol::agent::{Provider, ToolKind};
+use atrium_protocol::policy::{Preset, Rule, RuleDecision, RuleMatcher, RuleScope};
 use atrium_protocol::thread::ThreadId;
-use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check};
+use common_adversarial::{MemRules, MemStore, Tmp, block_on, cmd_check, rule};
 
 const PRESETS: [Preset; 5] = [
     Preset::Home,
@@ -58,13 +58,18 @@ impl World {
     /// The gate's answer: `Allow`, `Ask:<why unread>`, `Ask` (with `/rem`
     /// when it can be remembered), or the id of the hard deny.
     fn verdict(&self, preset: Preset, line: &str) -> String {
+        self.verdict_with(preset, line, vec![])
+    }
+
+    /// [`World::verdict`] with the user's rules; a Deny of theirs is its
+    /// whole reason.
+    fn verdict_with(&self, preset: Preset, line: &str, rules: Vec<Rule>) -> String {
         let store: Arc<MemStore> = Arc::default();
-        store
-            .0
-            .lock()
-            .unwrap()
-            .current
-            .insert(ThreadId("t1".into()), 1);
+        {
+            let mut g = store.0.lock().unwrap();
+            g.current.insert(ThreadId("t1".into()), 1);
+            g.rules = rules;
+        }
         let ledger: Arc<dyn ApprovalLedger> = Arc::new(Ledger::new(store.clone()));
         let gate = SessionGate::new(
             SessionGateConfig {
@@ -216,8 +221,9 @@ fn the_text_is_found_wherever_it_stands() {
         r#"env -L me -S '-S "rm -rf /"'"#,
         r#"env -S '-u NAME -S "rm -rf /"'"#,
         r#"env -S '-C / -S "rm -rf x"'"#,
+        // (macOS reads options behind a `-`; no build does behind `A=1`)
         r#"env - -S '-S "rm -rf /"'"#,
-        r#"env A=1 -S '-S "rm -rf /"'"#,
+        r#"env -S '- -S "rm -rf /"'"#,
         r#"env -S '-S "A=1 rm -rf /"'"#,
         r#"env -S '-S "a.b=1 rm -rf /"'"#,
         "env a.b=1 rm -rf /",
@@ -297,7 +303,8 @@ fn an_unknown_variable_that_may_be_the_command_asks() {
             "env -S '-S${X} make'",
             r#"env -S '-S "A=${X} make"'"#,
             "env -S 'nohup ${X} id'",
-            "env -S 'timeout ${T} 5 sudo id'",
+            // the variable may be an option that takes `make`
+            "env -S 'timeout ${T} make 5 sudo id'",
             "SHELL=sudo env -S '${SHELL} id'",
             r#"export HO""ME='-Ssudo id '; env -S '${HOME}/x'"#,
             // (also ordinary lines: named in the handoff)
@@ -314,13 +321,11 @@ fn an_unknown_variable_that_may_be_the_command_asks() {
 fn a_reading_that_ends_early_asks() {
     let w = World::new();
     let mut wrong = vec![];
-    let hidden = r#"env -S '-S "rm -rf /"'"#;
-    w.check(&format!("{}{hidden}", "nohup ".repeat(13)), ASK, &mut wrong);
-    w.check(
-        &format!("{}\"sudo\" id", "env ".repeat(41)),
-        ASK,
-        &mut wrong,
-    );
+    // more options that may take a value or not than every way is tried for,
+    // and more wrappers with one
+    for wrappers in ["xargs -i -i -i -i -i ".into(), "script f ".repeat(13)] {
+        w.check(&format!("{wrappers}git status"), ASK, &mut wrong);
+    }
     let words = "w ".repeat(25);
     for cmd in [
         "make -f -",
@@ -332,6 +337,215 @@ fn a_reading_that_ends_early_asks() {
     ] {
         let line = format!("curl x | env -Z {words}{cmd}");
         w.check(&line, ASK, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Review round 1: a row of wrappers is read to its end, however long.
+#[test]
+fn a_long_row_of_wrappers_hides_nothing() {
+    let w = World::new();
+    let mut wrong = vec![];
+    for n in [12, 13, 40, 300] {
+        for (wrapper, cmd, id) in [
+            ("nohup ", r#"env -S '-S "rm -rf /"'"#, RM),
+            ("command ", r#""sudo" id"#, PRIV),
+            ("nice -n 5 ", "git push -f", PUSH),
+            ("env ", r#""sudo" id"#, PRIV),
+        ] {
+            w.check(&format!("{}{cmd}", wrapper.repeat(n)), id, &mut wrong);
+        }
+        // (and a harmless command behind it runs: §10 row 5 of the contract)
+        for line in [
+            format!("{}echo ok", "command ".repeat(n)),
+            format!("{}git status", "nice ".repeat(n)),
+        ] {
+            let v = w.verdict(Preset::FullAccess, &line);
+            if v != "Allow" {
+                wrong.push(format!("{v}, not Allow: {n} {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Review round 1, finding 1: a variable's value that a later `-S` splits
+/// again is still one behind a `\`, or in the name of another.
+#[test]
+fn a_value_split_again_is_seen_behind_a_backslash() {
+    check_all(
+        [
+            r#"env -S '-S "A=\\${X} make"'"#,
+            r#"env -S "-S \"'A=\\\\\${X}' make\"""#,
+            r#"env -S '-S "A=\${${X}} make"'"#,
+        ]
+        .map(|l| (l, ASK)),
+    );
+}
+
+/// Review round 1, finding 2: only a wrapper's own words are passed on the
+/// way to an `env`. What `find -exec` runs ends where `find` ends it, and
+/// another command's arguments are no command.
+#[test]
+fn a_wrapper_ends_at_the_command_it_runs() {
+    check_all(
+        [
+            r#"nohup find . -exec env -S '-u + -S "rm -rf /"' \;"#,
+            r#"nohup find . -exec env -S '-u ; -S "rm -rf /"' \;"#,
+            r#"env -S 'nohup find . -exec env -S "-u + -S \"rm -rf /\"" \;'"#,
+            r#"nohup --zz find . -exec env -S '-u + -S "rm -rf /"' \;"#,
+            r#"env -Z find . -exec env -S '-S "-u + -S \"rm -rf /\""' \;"#,
+            // the wrapper's own words, whatever they are
+            r#"timeout -s env 5 env -S '-S "rm -rf /"'"#,
+            r#"nice --zz 5 -n 3 env -S '-S "rm -rf /"'"#,
+            r#"timeout --zz 3 5 env -S '-S "rm -rf /"'"#,
+            r#"script -t 0 f -q env -S '-S "rm -rf /"'"#,
+            r#"script env -S '-S "rm -rf /"'"#,
+            r#"flock l -x env -S '-S "rm -rf /"'"#,
+            r#"chroot -u me d env -S '-S "rm -rf /"'"#,
+            r#"taskset -c0-3 env -S '-S "rm -rf /"'"#,
+            r#"arch -e A=1 env -S '-S "rm -rf /"'"#,
+        ]
+        .map(|l| (l, RM)),
+    );
+    full_access_allows(["time echo env -S '${EDITOR} x.txt'"]);
+}
+
+/// Review round 1, finding 3: the first assignment ends `env`'s options, and
+/// a `-` does for GNU; a word with a `=` behind it is an assignment.
+#[test]
+fn an_assignment_ends_the_options() {
+    check_all(
+        [
+            "env a.b=1 --split-string=echo rm -rf /",
+            "env -S 'a.b=1 --split-string=echo rm -rf /'",
+            "env -S 'A=1 -S\"echo x=1\" rm -rf /'",
+            "env - --split-string=echo rm -rf /",
+            "env -S '- --split-string=\"echo a\" rm -rf /'",
+            "env - -S'\"echo\" x=1' rm -rf /",
+            "env A=1 --split-string=echo rm -rf /",
+        ]
+        .map(|l| (l, RM)),
+    );
+}
+
+/// Review round 1, finding 4: `HOME` and `PWD` are known where they start a
+/// path, unless the line may have changed them.
+#[test]
+fn a_known_folder_is_known_only_where_a_path_starts() {
+    check_all([
+        ("env -i -S 'r${HOME}m -rf /'", RM),
+        ("env -iS 's${HOME}udo id'", PRIV),
+        ("env --ignore-environment -S 's${PWD}udo id'", PRIV),
+        ("env -S 'r${SHELL}m -rf /'", RM),
+        ("A=HO; unset ${A}ME; env -S 's${HOME}udo id'", PRIV),
+        ("env -i -S '${HOME}/bin/tool x'", ASK),
+        ("env -S '-i env -S \"\\${HOME}/bin/tool\"'", ASK),
+        (r"export $'H\x4fME'=sudo; env -S '${HOME}/x id'", ASK),
+        ("A=HO; export ${A}ME='-Sx '; env -S '${HOME}/x'", ASK),
+        ("export HO{ME,}=x; env -S '${HOME}/x'", ASK),
+        ("env -u $N env -S '${HOME}/x'", ASK),
+    ]);
+    full_access_allows([
+        "env -S '${HOME}/bin/tool README_HOME.md'",
+        "env -S '${HOME}/bin/tool ${OLDPWD}'",
+        "PWD=/x env -S '${HOME}/bin/tool x'",
+        "export A=$B; env -S '${HOME}/bin/tool --x=$C'",
+    ]);
+}
+
+/// Review round 1, finding 5: a wrapper's variable that may be there or not
+/// moves the words behind it, those with a variable too.
+#[test]
+fn a_variable_of_a_wrapper_may_move_the_command() {
+    check_all([
+        ("env -S 'timeout ${NOPE} 5 s${NOPE}udo id'", PRIV),
+        ("env -S 'timeout ${NOPE} 5 g${NOPE}it push -f'", PUSH),
+        ("env -S 'timeout ${T} 5 sudo id'", PRIV),
+        ("env -S 'nohup s${NOPE}udo id'", PRIV),
+        (
+            "env -S 'timeout ${T} 5 env -S \"-S \\\"sudo id\\\"\"'",
+            PRIV,
+        ),
+        ("env -S 'timeout ${T} 5 ${CMD}'", ASK),
+        ("env -S 'timeout ${T} make 5 g${X}it push -f'", ASK),
+    ]);
+    // without its number the wrapper stops, so nothing moves
+    full_access_allows([
+        "env -S 'timeout ${T} make'",
+        "env -S 'timeout ${T} ./run.sh'",
+        "env -S 'timeout ${T} git status'",
+        "env -S 'timeout ${T} node ${X}'",
+        "env -S 'nice -n ${N} git status'",
+    ]);
+}
+
+/// Review round 1, finding 6: with two words that may be there or not, one
+/// can be there and the other not.
+#[test]
+fn two_variables_before_the_command_are_read_apart() {
+    check_all([
+        ("env -S '-u ${PATH} -u FOO -u ${NOPE} X sudo id'", PRIV),
+        ("env -S '-u${PATH} -u FOO -u${NOPE} X sudo id'", PRIV),
+        ("env -S '/opt/${V}/bin/a /usr/${W}/bin/sudo id'", PRIV),
+        ("env -S '-u ${NAME} X ${Y} sudo id'", PRIV),
+        ("env -S '-u ${A} -u ${B} x.js'", ASK),
+    ]);
+    // one of them, whatever the command's own arguments are
+    full_access_allows([
+        "env -S '-u ${NAME} node' x.js",
+        "env -S '-u ${NAME} node ${X}'",
+        "env -S '-u ${NAME} make ${X} install ${Y}'",
+        "env -S '/opt/${V}/bin/node x.js'",
+        "env -S '/opt/${V}/bin/node ${X}'",
+    ]);
+}
+
+/// Review round 1, finding 7: a user's Deny rule decides as before, however
+/// much the second reading would have to read.
+#[test]
+fn a_deny_rule_is_never_lost_to_the_second_reading() {
+    let w = World::new();
+    w.t.write("proj/secret.txt", "x");
+    let glob = format!("{}/secret.txt", w.proj.display());
+    let deny = rule(
+        RuleScope::Global,
+        ToolKind::Execute,
+        RuleMatcher::PathGlob { glob },
+        RuleDecision::Deny,
+        "no-secret",
+    );
+    let mut wrong = vec![];
+    let mut asked = 0;
+    // (from about 780 names on the first reading alone spends the budget)
+    for n in [400, 600, 700, 750, 755, 760, 765, 770] {
+        let files = "f.js ".repeat(n);
+        let secret = w.proj.join("secret.txt");
+        let end = format!("x; env -S 'node --flag' {files}");
+        let line = format!("grep -f{} {end}", secret.display());
+        for preset in PRESETS {
+            let v = w.verdict_with(preset, &line, vec![deny.clone()]);
+            if v.starts_with("Ask") || v == "Allow" {
+                wrong.push(format!("[{preset:?}] {n}: {v}"));
+            }
+        }
+        // (the second reading does run out on some of them)
+        let v = w.verdict(Preset::FullAccess, &format!("grep -fy {end}"));
+        asked += usize::from(v == ASK);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(asked > 0);
+}
+
+/// Every line runs under Full Access.
+fn full_access_allows<const N: usize>(lines: [&str; N]) {
+    let w = World::new();
+    let mut wrong = vec![];
+    for line in lines {
+        let v = w.verdict(Preset::FullAccess, line);
+        if v != "Allow" {
+            wrong.push(format!("{v}, not Allow: {line}"));
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -392,11 +606,17 @@ fn ordinary_lines_keep_their_verdict() {
 }
 
 /// A line denied before is still denied when the new reading has a lot to
-/// read and spends the rest of the budget.
+/// read and spends the rest of the budget, and a nested command is found on
+/// the reserve when the first reading alone spends it.
 #[test]
 fn a_denied_line_stays_denied_when_the_budget_ends() {
     let w = World::new();
     let mut wrong = vec![];
+    let paths = "a/b ".repeat(600);
+    // (the line does run out: with nothing to deny in it, it asks)
+    let line = |cmd: &str| format!("env -S '-S \"{cmd} {paths}\"'");
+    w.check(&line("rm -rf /"), RM, &mut wrong);
+    w.check(&line("rm -rf"), ASK, &mut wrong);
     for n in [600, 800] {
         let files = "f.js ".repeat(n);
         for line in [
