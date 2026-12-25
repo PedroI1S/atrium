@@ -2681,12 +2681,13 @@ const GREP_BOOL_L: &[&str] = &[
     "color",
     "colour",
 ];
-/// Without `--context`, whose next word differs by build ([`grep_recursive`]).
 const GREP_VAL_L: &[&str] = &[
     "regexp",
     "max-count",
     "after-context",
     "before-context",
+    // only GNU `grep`'s takes the next word ([`grep_recursive`])
+    "context",
     "directories",
     "devices",
     "include",
@@ -2703,18 +2704,24 @@ const GREP_VAL_L: &[&str] = &[
 /// too). The caller (`recursive_reader`) bounds the work: `args` were
 /// charged by size.
 ///
-/// macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (issue 28).
-/// After a bare one the two builds may disagree on which words are options,
-/// so every later word that looks like an option is read as one: no word is
-/// skipped as a value, and `--` doesn't end the options. That finds a
-/// recursive search in either build's reading, and sometimes in neither
-/// (`grep --context 3 -e -r f`).
+/// macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (issue 28), so
+/// a line with a bare one is read as GNU reads it, as `dev` did, and then as
+/// macOS does: it searches recursively if either reading does. Two readings
+/// at most, each linear in the size charged.
 fn grep_recursive(args: &[String]) -> Option<bool> {
+    match grep_recursive_as(args, true)? {
+        (false, true) => grep_recursive_as(args, false).map(|(recursive, _)| recursive),
+        (recursive, _) => Some(recursive),
+    }
+}
+
+/// [`grep_recursive`] in one build's reading: whether a bare `--context`
+/// takes the next word. The second answer is whether one was read.
+fn grep_recursive_as(args: &[String], context_takes_next: bool) -> Option<(bool, bool)> {
     let mut recursive = false;
+    let mut bare_context = false;
     let mut i = 0;
     let mut dd = false;
-    // a bare `--context` was read
-    let mut either = false;
     while i < args.len() {
         let a = &args[i];
         i += 1;
@@ -2725,16 +2732,12 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
             continue;
         }
         if a == "--" {
-            dd = !either;
+            dd = true;
         } else if let Some(rest) = a.strip_prefix("--") {
             let (name, has_val) = match rest.split_once('=') {
                 Some((n, _)) => (n, true),
                 None => (rest, false),
             };
-            if name == "context" {
-                either |= !has_val;
-                continue;
-            }
             if name.len() >= 3 && "dereference-recursive".starts_with(name) {
                 return None;
             }
@@ -2749,7 +2752,9 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
                 recursive = true;
             }
             if GREP_VAL_L.contains(&name) {
-                if !has_val && !either {
+                let bare = !has_val && name == "context";
+                bare_context |= bare;
+                if !has_val && (!bare || context_takes_next) {
                     i += 1;
                 }
             } else if !GREP_BOOL_L.contains(&name) {
@@ -2767,7 +2772,7 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
                     recursive = true;
                 }
                 if GREP_VAL_S.contains(c) {
-                    if k + c.len_utf8() == cluster.len() && !either {
+                    if k + c.len_utf8() == cluster.len() {
                         i += 1;
                     }
                     break;
@@ -2777,7 +2782,7 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
             }
         }
     }
-    Some(recursive)
+    Some((recursive, bare_context))
 }
 
 /// `dev`'s gate `tree_walker`: commands that copy or archive whole trees.
