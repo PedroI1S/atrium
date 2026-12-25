@@ -2811,7 +2811,7 @@ pub(super) fn shell_c_codes(eff: &[String], m: &mut ComputeBudget) -> Vec<String
 const MAX_UNKNOWN_STARTS: usize = 24;
 const MAX_UNKNOWN_EMIT: usize = 32;
 /// The intermediate commands [`unwrap_steps`] keeps.
-const MAX_STEPS: usize = 64;
+pub(super) const MAX_STEPS: usize = 64;
 
 fn unwrap_readings(
     argv: &[String],
@@ -2986,16 +2986,16 @@ fn take_opt(
 
 /// The commands [`unwrap_steps`] passes through, `MAX_STEPS` at most.
 #[derive(Default)]
-struct Steps {
-    kept: Vec<Vec<String>>,
+pub(super) struct Steps {
+    pub(super) kept: Vec<Vec<String>>,
     /// An `env` step didn't fit (issue 48, review round 3). The others are
     /// not noted: only an `env` step is read any further.
-    left_out: bool,
+    pub(super) left_out: bool,
 }
 
 impl Steps {
     /// Whether the caller keeps `step`: it is a new one, and there is room.
-    fn takes(&mut self, step: &[String], m: &mut ComputeBudget) -> bool {
+    pub(super) fn takes(&mut self, step: &[String], m: &mut ComputeBudget) -> bool {
         if self.kept.len() < MAX_STEPS {
             return !contains_vec(&self.kept, step, m);
         }

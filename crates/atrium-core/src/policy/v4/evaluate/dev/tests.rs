@@ -1829,15 +1829,15 @@ fn i48_a_command_in_a_reading_left_out_never_passes() {
 
 /// Issue 48 (review round 3): the commands on the way through the wrappers
 /// are noted as left out when an `env` didn't fit in `MAX_STEPS`, not when
-/// they just fit. Only the lexer is asked: the gate denies the line with 64
-/// steps as too large to check, so a verdict wouldn't show the note.
+/// they just fit: with one left out the line asks under Full Access too.
 #[test]
 fn i48_steps_are_noted_only_when_one_is_left_out() {
-    // each `-Z` may take the `-S` text after it, so every text is the command
-    // of one reading. They make 1 + 5 * 11 steps, and the words at the end one
+    // each `-Z` may take the text after it, so every text is the command of
+    // one reading. They make 1 + 5 * 11 steps, and the words at the end one
     // each. The words that may start a command add 5 more, the last one an
-    // `env` that no other list has.
-    let text = |n, command| format!(" -Z '-S{}{command}'", "nohup ".repeat(n));
+    // `env` that no other list has. (With `-S` for the long name the steps are
+    // the same, but the gate denies the line as too large to check.)
+    let text = |n, command| format!(" -Z '--split-string={}{command}'", "nohup ".repeat(n));
     let start = ["x1", "x2", "x3", "x4"].map(|x| text(11, x)).concat();
     for (end, left_out) in [
         ("nohup nohup x6", false),      // 64 steps
@@ -1849,7 +1849,41 @@ fn i48_steps_are_noted_only_when_one_is_left_out() {
         assert!(!m.is_exhausted(), "{end}");
         let noted = l.unbounded_unknown_words.len();
         assert_eq!(noted, usize::from(left_out), "{end}");
+        for (preset, v) in i48_verdicts(&line) {
+            let ok = if preset == Preset::FullAccess && !left_out {
+                matches!(v, PolicyVerdict::Allow { .. })
+            } else {
+                matches!(v, PolicyVerdict::Ask)
+            };
+            assert!(ok, "{end} [{preset:?}]: {v:?}");
+        }
     }
+}
+
+/// Issue 48 (review round 5): once the list of steps is full, only a new
+/// `env` step is left out, not one that is kept already.
+#[test]
+fn i48_a_repeated_step_is_not_left_out() {
+    let step = |first: &str, n: usize| vec![first.to_string(), format!("x{n}")];
+    let mut m = budget();
+    let mut steps = shell::Steps::default();
+    for n in 0..shell::MAX_STEPS {
+        let s = step("env", n);
+        assert!(steps.takes(&s, &mut m), "{s:?}");
+        steps.kept.push(s);
+    }
+    for (s, left_out) in [
+        (step("env", 0), false),
+        (step("env", shell::MAX_STEPS - 1), false),
+        // a new one, but never read any further
+        (step("nohup", shell::MAX_STEPS), false),
+        (step("env", shell::MAX_STEPS), true),
+    ] {
+        assert!(!steps.takes(&s, &mut m), "{s:?}");
+        assert_eq!(steps.left_out, left_out, "{s:?}");
+    }
+    // (a spent budget would call every step a repeated one)
+    assert!(!m.is_exhausted());
 }
 
 /// Issue 48 (round 3): when no reading was left out, the check for hidden
