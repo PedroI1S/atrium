@@ -105,6 +105,13 @@ In `connection.rs`:
 | `_ => Ended::Unreachable` where connecting fails | `a_start_that_fails_for_good_…` and `a_daemon_that_listened_once_…` |
 | Remove the lock message's condition | `a_start_that_met_an_ending_daemon_…` |
 
+## Verified by the orchestrator (macOS, 2026-12-25)
+- **At `174eaffd`:** format and clippy clean; `atrium-host` 136 passed, 0 failed, 11 ignored. `atrium-client`, `atrium-daemon` and `atrium-app` ran at `6da1de40`, whose code is the same but for a comment: all their tests passed.
+- **The new host tests, repeated:** 20 times alone and 60 times with six runs at once, no failure.
+- **The defects in the tables above:** each one was applied and made the named tests fail. After the last change of the tests, the four that depend on it were tried again: "asked 15 times" and "asked 17 times" where 3 are allowed.
+- **In the first run, at `c94f4798`, two tests of `m2s1_pty.rs` failed** (`s10_close_is_verified_during_a_build` and `cr30_wait_exited_sees_the_exit_while_a_job_keeps_the_terminal_open`, both `Unverified` for `Verified`). The machine was loaded, this task doesn't touch that code, and they passed in both later runs. The cause wasn't looked for.
+- **Not run on Linux here:** CI does that.
+
 ## For the verification task
 ```
 cargo fmt --all --check
