@@ -178,7 +178,7 @@ impl Git {
         let reference = format!("refs/heads/{branch}");
         // Every commit in the worktree would move the branch it points to.
         self.refuse_symbolic(ctx, &repo.main, &reference).await?;
-        self.resolve_at(ctx, &repo.main, &reference)
+        self.branch_tip(ctx, &repo.main, branch)
             .await
             .map_err(|e| match e {
                 GitError::Failed { .. } => refuse("worktree requires an existing local branch"),
@@ -223,7 +223,9 @@ impl Git {
         let mut argv = args(&["worktree", "add", "--no-guess-remote", "--"]);
         argv.push(path.into());
         argv.push(branch.into());
-        let (ending, result) = self.run_write(ctx, &repo.main, &argv, true, None).await;
+        let (ending, result) = self
+            .run_write(ctx, &repo.main, &argv, true, Default::default())
+            .await;
         let cleanup = crate::commit::cleanup_ctx(ctx);
         // The leaf was empty and not registered, so a complete worktree is
         // this call's, however git ended: it also passes on the status of a

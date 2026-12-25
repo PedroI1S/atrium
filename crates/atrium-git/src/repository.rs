@@ -267,17 +267,23 @@ impl Git {
         name: &str,
     ) -> Result<String, GitError> {
         semantic(name)?;
-        self.text(
-            ctx,
-            wt,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{name}^{{commit}}"),
-            ],
-        )
-        .await
+        self.commit_of(ctx, wt, name).await
+    }
+    /// The commit of a branch whose name has passed `check_branch`. The cap is
+    /// the name's: `refs/heads/` doesn't count.
+    pub(crate) async fn branch_tip(
+        &self,
+        ctx: &GitCtx,
+        wt: &Path,
+        branch: &str,
+    ) -> Result<String, GitError> {
+        self.commit_of(ctx, wt, &format!("refs/heads/{branch}"))
+            .await
+    }
+    async fn commit_of(&self, ctx: &GitCtx, wt: &Path, name: &str) -> Result<String, GitError> {
+        let commit = format!("{name}^{{commit}}");
+        let argv = ["rev-parse", "--verify", "--end-of-options", &commit];
+        self.text(ctx, wt, &argv).await
     }
     pub(crate) async fn discover_impl(
         &self,
