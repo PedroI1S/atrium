@@ -502,6 +502,12 @@ const FOREVER: Duration = Duration::from_secs(600);
 /// only hide a wrong answer here, never make a right one fail.
 const WATCHED: Duration = Duration::from_millis(200);
 
+/// The most questions for a daemon that comes up during a start. The system
+/// changes its socket file once more while `bind` runs, so two are right, and
+/// one is to spare. A question at every poll makes well over ten in
+/// [`WATCHED`].
+const FEW: usize = 3;
+
 /// Not a test by itself: the process that [`Start`] runs as the daemon. It
 /// does what the test tells it, one byte at a time, and goes with the test.
 #[test]
@@ -652,7 +658,7 @@ fn a_daemon_that_never_listens_is_waited_for_despite_an_old_socket_file() {
 
 /// #82: another daemon may listen while the new one starts. It isn't the new
 /// one. One that was there before is never asked who it is, since it may be
-/// full; one that comes up meanwhile is asked once.
+/// full; one that comes up meanwhile isn't asked at every poll.
 #[test]
 fn a_socket_of_another_daemon_is_not_the_new_one_being_ready() {
     let tmp = TempDir::new("other-daemon");
@@ -661,6 +667,7 @@ fn a_socket_of_another_daemon_is_not_the_new_one_being_ready() {
     before.set_nonblocking(true).unwrap();
     let mut start = Start::new(tmp.path(), FOREVER);
     start.still_waits("a daemon from before listens");
+    // Strict: its file was finished before the start, and is still there.
     assert!(before.accept().is_err(), "the one from before was asked");
 
     drop(before);
@@ -669,7 +676,8 @@ fn a_socket_of_another_daemon_is_not_the_new_one_being_ready() {
     // Kept open: macOS names nobody once this end has closed.
     let _asked = accept(&during);
     start.still_waits("a daemon that came up listens");
-    assert!(during.accept().is_err(), "it was asked again");
+    let asked = 1 + std::iter::from_fn(|| during.accept().ok()).count();
+    assert!(asked <= FEW, "asked {asked} times");
 
     // It ends, and the new one takes its place.
     drop(during);
@@ -679,26 +687,34 @@ fn a_socket_of_another_daemon_is_not_the_new_one_being_ready() {
 }
 
 /// #82: a full daemon closes a connection at once, and macOS then doesn't say
-/// whose it was. It is asked only once all the same. The system may still be
-/// quick enough to name it, so this takes several rounds.
+/// whose it was. It isn't asked at every poll all the same. The system may
+/// still be quick enough to name it, so this takes several rounds.
 #[test]
-fn another_daemon_that_closes_at_once_is_asked_once() {
+fn another_daemon_that_closes_at_once_is_not_asked_at_every_poll() {
     let tmp = TempDir::new("closes-at-once");
     let socket = tmp.path().join("daemon.sock");
     let mut start = Start::new(tmp.path(), FOREVER);
-    for round in 0..20 {
+    for round in 0..5 {
         let _ = std::fs::remove_file(&socket);
         let other = UnixListener::bind(&socket).expect("bind the other daemon");
         other.set_nonblocking(true).unwrap();
         let began = Instant::now();
-        // Without a sleep in between, to close before the name is asked.
-        while other.accept().is_err() {
-            assert!(began.elapsed() < PATIENCE, "round {round}: never asked");
+        let mut asked = 0;
+        let mut first: Option<Instant> = None;
+        // Without a sleep, to close every one before its name is asked: one
+        // that waits to be accepted has a name.
+        while first.is_none_or(|first| first.elapsed() < WATCHED) {
+            if other.accept().is_ok() {
+                asked += 1;
+                first.get_or_insert_with(Instant::now);
+            }
+            assert!(
+                first.is_some() || began.elapsed() < PATIENCE,
+                "round {round}: never asked"
+            );
             std::thread::yield_now();
         }
-        // Several polls long.
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(other.accept().is_err(), "round {round}: asked again");
+        assert!(asked <= FEW, "round {round}: asked {asked} times");
     }
     start.order(b'l');
     start.answer().0.expect("the new daemon listens");

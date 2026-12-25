@@ -358,7 +358,9 @@ fn listener(socket: &Path) -> Listener {
 }
 
 /// Tells one socket file from the next at the same path. The time of the last
-/// change is there because a new file can get the old one's inode.
+/// change is there because a new file can get the old one's inode. It moves
+/// while the file is being bound, and with a `chmod`, so a daemon that is just
+/// coming up can look like two or three.
 type SocketFile = (u64, u64, i64, i64);
 
 fn socket_file(socket: &Path) -> Option<SocketFile> {
