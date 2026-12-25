@@ -8,6 +8,7 @@ When a call of `replace` fails, the app still connects by itself once the older 
 
 ## Owned paths
 - `app/src-tauri/src/upgrade.rs`, with its unit tests
+- `app/src-tauri/tests/m2s1_bridge.rs`: the two tests that ask for the old behaviour (added after the first round)
 - `docs/agents/handoffs/issue110-restart-keeps-wait.md`
 
 ## What must hold
