@@ -313,56 +313,81 @@ pub fn spawn_detached(executable: &Path, args: &[String], log: &Path) -> std::io
     Ok(pid)
 }
 
-/// The process that listens on `socket`, if one does.
+/// Who listens on a socket.
+enum Listener {
+    /// Nobody yet, or the question couldn't be asked.
+    Nobody,
+    /// Somebody the system doesn't name: it closed at once (macOS), or its
+    /// queue is full (Linux). A daemon that has just started does neither.
+    Unnamed,
+    Process(u32),
+}
+
+/// Asks by connecting.
 ///
 /// Tokio connects without blocking: on Linux, a connection to a daemon that
 /// hangs and has a full queue would otherwise wait for as long as it hangs.
 /// It runs in a thread of its own because the caller's may already be in a
 /// runtime.
-fn listener_pid(socket: &Path) -> Option<u32> {
+fn listener(socket: &Path) -> Listener {
+    let ask = || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+        else {
+            return Listener::Nobody;
+        };
+        match runtime.block_on(tokio::net::UnixStream::connect(socket)) {
+            Ok(stream) => stream
+                .peer_cred()
+                .ok()
+                .and_then(|peer| u32::try_from(peer.pid()?).ok())
+                .map_or(Listener::Unnamed, Listener::Process),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Listener::Unnamed,
+            Err(_) => Listener::Nobody,
+        }
+    };
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("atriumd-ready".into())
-            .spawn_scoped(scope, || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_io()
-                    .build()
-                    .ok()?;
-                let stream = runtime
-                    .block_on(tokio::net::UnixStream::connect(socket))
-                    .ok()?;
-                u32::try_from(stream.peer_cred().ok()?.pid()?).ok()
-            })
-            .ok()?
-            .join()
-            .ok()?
+            .spawn_scoped(scope, ask)
+            .ok()
+            .and_then(|asking| asking.join().ok())
+            .unwrap_or(Listener::Nobody)
     })
+}
+
+/// Tells one socket file from the next at the same path. The time of the last
+/// change is there because a new file can get the old one's inode.
+type SocketFile = (u64, u64, i64, i64);
+
+fn socket_file(socket: &Path) -> Option<SocketFile> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(socket).ok()?;
+    Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
 /// Whether process `pid` listens on `socket`.
 ///
-/// The file doesn't tell: an earlier daemon may have left it, or still be
-/// about to remove it. `other` remembers the file on which another process
-/// listens. Asking that one at every poll would use up the places it has for
-/// connections.
-fn listens(pid: u32, socket: &Path, other: &mut Option<(u64, u64, i64, i64)>) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let Ok(meta) = std::fs::metadata(socket) else {
-        return false;
-    };
-    // With the time of its last change: a new file can get the old one's inode.
-    let file = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
-    if *other == Some(file) {
+/// `other` is the file known to be somebody else's. Its owner isn't asked,
+/// because each question takes one of the few places that a full daemon has
+/// for more connections, and for seconds.
+fn listens(pid: u32, socket: &Path, other: &mut Option<SocketFile>) -> bool {
+    let file = socket_file(socket);
+    if file.is_none() {
+        *other = None;
+    }
+    if file == *other {
         return false;
     }
-    match listener_pid(socket) {
-        Some(listener) if listener == pid => true,
-        Some(_) => {
-            *other = Some(file);
+    match listener(socket) {
+        Listener::Nobody => false,
+        Listener::Process(listener) if listener == pid => true,
+        Listener::Process(_) | Listener::Unnamed => {
+            *other = file;
             false
         }
-        None => false,
     }
 }
 
@@ -398,10 +423,12 @@ pub fn spawn_detached_wait(
                 Stdio::from(stdout_log),
                 Stdio::from(stderr_log),
             );
+            // A daemon always binds a new file, so this one isn't the new
+            // daemon's, whoever listens on it.
+            let mut other = socket_file(ready);
             let mut child = cmd.spawn()?;
             let pid = child.id();
             let deadline = std::time::Instant::now() + startup_wait;
-            let mut other = None;
 
             loop {
                 // Read before the process is looked at: one that exited in

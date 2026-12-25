@@ -651,20 +651,55 @@ fn a_daemon_that_never_listens_is_waited_for_despite_an_old_socket_file() {
 }
 
 /// #82: another daemon may listen while the new one starts. It isn't the new
-/// one, and it is asked who it is only once.
+/// one. One that was there before is never asked who it is, since it may be
+/// full; one that comes up meanwhile is asked once.
 #[test]
 fn a_socket_of_another_daemon_is_not_the_new_one_being_ready() {
     let tmp = TempDir::new("other-daemon");
     let socket = tmp.path().join("daemon.sock");
-    let other = UnixListener::bind(&socket).expect("bind the other daemon");
+    let before = UnixListener::bind(&socket).expect("bind the daemon from before");
+    before.set_nonblocking(true).unwrap();
     let mut start = Start::new(tmp.path(), FOREVER);
+    start.still_waits("a daemon from before listens");
+    assert!(before.accept().is_err(), "the one from before was asked");
+
+    drop(before);
+    std::fs::remove_file(&socket).unwrap();
+    let during = UnixListener::bind(&socket).expect("bind the daemon that comes up");
     // Kept open: macOS names nobody once this end has closed.
-    let _asked = accept(&other);
-    start.still_waits("another daemon listens");
-    assert!(other.accept().is_err(), "it was asked again");
+    let _asked = accept(&during);
+    start.still_waits("a daemon that came up listens");
+    assert!(during.accept().is_err(), "it was asked again");
+
     // It ends, and the new one takes its place.
-    drop(other);
+    drop(during);
     start.still_waits("the other daemon has ended");
+    start.order(b'l');
+    start.answer().0.expect("the new daemon listens");
+}
+
+/// #82: a full daemon closes a connection at once, and macOS then doesn't say
+/// whose it was. It is asked only once all the same. The system may still be
+/// quick enough to name it, so this takes several rounds.
+#[test]
+fn another_daemon_that_closes_at_once_is_asked_once() {
+    let tmp = TempDir::new("closes-at-once");
+    let socket = tmp.path().join("daemon.sock");
+    let mut start = Start::new(tmp.path(), FOREVER);
+    for round in 0..20 {
+        let _ = std::fs::remove_file(&socket);
+        let other = UnixListener::bind(&socket).expect("bind the other daemon");
+        other.set_nonblocking(true).unwrap();
+        let began = Instant::now();
+        // Without a sleep in between, to close before the name is asked.
+        while other.accept().is_err() {
+            assert!(began.elapsed() < PATIENCE, "round {round}: never asked");
+            std::thread::yield_now();
+        }
+        // Several polls long.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(other.accept().is_err(), "round {round}: asked again");
+    }
     start.order(b'l');
     start.answer().0.expect("the new daemon listens");
 }
