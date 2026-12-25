@@ -1,6 +1,6 @@
 # issue112-refusal-banner handoff
 
-The banner says "another version of Atrium", with its restart buttons, only when the daemon's `protocol_version` isn't the app's. Any other refusal says that the background service refused this app. **No test was run**: only `cargo fmt --check`, `cargo check --tests -p atrium-app` and `pnpm typecheck`, all clean.
+The banner says "another version of Atrium", with its restart buttons, only when the daemon's `protocol_version` isn't the app's. Any other refusal says that the background service refused this app. The orchestrator ran the tests; see "Verified".
 
 ## What changed
 1. **The version in the frontend.** `app/src/daemon/protocol-version.json` holds it, `types.ts` exports it as `PROTOCOL_VERSION`, and `delivery_shapes.rs` compares the file with `atrium_protocol::PROTOCOL_VERSION`. Who changes the Rust constant has to change this file too, or that test fails.
@@ -16,7 +16,7 @@ The banner says "another version of Atrium", with its restart buttons, only when
 **The other readers of `incompatible`** need no change: `shell.css` colours both banners by the state's type, and `runShotsIncompatible` (`roundtrip.ts`) waits for the type. Its daemon in `screenshots.py` speaks protocol 0, so that picture still shows the restart banner.
 
 ## Tests
-The last column comes from reading the code; nobody has tried these changes yet.
+The changes to the banner were tried, and the tests named here failed. The one in `delivery_shapes.rs` comes from reading the code.
 
 | Test | Fails when |
 |---|---|
@@ -40,6 +40,9 @@ cargo fmt --all -- --check
 env CARGO_TARGET_DIR=/Users/pedro/.t-112 cargo clippy --locked -p atrium-app --all-targets -- -D warnings
 env CARGO_TARGET_DIR=/Users/pedro/.t-112 cargo test --locked -p atrium-app --test delivery_shapes
 ```
+
+## Verified (orchestrator, macOS, commit `f12d075e`)
+Format, clippy, `pnpm typecheck` and the frontend build are clean. Frontend: 408 tests passed, none failed. `atrium-app`: 108 passed, none failed, 3 ignored.
 
 ## Not covered or not certain
 - No picture of the new banner was taken, and nobody saw it in the real app. It uses the elements and classes of the `failed` banner.
