@@ -1782,16 +1782,77 @@ fn i48_a_command_in_a_reading_left_out_never_passes() {
         .map(|k| format!("w{k}"))
         .collect::<Vec<_>>()
         .join(" ");
-    for tail in ["'sudo id'", "'x;sudo id'", "-psudo", "-S x", "--foo=sudo"] {
+    for tail in [
+        "'sudo id'",
+        "'x;sudo id'",
+        "-psudo",
+        "--foo=sudo",
+        // what `env` reads again, by itself: in a cluster, and by a prefix
+        "-S x",
+        "-C d",
+        "--split-string x",
+        "--spl x",
+        "--chdir d",
+        "--ch d",
+    ] {
         check(&format!("env -Z {many} {tail}"));
+    }
+    // an option behind the `=` of another one (review round 3)
+    for line in [
+        "script Z --quiet=-csudo f",
+        "script Z --quiet=--command=sudo f",
+        "script Z --quiet=--c=sudo f",
+        "flock Z --shared=-csudo f",
+    ] {
+        check(&line.replace(" Z", &" -Z".repeat(25)));
+    }
+    // `env` named by a substitution behind the 12 wrappers that are read
+    // through: only its own readings show what it runs (review round 3)
+    for n in [16, 17, 32, 40] {
+        let wrappers = "nohup ".repeat(12);
+        let s = "-S".repeat(n);
+        check(&format!(r#"{wrappers}$(which env) {s} -S '-S "sudo id"'"#));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
-    // plain words hide nothing: many of them still run under Full Access
-    let line = format!("env -Z {many} -n 5 -j8 --color=no ./a/b.txt x=1 make");
+    // plain words hide nothing: many of them still run under Full Access,
+    // the value of a long option or of an assignment included
+    let line = format!(
+        "env -Z {many} -n 5 -j8 --color=no --message=text --env=A=1 \
+         CFLAGS=-O2 CFLAGS=-Wall ./a/b.txt x=1 make"
+    );
     for (preset, v) in i48_verdicts(&line) {
         let allowed = matches!(v, PolicyVerdict::Allow { .. });
         assert_eq!(allowed, preset == Preset::FullAccess, "{v:?} [{preset:?}]");
+    }
+}
+
+/// Issue 48 (review round 3): the commands on the way through the wrappers
+/// are noted as left out when an `env` didn't fit in `MAX_STEPS`, not when
+/// they just fit.
+#[test]
+fn i48_steps_are_noted_only_when_one_is_left_out() {
+    // each `-Z` may take the `-S` text after it, so every text is the command
+    // of one reading. They make 1 + 5 * 11 steps, and the words at the end one
+    // each. The words that may start a command add 5 more, the last one an
+    // `env` that no other list has.
+    let text = |n, command| format!(" -Z '-S{}{command}'", "nohup ".repeat(n));
+    let start = ["x1", "x2", "x3", "x4"].map(|x| text(11, x)).concat();
+    for (end, left_out) in [
+        ("nohup nohup x6", false),      // 64 steps
+        ("nohup nohup nohup x6", true), // 65
+    ] {
+        let line = format!("env{start}{} {end}", text(12, "env x5"));
+        let mut m = budget();
+        let l = shell::lex(&line, &mut m);
+        assert!(!m.is_exhausted(), "{end}");
+        let noted = l.unbounded_unknown_words.len();
+        assert_eq!(noted, usize::from(left_out), "{end}");
+        for (preset, v) in i48_verdicts(&line) {
+            let allowed = matches!(v, PolicyVerdict::Allow { .. });
+            let want = preset == Preset::FullAccess && !left_out;
+            assert_eq!(allowed, want, "{v:?} [{preset:?}]: {end}");
+        }
     }
 }
 

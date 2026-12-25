@@ -923,19 +923,30 @@ fn unknown_words_could_be_dangerous(
 ///   those options count by themselves, in any cluster and by any prefix of
 ///   their long names;
 /// - so does a short option with more than digits behind its letter: that may
-///   be its value (`-csudo`, `-f.npmrc`).
+///   be its value (`-csudo`, `-f.npmrc`);
+/// - what follows the `=` of a long option may be an option of its own
+///   (`Opt::Split`: `script --quiet=-csudo f`), so the last two points hold
+///   for it too, and a long option with a `=` there counts by itself
+///   (`--quiet=--command=sudo`). The value of an assignment (`CFLAGS=-Wall`)
+///   is never read as an option.
 ///
-/// What follows a `=` is the one part of a word left to look at.
+/// The caller looks for `dev`'s names in what follows a `=`.
 fn could_hide_a_command(w: &str) -> bool {
-    if w.contains(|c: char| !(c.is_alphanumeric() || "-_./:,=+@%".contains(c))) {
-        return true;
-    }
+    w.contains(|c: char| !(c.is_alphanumeric() || "-_./:,=+@%".contains(c)))
+        || option_could_hide_a_command(w)
+}
+
+/// The part of [`could_hide_a_command`] about options.
+fn option_could_hide_a_command(w: &str) -> bool {
     if let Some(long) = w.strip_prefix("--") {
-        let name = long.split_once('=').map_or(long, |(n, _)| n);
-        return !name.is_empty()
+        let (name, val) = long.split_once('=').unwrap_or((long, ""));
+        return (!name.is_empty()
             && ["split-string", "chdir"]
                 .iter()
-                .any(|n| n.starts_with(name));
+                .any(|n| n.starts_with(name)))
+            // (so this looks behind one `=` at most)
+            || (val.starts_with("--") && val.contains('='))
+            || option_could_hide_a_command(val);
     }
     w.strip_prefix('-').is_some_and(|flags| {
         flags.contains(['S', 'C']) || flags.chars().skip(1).any(|c| !c.is_ascii_digit())

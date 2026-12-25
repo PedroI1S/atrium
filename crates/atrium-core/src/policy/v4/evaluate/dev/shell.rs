@@ -2668,18 +2668,18 @@ fn code_texts_bounded(
     let p = env_payloads_bounded(argv, depth, cache, piped, unbounded_words, m);
     add(p, &mut payloads, m);
     let steps = unwrap_steps(argv, depth, cache, m);
-    if steps.len() >= MAX_STEPS {
-        // one more may have been left out, and with it an `env` of its own
-        // (issue 48, review round 2)
+    if steps.left_out {
+        // (issue 48, review round 2; a spent budget asks anyway)
         let entry = UnboundedUnknown {
             words: own_vec(argv, m),
             piped,
         };
-        if !unbounded_words.contains(&entry) {
+        let compared = unbounded_words.len().saturating_mul(strings_bytes(argv));
+        if !spent(m, compared) && !unbounded_words.contains(&entry) && !grow(unbounded_words, m) {
             unbounded_words.push(entry);
         }
     }
-    for step in steps {
+    for step in steps.kept {
         if step.first().is_some_and(|f| base(f, m) == "env") {
             let p = env_payloads_bounded(&step, depth, cache, piped, unbounded_words, m);
             add(p, &mut payloads, m);
@@ -2984,16 +2984,33 @@ fn take_opt(
     }
 }
 
+/// The commands [`unwrap_steps`] passes through, `MAX_STEPS` at most.
+#[derive(Default)]
+struct Steps {
+    kept: Vec<Vec<String>>,
+    /// An `env` step didn't fit (issue 48, review round 3). The others are
+    /// not noted: only an `env` step is read any further.
+    left_out: bool,
+}
+
+impl Steps {
+    /// Whether the caller keeps `step`: it is a new one, and there is room.
+    fn takes(&mut self, step: &[String], m: &mut ComputeBudget) -> bool {
+        if self.kept.len() < MAX_STEPS {
+            return !contains_vec(&self.kept, step, m);
+        }
+        if !self.left_out && step.first().is_some_and(|f| base(f, m) == "env") {
+            self.left_out = !holds_words(&self.kept, step, m);
+        }
+        false
+    }
+}
+
 /// Every intermediate argv of every reading of the wrappers in front of
 /// `argv` (substituted command words resolved): `env -i $(which env) -C ..
 /// cat x` passes through `env -C .. cat x` (M1-18, K1).
-fn unwrap_steps(
-    argv: &[String],
-    depth: u8,
-    cache: &mut LexCache,
-    m: &mut ComputeBudget,
-) -> Vec<Vec<String>> {
-    let mut steps: Vec<Vec<String>> = vec![];
+fn unwrap_steps(argv: &[String], depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> Steps {
+    let mut steps = Steps::default();
     let mut invs: Vec<(Vec<String>, bool)> = vec![];
     let mut unbounded = false;
     let mut choices = 0u32;
@@ -3044,8 +3061,8 @@ fn unwrap_steps(
         );
     }
     for r in extra_readings {
-        if steps.len() < MAX_STEPS && !contains_vec(&steps, &r, m) {
-            steps.push(r);
+        if steps.takes(&r, m) {
+            steps.kept.push(r);
         }
     }
     steps
@@ -3088,7 +3105,7 @@ fn unwrap_reading_steps(
     argv: &[String],
     mask: u32,
     resolve: Option<u8>,
-    mut steps: Option<&mut Vec<Vec<String>>>,
+    mut steps: Option<&mut Steps>,
     mut cache: Option<&mut LexCache>,
     mut unknown_invs: Option<&mut Vec<(Vec<String>, bool)>>,
     unbounded: &mut bool,
@@ -3115,10 +3132,9 @@ fn unwrap_reading_steps(
             continue;
         }
         if let Some(st) = steps.as_deref_mut()
-            && st.len() < MAX_STEPS
-            && !contains_vec(st, &a, m)
+            && st.takes(&a, m)
         {
-            st.push(own_vec(&a, m));
+            st.kept.push(own_vec(&a, m));
         }
         let b = base(first, m).into_owned();
         if !unwraps(&b) {
@@ -4590,6 +4606,31 @@ fn push_bounded_parts(
     }
 }
 
+/// Whether `out` holds the words `val`. Words of different lengths are told
+/// apart without reading them. `true` too once the budget is spent.
+fn holds_words<S: AsRef<str>>(out: &[Vec<String>], val: &[S], m: &mut ComputeBudget) -> bool {
+    for kept in out {
+        if spent(m, 1) {
+            return true;
+        }
+        let mut same = kept.len() == val.len();
+        for (k, w) in kept.iter().zip(val) {
+            let w = w.as_ref();
+            if !same {
+                break;
+            }
+            if spent(m, if k.len() == w.len() { w.len() } else { 1 }) {
+                return true;
+            }
+            same = k == w;
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
 /// [`push_bounded_vec`] of borrowed words, compared in place and copied only
 /// when they are kept.
 fn push_bounded_words(
@@ -4598,26 +4639,8 @@ fn push_bounded_words(
     unbounded: &mut bool,
     m: &mut ComputeBudget,
 ) {
-    if val.is_empty() {
+    if val.is_empty() || holds_words(out, val, m) {
         return;
-    }
-    for kept in out.iter() {
-        if spent(m, 1) {
-            return;
-        }
-        let mut same = kept.len() == val.len();
-        for (k, w) in kept.iter().zip(val) {
-            if !same {
-                break;
-            }
-            if spent(m, if k.len() == w.len() { w.len() } else { 1 }) {
-                return;
-            }
-            same = k == w;
-        }
-        if same {
-            return;
-        }
     }
     if out.len() >= MAX_UNKNOWN_EMIT {
         *unbounded = true;
