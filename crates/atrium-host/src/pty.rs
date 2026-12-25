@@ -2098,7 +2098,8 @@ fn parse_member(pid: u32, stat: &[u8]) -> io::Result<(i64, Member)> {
 /// whoever has the pid at that moment, and `None` if nobody has it.
 #[cfg(any(target_os = "macos", test))]
 trait Kernel {
-    /// The list, and what the kernel's clock said just before it was made.
+    /// The list, and what the kernel's clock said just before it was made, or 0
+    /// if that can't be told.
     fn list(&mut self, until: Deadline) -> io::Result<(Listing, u64)>;
     /// [`Unique::id`], also of a process that has exited.
     fn unique_id(&mut self, pid: u32) -> io::Result<Option<u64>>;
@@ -2353,6 +2354,43 @@ unsafe extern "C" {
     safe fn mach_absolute_time() -> u64;
 }
 
+/// The clock that [`macos_born`] tells the time by. 0, before every birth, if
+/// this process can't read it: a program for Intel on Apple silicon gets
+/// another scale from `mach_absolute_time` (measured on macOS 27.0.1), on which
+/// every birth would seem long ago.
+#[cfg(target_os = "macos")]
+fn macos_clock() -> u64 {
+    if is_translated() {
+        0
+    } else {
+        mach_absolute_time()
+    }
+}
+
+/// Whether this process runs under Rosetta. Yes as well if that can't be told.
+#[cfg(target_os = "macos")]
+fn is_translated() -> bool {
+    let mut translated: libc::c_int = 1;
+    let mut size = size_of::<libc::c_int>();
+    // SAFETY: the name ends in NUL, and the kernel writes at most `size` bytes
+    // into `translated`.
+    let failed = unsafe {
+        libc::sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&raw mut translated).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if failed == 0 {
+        translated != 0
+    } else {
+        // An Intel Mac doesn't know the name.
+        io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+    }
+}
+
 /// The process group of process `raw_pid`, or `None` if there is none. An
 /// exited one keeps its group until it is reaped (XNU's `reap_child_locked`),
 /// but `getpgid` doesn't find it.
@@ -2447,7 +2485,7 @@ fn macos_pids(until: Deadline) -> io::Result<(Vec<libc::pid_t>, u64)> {
         let mut pids: Vec<libc::pid_t> = vec![0; capacity];
         let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))
             .map_err(|_| io::Error::other("too many processes to list"))?;
-        let listed = mach_absolute_time();
+        let listed = macos_clock();
         // SAFETY: `pids` is valid for `bytes` bytes of writes, which is all
         // the kernel writes, and any bit pattern is a valid `pid_t`.
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
@@ -3946,6 +3984,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn this_kernel_answers_as_its_source_says() {
+        if is_translated() {
+            // Then births aren't used: see `macos_clock`.
+            assert_eq!(macos_clock(), 0);
+            return;
+        }
         let mut xnu = Xnu;
         let me = std::process::id();
         let my_id = xnu.unique_id(me).expect("ask").expect("my id");
