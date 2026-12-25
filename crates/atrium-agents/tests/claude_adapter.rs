@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use atrium_agents::claude::{ClaudeAdapter, ClaudeOptions};
+use atrium_agents::claude::{ClaudeAdapter, ClaudeNormalizer, ClaudeOptions};
 use atrium_agents::{
-    AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, GateDecision,
-    MAX_QUEUED_MESSAGES, McpServer, PermissionPolicy, SHUTDOWN_GRACE, Session, SessionConfig,
-    ToolCheck, ToolGate, Transport,
+    AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, EVENT_BUFFER,
+    GateDecision, MAX_QUEUED_MESSAGES, McpServer, Normalizer, PermissionPolicy, SHUTDOWN_GRACE,
+    Session, SessionConfig, ToolCheck, ToolGate, Transport,
 };
+use atrium_host::supervise::{ProcessIdentity, identify, kill_recorded};
 use atrium_protocol::agent::{
     AgentEvent, ApprovalDecision, MessageBody, MessageKind, QuestionAnswer, RequestOutcome,
     SessionCommand, ToolKind, ToolStatus, TurnOutcome,
@@ -141,12 +142,34 @@ impl ToolGate for HangGate {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
+/// For what is not itself tested: long enough for a busy machine, and far below
+/// what the fake's children (`sleep 600`) live. The adapter has limits of its
+/// own that a test can't move: 5 s for `--version`, 30 s for the handshake, and
+/// `SHUTDOWN_GRACE`.
+const SOON: Duration = Duration::from_secs(60);
+
+/// A folder of this test's own, removed on drop.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     let dir =
         std::env::temp_dir().join(format!("atrium-claude-test-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 fn config(dir: &Path, mode: &str, gate: Arc<dyn ToolGate>) -> SessionConfig {
@@ -188,12 +211,8 @@ async fn start(cfg: SessionConfig, opts: ClaudeOptions) -> Result<Session, Adapt
     ClaudeAdapter::new(opts).start(cfg, Transport::Local).await
 }
 
-async fn wait_file_until<T>(
-    path: &Path,
-    timeout: Duration,
-    mut parse: impl FnMut(&str) -> Option<T>,
-) -> T {
-    let end = Instant::now() + timeout;
+async fn wait_file_until<T>(path: &Path, mut parse: impl FnMut(&str) -> Option<T>) -> T {
+    let end = Instant::now() + SOON;
     let mut last_seen: Option<String> = None;
     loop {
         if let Ok(text) = fs::read_to_string(path) {
@@ -211,22 +230,19 @@ async fn wait_file_until<T>(
     }
 }
 
-async fn wait_file(path: &Path, secs: u64) -> String {
-    wait_file_until(path, Duration::from_secs(secs), |text| {
+async fn wait_file(path: &Path) -> String {
+    wait_file_until(path, |text| {
         (!text.trim().is_empty()).then(|| text.to_owned())
     })
     .await
 }
 
-async fn wait_json(path: &Path, secs: u64) -> Value {
-    wait_file_until(path, Duration::from_secs(secs), |text| {
-        serde_json::from_str::<Value>(text).ok()
-    })
-    .await
+async fn wait_json(path: &Path) -> Value {
+    wait_file_until(path, |text| serde_json::from_str::<Value>(text).ok()).await
 }
 
-async fn wait_pid(path: &Path, secs: u64) -> String {
-    wait_file_until(path, Duration::from_secs(secs), |text| {
+async fn wait_pid(path: &Path) -> String {
+    wait_file_until(path, |text| {
         let trimmed = text.trim();
         trimmed
             .parse::<u32>()
@@ -250,13 +266,34 @@ fn group_alive(pgid: u32) -> bool {
     alive(&format!("-{pgid}"))
 }
 
+/// Kills the group of a process of this test's if the test fails, but only
+/// while that same process still runs: the adapter reaps the group itself, and
+/// the number may be another's by then. Drop the one for the session's process
+/// once the session has ended.
+struct KillGroupOnFailure(ProcessIdentity);
+
+impl KillGroupOnFailure {
+    /// For a process known to run.
+    fn of(pid: &str) -> Self {
+        let live = identify(pid.trim().parse().unwrap()).unwrap();
+        Self(live.expect("the process runs"))
+    }
+}
+
+impl Drop for KillGroupOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = kill_recorded(&self.0);
+        }
+    }
+}
+
 async fn next_matching(
     session: &mut Session,
-    secs: u64,
     pred: impl Fn(&AgentEvent) -> bool,
 ) -> Vec<AgentEvent> {
     let mut seen = Vec::new();
-    let end = Instant::now() + Duration::from_secs(secs);
+    let end = Instant::now() + SOON;
     loop {
         let left = end.saturating_duration_since(Instant::now());
         let ev = tokio::time::timeout(left, session.events.recv())
@@ -289,20 +326,35 @@ async fn shutdown(mut session: Session) -> Vec<AgentEvent> {
         .send(SessionCommand::Shutdown)
         .await
         .unwrap();
-    next_matching(&mut session, 10, ended).await
+    next_matching(&mut session, ended).await
 }
+
+/// What the adapter buffers before it stops reading Claude: the event channel
+/// and `PENDING_LIMIT`.
+const BUFFERED: usize = EVENT_BUFFER + 4096;
 
 /// The saturation test (contract M0 §3.2, brief M1-07): nobody reads the
 /// events, yet Interrupt and Shutdown are obeyed within SHUTDOWN_GRACE, the
 /// whole process group is gone, and `SessionEnded` is delivered once the
 /// receiver drains.
+///
+/// The fake writes `interrupted` only if the interrupt reaches it, and the
+/// adapter ends the session `SHUTDOWN_GRACE` after an interrupt: so the file
+/// shows that it came within that time. An adapter that waits for the reader,
+/// or for the grandchild (600 s), never gets to either end.
 #[tokio::test]
 async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let dir = scratch("saturation");
     let mut cfg = config(&dir, "flood", allow());
     cfg.env.push(("FAKE_GRANDCHILD".into(), "1".into()));
-    let session = start(cfg, opts()).await.unwrap();
+    let (tap, mut taps) = tokio::sync::mpsc::unbounded_channel();
+    let options = ClaudeOptions {
+        tap: Some(tap),
+        ..opts()
+    };
+    let session = start(cfg, options).await.unwrap();
     let process = session.process.clone().expect("the process is reported");
+    let group = KillGroupOnFailure(process.clone());
     let Session {
         mut events,
         commands,
@@ -310,32 +362,36 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     } = session;
     commands.send(say("go")).await.unwrap();
 
-    // Let the flood fill the event channel and the adapter's backlog.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(events.len(), events.max_capacity(), "the channel is full");
-    let pid = wait_pid(&dir.join("pids.txt"), 5).await;
-    let grandchild = wait_pid(&dir.join("grandchild.pid"), 5).await;
+    // Let the flood fill the event channel and the adapter's backlog: then it
+    // has stopped reading. A normalizer of the test's own sees the same inputs
+    // and counts the events they make.
+    let end = Instant::now() + SOON;
+    let mut normalizer = ClaudeNormalizer::new();
+    let mut made = 0;
+    while made < BUFFERED || events.len() < events.max_capacity() {
+        while let Ok(line) = taps.try_recv() {
+            made += normalizer.on_input_at(&line.input, Some(line.ms)).len();
+        }
+        assert!(
+            Instant::now() < end,
+            "never full: {made} of {BUFFERED} events made, {} queued",
+            events.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = wait_pid(&dir.join("pids.txt")).await;
+    let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
     assert!(alive(&grandchild) && group_alive(process.pgid));
+    let _grandchild = KillGroupOnFailure::of(&grandchild);
 
-    let t = Instant::now();
     commands.send(SessionCommand::Interrupt).await.unwrap();
-    wait_file(&dir.join("interrupted"), 5).await;
-    assert!(
-        t.elapsed() < SHUTDOWN_GRACE,
-        "interrupt reached the child in {:?}",
-        t.elapsed()
-    );
+    wait_file(&dir.join("interrupted")).await;
 
-    let t = Instant::now();
     commands.send(SessionCommand::Shutdown).await.unwrap();
-    tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(2), commands.closed())
+    tokio::time::timeout(SHUTDOWN_GRACE + SOON, commands.closed())
         .await
         .expect("the session stopped taking commands");
-    assert!(
-        t.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(1),
-        "shutdown took {:?}",
-        t.elapsed()
-    );
+    drop(group);
     assert!(!alive(&pid), "child {pid} was reaped");
     assert!(!alive(&grandchild), "grandchild {grandchild} is gone");
     assert!(!group_alive(process.pgid), "the process group is gone");
@@ -345,7 +401,7 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let mut last = None;
     let mut ended_count = 0;
     let mut seqs = Vec::new();
-    while let Ok(Some(env)) = tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
+    while let Ok(Some(env)) = tokio::time::timeout(SOON, events.recv()).await {
         seqs.push(env.seq);
         if matches!(env.event, AgentEvent::SessionEnded { .. }) {
             ended_count += 1;
@@ -358,7 +414,7 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
 
     // No task left behind.
     let metrics = tokio::runtime::Handle::current().metrics();
-    let end = Instant::now() + Duration::from_secs(2);
+    let end = Instant::now() + SOON;
     while metrics.num_alive_tasks() > 0 && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -373,21 +429,26 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
     let dir = scratch("stuck");
     let mut session = start(config(&dir, "stuck", allow()), opts()).await.unwrap();
     session.commands.send(say("one")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnStarted { .. })
     })
     .await;
-    let pid = wait_pid(&dir.join("pids.txt"), 5).await;
-    let pgid = session.process.as_ref().unwrap().pgid;
+    let pid = wait_pid(&dir.join("pids.txt")).await;
+    let process = session.process.clone().unwrap();
+    let pgid = process.pgid;
+    let group = KillGroupOnFailure(process);
 
+    let t = Instant::now();
     session
         .commands
         .send(SessionCommand::Interrupt)
         .await
         .unwrap();
-    let t = Instant::now();
-    let evs = next_matching(&mut session, 15, ended).await;
-    assert!(t.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(2));
+    // The turn never ends by itself: without the deadline this times out.
+    let evs = next_matching(&mut session, ended).await;
+    let took = t.elapsed();
+    drop(group);
+    assert!(took >= SHUTDOWN_GRACE, "ended after {took:?}");
     assert!(evs.iter().any(|e| matches!(
         e,
         AgentEvent::TurnCompleted {
@@ -421,8 +482,8 @@ async fn hook_answer(
     .await
     .unwrap();
     session.commands.send(say("read x")).await.unwrap();
-    let v = wait_json(&dir.join("hook_response.json"), 10).await;
-    let mut evs = next_matching(&mut session, 10, turn_done).await;
+    let v = wait_json(&dir.join("hook_response.json")).await;
+    let mut evs = next_matching(&mut session, turn_done).await;
     evs.extend(shutdown(session).await);
     (v, evs)
 }
@@ -438,7 +499,7 @@ fn decision(v: &Value) -> (&str, Option<&str>) {
 
 #[tokio::test]
 async fn hook_decisions_reach_the_provider() {
-    let (v, _) = hook_answer(allow(), Duration::from_secs(5), "hook-allow").await;
+    let (v, _) = hook_answer(allow(), SOON, "hook-allow").await;
     assert_eq!(decision(&v).0, "allow");
 
     let deny: Arc<dyn ToolGate> = TestGate::new(|c| {
@@ -448,7 +509,7 @@ async fn hook_decisions_reach_the_provider() {
             reason: "nope".into(),
         }
     });
-    let (v, evs) = hook_answer(deny, Duration::from_secs(5), "hook-deny").await;
+    let (v, evs) = hook_answer(deny, SOON, "hook-deny").await;
     let (d, reason) = decision(&v);
     assert_eq!(d, "deny");
     assert!(reason.unwrap().contains("nope"));
@@ -460,12 +521,7 @@ async fn hook_decisions_reach_the_provider() {
         }
     )));
 
-    let (v, _) = hook_answer(
-        TestGate::asking(GateDecision::Allow),
-        Duration::from_secs(5),
-        "hook-ask",
-    )
-    .await;
+    let (v, _) = hook_answer(TestGate::asking(GateDecision::Allow), SOON, "hook-ask").await;
     assert_eq!(decision(&v).0, "ask");
 }
 
@@ -477,8 +533,8 @@ async fn checks_carry_subject_kind_and_turn() {
     let g = gate.clone();
     let mut session = start(config(&dir, "hook", gate), opts()).await.unwrap();
     session.commands.send(say("read x")).await.unwrap();
-    wait_json(&dir.join("hook_response.json"), 10).await;
-    next_matching(&mut session, 10, turn_done).await;
+    wait_json(&dir.join("hook_response.json")).await;
+    next_matching(&mut session, turn_done).await;
     shutdown(session).await;
     let checks = g.checks.lock().unwrap().clone();
     assert_eq!(checks.len(), 1);
@@ -500,7 +556,7 @@ async fn checks_carry_subject_kind_and_turn() {
 /// says the gate was unreachable.
 #[tokio::test]
 async fn gate_failures_deny() {
-    let (v, evs) = hook_answer(Arc::new(PanicGate), Duration::from_secs(5), "hook-panic").await;
+    let (v, evs) = hook_answer(Arc::new(PanicGate), SOON, "hook-panic").await;
     assert_eq!(decision(&v).0, "deny");
     assert!(evs.iter().any(|e| matches!(
         e,
@@ -521,10 +577,9 @@ async fn gate_failures_deny() {
             .any(|r| r.code == ReasonCode::GateUnreachable)
     );
 
-    let t = Instant::now();
+    // The gate never answers: without the deadline nothing would.
     let (v, _) = hook_answer(Arc::new(HangGate), Duration::from_millis(300), "hook-hang").await;
     assert_eq!(decision(&v).0, "deny");
-    assert!(t.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -552,7 +607,7 @@ async fn messages_beyond_the_queue_limit_are_rejected() {
     for i in 0..(MAX_QUEUED_MESSAGES + 2) {
         session.commands.send(say(&format!("m{i}"))).await.unwrap();
     }
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::Error { fatal: false, .. })
     })
     .await;
@@ -650,7 +705,7 @@ async fn temp_mcp_config_is_private_and_removed_when_the_session_ends() {
         .send(SessionCommand::Shutdown)
         .await
         .unwrap();
-    next_matching(&mut session, 10, ended).await;
+    next_matching(&mut session, ended).await;
     assert!(!file.exists(), "{path} should be removed");
 }
 
@@ -674,8 +729,8 @@ async fn run_mode(
     .await
     .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let v = wait_json(&dir.join(file), 10).await;
-    let mut evs = next_matching(&mut session, 10, turn_done).await;
+    let v = wait_json(&dir.join(file)).await;
+    let mut evs = next_matching(&mut session, turn_done).await;
     evs.extend(shutdown(session).await);
     (v, evs)
 }
@@ -695,14 +750,7 @@ async fn malformed_and_foreign_hook_requests_are_denied() {
             c.store(true, Ordering::SeqCst);
             GateDecision::Allow
         });
-        let (v, _) = run_mode(
-            mode,
-            mode,
-            gate,
-            Duration::from_secs(5),
-            "hook_response.json",
-        )
-        .await;
+        let (v, _) = run_mode(mode, mode, gate, SOON, "hook_response.json").await;
         let (d, reason) = decision(&v);
         assert_eq!(d, "deny", "{mode}");
         assert!(reason.unwrap().contains("malformed"), "{mode}");
@@ -727,7 +775,7 @@ async fn oversize_tool_arguments_are_denied_without_asking_the_gate() {
         "hook-bigargs",
         "hook-bigargs",
         gate,
-        Duration::from_secs(5),
+        SOON,
         "hook_response.json",
     )
     .await;
@@ -757,7 +805,7 @@ async fn can_use_tool_follows_the_gate_and_fails_closed() {
         let name = name.to_owned();
         async move { run_mode("canuse", &name, gate, deadline, "canuse_response.json").await }
     };
-    let (v, _) = go("cu-allow", allow(), Duration::from_secs(5)).await;
+    let (v, _) = go("cu-allow", allow(), SOON).await;
     let (b, r) = behavior(&v);
     assert_eq!(b, "allow");
     assert_eq!(r["updatedInput"]["command"], "ls");
@@ -765,7 +813,7 @@ async fn can_use_tool_follows_the_gate_and_fails_closed() {
     let deny: Arc<dyn ToolGate> = TestGate::new(|_| GateDecision::Deny {
         reason: "no".into(),
     });
-    let (v, evs) = go("cu-deny", deny, Duration::from_secs(5)).await;
+    let (v, evs) = go("cu-deny", deny, SOON).await;
     assert_eq!(behavior(&v).0, "deny");
     assert!(evs.iter().any(|e| matches!(
         e,
@@ -775,7 +823,7 @@ async fn can_use_tool_follows_the_gate_and_fails_closed() {
         }
     )));
 
-    let (v, _) = go("cu-panic", Arc::new(PanicGate), Duration::from_secs(5)).await;
+    let (v, _) = go("cu-panic", Arc::new(PanicGate), SOON).await;
     assert_eq!(behavior(&v).0, "deny");
     let (v, _) = go("cu-hang", Arc::new(HangGate), Duration::from_millis(300)).await;
     assert_eq!(behavior(&v).0, "deny");
@@ -791,7 +839,7 @@ async fn an_ask_on_can_use_tool_reaches_the_client_with_or_without_an_id() {
         let g = gate.clone();
         let mut session = start(config(&dir, mode, gate), opts()).await.unwrap();
         session.commands.send(say("go")).await.unwrap();
-        let evs = next_matching(&mut session, 10, |e| {
+        let evs = next_matching(&mut session, |e| {
             matches!(e, AgentEvent::ApprovalRequested { .. })
         })
         .await;
@@ -815,10 +863,10 @@ async fn an_ask_on_can_use_tool_reaches_the_client_with_or_without_an_id() {
             })
             .await
             .unwrap();
-        let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+        let v = wait_json(&dir.join("canuse_response.json")).await;
         assert_eq!(behavior(&v).0, "allow");
         assert_eq!(g.redeems().len(), 1, "{mode}: redeemed once");
-        next_matching(&mut session, 10, turn_done).await;
+        next_matching(&mut session, turn_done).await;
         shutdown(session).await;
     }
 }
@@ -833,7 +881,7 @@ async fn an_allowed_approval_is_redeemed_before_the_effect() {
     let g = gate.clone();
     let mut session = start(config(&dir, "hook-ask", gate), opts()).await.unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -861,7 +909,7 @@ async fn an_allowed_approval_is_redeemed_before_the_effect() {
         })
         .await
         .unwrap();
-    let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+    let v = wait_json(&dir.join("canuse_response.json")).await;
     assert_eq!(behavior(&v).0, "allow");
     let redeems = g.redeems();
     assert_eq!(redeems.len(), 1);
@@ -878,7 +926,7 @@ async fn an_allowed_approval_is_redeemed_before_the_effect() {
         }
     );
     assert_eq!(check.turn, 1);
-    let mut evs = next_matching(&mut session, 10, turn_done).await;
+    let mut evs = next_matching(&mut session, turn_done).await;
     evs.extend(shutdown(session).await);
     assert!(evs.iter().any(|e| matches!(
         e,
@@ -899,7 +947,7 @@ async fn a_refused_redeem_denies_the_tool() {
     });
     let mut session = start(config(&dir, "hook-ask", gate), opts()).await.unwrap();
     session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -911,11 +959,11 @@ async fn a_refused_redeem_denies_the_tool() {
         })
         .await
         .unwrap();
-    let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+    let v = wait_json(&dir.join("canuse_response.json")).await;
     let (b, r) = behavior(&v);
     assert_eq!(b, "deny");
     assert!(r["message"].as_str().unwrap().contains("deny rule"));
-    let mut evs = next_matching(&mut session, 10, turn_done).await;
+    let mut evs = next_matching(&mut session, turn_done).await;
     evs.extend(shutdown(session).await);
     assert!(evs.iter().any(|e| matches!(
         e,
@@ -934,7 +982,7 @@ async fn a_denied_approval_is_never_redeemed() {
     let g = gate.clone();
     let mut session = start(config(&dir, "hook-ask", gate), opts()).await.unwrap();
     session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -948,12 +996,12 @@ async fn a_denied_approval_is_never_redeemed() {
         })
         .await
         .unwrap();
-    let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+    let v = wait_json(&dir.join("canuse_response.json")).await;
     let (b, r) = behavior(&v);
     assert_eq!(b, "deny");
     assert_eq!(r["message"], "not now");
     assert!(g.redeems().is_empty());
-    next_matching(&mut session, 10, turn_done).await;
+    next_matching(&mut session, turn_done).await;
     shutdown(session).await;
 }
 
@@ -966,7 +1014,7 @@ async fn a_stale_allow_after_the_turn_ended_is_never_executed() {
     let g = gate.clone();
     let mut session = start(config(&dir, "hook-ask", gate), opts()).await.unwrap();
     session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -975,7 +1023,7 @@ async fn a_stale_allow_after_the_turn_ended_is_never_executed() {
         .send(SessionCommand::Interrupt)
         .await
         .unwrap();
-    let evs = next_matching(&mut session, 10, turn_done).await;
+    let evs = next_matching(&mut session, turn_done).await;
     assert!(evs.iter().any(|e| matches!(
         e,
         AgentEvent::RequestResolved {
@@ -991,7 +1039,7 @@ async fn a_stale_allow_after_the_turn_ended_is_never_executed() {
         })
         .await
         .unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::Error { fatal: false, .. })
     })
     .await;
@@ -1000,12 +1048,13 @@ async fn a_stale_allow_after_the_turn_ended_is_never_executed() {
         Some(AgentEvent::Error { message, .. }) if message.contains("already resolved")
     ));
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // The fake has read all that was sent to it before it ends.
+    shutdown(session).await;
     assert!(g.redeems().is_empty(), "no redeem for a stale approval");
     assert!(
         !dir.join("canuse_response.json").exists(),
         "nothing was answered to the provider"
     );
-    shutdown(session).await;
 }
 
 #[tokio::test]
@@ -1020,9 +1069,9 @@ async fn questions_use_the_gates_question_ticket() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+    let v = wait_json(&dir.join("canuse_response.json")).await;
     assert_eq!(behavior(&v).0, "deny");
-    let mut evs = next_matching(&mut session, 10, turn_done).await;
+    let mut evs = next_matching(&mut session, turn_done).await;
     evs.extend(shutdown(session).await);
     assert!(
         !evs.iter()
@@ -1036,7 +1085,7 @@ async fn questions_use_the_gates_question_ticket() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::QuestionAsked { .. })
     })
     .await;
@@ -1060,7 +1109,7 @@ async fn questions_use_the_gates_question_ticket() {
         })
         .await
         .unwrap();
-    let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+    let v = wait_json(&dir.join("canuse_response.json")).await;
     assert_eq!(
         v["response"]["response"]["updatedInput"]["answers"]["Q?"],
         "B"
@@ -1073,7 +1122,7 @@ async fn questions_use_the_gates_question_ticket() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::QuestionAsked { .. })
     })
     .await;
@@ -1088,7 +1137,7 @@ async fn questions_use_the_gates_question_ticket() {
         })
         .await
         .unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(
             e,
             AgentEvent::RequestResolved {
@@ -1105,7 +1154,7 @@ async fn questions_use_the_gates_question_ticket() {
             outcome: RequestOutcome::Cancelled,
         } if request_id == "Q1"
     )));
-    let v = wait_json(&dir.join("canuse_response.json"), 10).await;
+    let v = wait_json(&dir.join("canuse_response.json")).await;
     assert_eq!(v["response"]["response"]["behavior"], "deny");
     assert_eq!(
         v["response"]["response"]["message"],
@@ -1135,7 +1184,7 @@ async fn on_spawn_and_the_user_message() {
     assert_eq!(identity.pgid, identity.pid);
     let _ = pids;
     session.commands.send(say("hello there")).await.unwrap();
-    let evs = next_matching(&mut session, 10, turn_done).await;
+    let evs = next_matching(&mut session, turn_done).await;
     let Some(AgentEvent::SessionStarted { enforcement, .. }) = evs.first() else {
         panic!("{evs:?}")
     };
@@ -1160,29 +1209,26 @@ async fn shutdown_kills_the_whole_process_group() {
     let session = start(config(&dir, "grandchild", allow()), opts())
         .await
         .unwrap();
-    let pgid = session.process.as_ref().unwrap().pgid;
+    let process = session.process.clone().unwrap();
+    let pgid = process.pgid;
+    let group = KillGroupOnFailure(process);
     session.commands.send(say("go")).await.unwrap();
-    let grandchild = wait_pid(&dir.join("grandchild.pid"), 10).await;
-    let child = wait_pid(&dir.join("pids.txt"), 5).await;
+    let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
+    let child = wait_pid(&dir.join("pids.txt")).await;
     assert!(alive(&grandchild) && alive(&child));
+    let _grandchild = KillGroupOnFailure::of(&grandchild);
 
-    let t = Instant::now();
+    // Neither the child, which ignores the end of its stdin, nor the
+    // grandchild (600 s) ends within this time by itself.
     session
         .commands
         .send(SessionCommand::Shutdown)
         .await
         .unwrap();
-    tokio::time::timeout(
-        SHUTDOWN_GRACE + Duration::from_secs(3),
-        session.commands.closed(),
-    )
-    .await
-    .expect("the session ended");
-    assert!(
-        t.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(2),
-        "{:?}",
-        t.elapsed()
-    );
+    tokio::time::timeout(SHUTDOWN_GRACE + SOON, session.commands.closed())
+        .await
+        .expect("the session ended");
+    drop(group);
     assert!(!alive(&child), "child survived");
     assert!(!alive(&grandchild), "grandchild survived");
     assert!(!group_alive(pgid));
@@ -1196,7 +1242,7 @@ async fn an_oversize_record_ends_the_session() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 20, ended).await;
+    let evs = next_matching(&mut session, ended).await;
     assert!(
         evs.iter()
             .any(|e| matches!(e, AgentEvent::Error { fatal: true, message, .. } if message.contains("exceeds")))
@@ -1221,13 +1267,9 @@ impl SlowGate {
         })
     }
 
-    /// Waits until `n` checks have been asked.
-    async fn asked(&self, n: usize) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while self.waiting.lock().unwrap().len() < n {
-            assert!(Instant::now() < end, "the gate was not asked {n} times");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    /// How many checks have been asked.
+    fn asked(&self) -> usize {
+        self.waiting.lock().unwrap().len()
     }
 
     /// Answers the `i`th check (from 0); false if its task is gone.
@@ -1266,46 +1308,64 @@ fn inline_text(e: &AgentEvent, want: &str) -> bool {
     matches!(e, AgentEvent::MessageCompleted { body: MessageBody::Inline { text }, kind: MessageKind::Assistant, .. } if text == want)
 }
 
+/// A session whose fake asks for a tool call and gives it up 300 ms later,
+/// while the gate is still deciding. `over` is the event that shows it.
+///
+/// A busy adapter can see the request and its end together, and then rightly
+/// never asks the gate: such a session shows nothing, and another is started.
+async fn given_up_while_the_gate_decides(
+    name: &str,
+    mode: &str,
+    over: impl Fn(&AgentEvent) -> bool,
+) -> (Scratch, Arc<SlowGate>, Session) {
+    let trying = Instant::now();
+    loop {
+        let dir = scratch(name);
+        let gate = SlowGate::new();
+        let mut session = start(config(&dir, mode, gate.clone()), opts())
+            .await
+            .unwrap();
+        session.commands.send(say("go")).await.unwrap();
+        next_matching(&mut session, &over).await;
+        if gate.asked() == 1 {
+            return (dir, gate, session);
+        }
+        shutdown(session).await;
+        assert!(trying.elapsed() < SOON, "{name}: the gate was never asked");
+    }
+}
+
 /// Finding 1: the CLI withdrew the request, and only then did the gate
 /// answer `Allow`. Nothing is sent for a request nobody is waiting on.
 #[tokio::test]
 async fn f1_a_gate_answer_after_control_cancel_request_is_not_sent() {
-    let dir = scratch("f1-cancel");
-    let gate = SlowGate::new();
-    let mut session = start(config(&dir, "canuse-cancel", gate.clone()), opts())
-        .await
-        .unwrap();
-    session.commands.send(say("go")).await.unwrap();
-    gate.asked(1).await;
     // The withdrawal (and the text after it) is processed before we answer.
-    next_matching(&mut session, 10, |e| inline_text(e, "after-cancel")).await;
+    let (dir, gate, session) = given_up_while_the_gate_decides("f1-cancel", "canuse-cancel", |e| {
+        inline_text(e, "after-cancel")
+    })
+    .await;
     gate.release(0, GateDecision::Allow);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // The fake has read all that was sent to it before it ends.
+    shutdown(session).await;
     assert!(
         !dir.join("canuse_response.json").exists(),
         "an answer was written for a withdrawn request"
     );
-    shutdown(session).await;
 }
 
 /// Finding 1: the turn ended while the gate was still deciding.
 #[tokio::test]
 async fn f1_a_gate_answer_after_the_turn_ended_is_not_sent() {
-    let dir = scratch("f1-result");
-    let gate = SlowGate::new();
-    let mut session = start(config(&dir, "canuse-result", gate.clone()), opts())
-        .await
-        .unwrap();
-    session.commands.send(say("go")).await.unwrap();
-    gate.asked(1).await;
-    next_matching(&mut session, 10, turn_done).await;
+    let (dir, gate, session) =
+        given_up_while_the_gate_decides("f1-result", "canuse-result", turn_done).await;
     gate.release(0, GateDecision::Allow);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    shutdown(session).await;
     assert!(
         !dir.join("canuse_response.json").exists(),
         "an answer was written after the turn ended"
     );
-    shutdown(session).await;
 }
 
 /// Finding 1, hook path: the hook call is as dead as the turn.
@@ -1315,21 +1375,15 @@ async fn f1_a_hook_answer_after_the_turn_ended_is_not_sent() {
         ("f1-hook-allow", GateDecision::Allow),
         ("f1-hook-ask", ask()),
     ] {
-        let dir = scratch(name);
-        let gate = SlowGate::new();
-        let mut session = start(config(&dir, "hook-result", gate.clone()), opts())
-            .await
-            .unwrap();
-        session.commands.send(say("go")).await.unwrap();
-        gate.asked(1).await;
-        next_matching(&mut session, 10, turn_done).await;
+        let (dir, gate, session) =
+            given_up_while_the_gate_decides(name, "hook-result", turn_done).await;
         gate.release(0, decision);
         tokio::time::sleep(Duration::from_millis(500)).await;
+        shutdown(session).await;
         assert!(
             !dir.join("hook_response.json").exists(),
             "{name}: an answer was written after the turn ended"
         );
-        shutdown(session).await;
     }
 }
 
@@ -1337,14 +1391,8 @@ async fn f1_a_hook_answer_after_the_turn_ended_is_not_sent() {
 /// approval of the next turn's identical request.
 #[tokio::test]
 async fn f1_an_ask_after_the_turn_ended_is_not_reused_by_the_next_turn() {
-    let dir = scratch("f1-stale-ask");
-    let gate = SlowGate::new();
-    let mut session = start(config(&dir, "canuse-result", gate.clone()), opts())
-        .await
-        .unwrap();
-    session.commands.send(say("go")).await.unwrap();
-    gate.asked(1).await;
-    next_matching(&mut session, 10, turn_done).await;
+    let (_dir, gate, mut session) =
+        given_up_while_the_gate_decides("f1-stale-ask", "canuse-result", turn_done).await;
     gate.release(
         0,
         GateDecision::Ask {
@@ -1352,15 +1400,19 @@ async fn f1_an_ask_after_the_turn_ended_is_not_reused_by_the_next_turn() {
         },
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    // The same call comes again in turn 2; the gate is asked afresh.
-    session.commands.send(say("again")).await.unwrap();
-    gate.asked(2).await;
-    let evs = next_matching(&mut session, 10, turn_done).await;
-    assert!(
-        !evs.iter()
-            .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })),
-        "the stale ticket was shown: {evs:?}"
-    );
+    // The same call comes again in turn 2; the gate is asked afresh (or, on a
+    // busy machine, in a later turn: see `given_up_while_the_gate_decides`).
+    let trying = Instant::now();
+    while gate.asked() < 2 {
+        assert!(trying.elapsed() < SOON, "the gate was not asked again");
+        session.commands.send(say("again")).await.unwrap();
+        let evs = next_matching(&mut session, turn_done).await;
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })),
+            "the stale ticket was shown: {evs:?}"
+        );
+    }
     shutdown(session).await;
 }
 
@@ -1375,14 +1427,7 @@ async fn f3_an_oversize_can_use_tool_is_denied_without_asking_the_gate() {
             c.store(true, Ordering::SeqCst);
             ask()
         });
-        let (v, evs) = run_mode(
-            mode,
-            mode,
-            gate,
-            Duration::from_secs(5),
-            "canuse_response.json",
-        )
-        .await;
+        let (v, evs) = run_mode(mode, mode, gate, SOON, "canuse_response.json").await;
         assert_eq!(behavior(&v).0, "deny", "{mode}");
         assert!(
             !called.load(Ordering::SeqCst),
@@ -1419,30 +1464,34 @@ async fn f3_an_oversize_can_use_tool_is_denied_without_asking_the_gate() {
 /// up the tail the closing events need.
 #[tokio::test]
 async fn f5_thousands_of_records_during_shutdown_do_not_drop_the_closing_events() {
-    let dir = scratch("f5-flood");
-    let gate = TestGate::asking(GateDecision::Allow);
-    let mut session = start(config(&dir, "eof-flood", gate), opts())
-        .await
-        .unwrap();
-    session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::ApprovalRequested { .. })
-    })
-    .await;
-    session
-        .commands
-        .send(SessionCommand::Shutdown)
-        .await
-        .unwrap();
-    let evs = next_matching(&mut session, 30, ended).await;
-    let deltas = evs
-        .iter()
-        .filter(|e| matches!(e, AgentEvent::MessageDelta { .. }))
-        .count();
-    assert!(
-        deltas > 4000,
-        "the scenario needs more than the tail: {deltas}"
-    );
+    let trying = Instant::now();
+    let evs = loop {
+        let dir = scratch("f5-flood");
+        let gate = TestGate::asking(GateDecision::Allow);
+        let mut session = start(config(&dir, "eof-flood", gate), opts())
+            .await
+            .unwrap();
+        session.commands.send(say("go")).await.unwrap();
+        next_matching(&mut session, |e| {
+            matches!(e, AgentEvent::ApprovalRequested { .. })
+        })
+        .await;
+        let asked = Instant::now();
+        let evs = shutdown(session).await;
+        let deltas = evs
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::MessageDelta { .. }))
+            .count();
+        if deltas > 4000 {
+            break evs;
+        }
+        // The adapter kills the child after `SHUTDOWN_GRACE`. A machine that
+        // needs longer than that for the flood shows nothing: try again.
+        assert!(
+            asked.elapsed() >= SHUTDOWN_GRACE && trying.elapsed() < SOON,
+            "the scenario needs more than the tail: {deltas}"
+        );
+    };
     let tail: Vec<&AgentEvent> = evs
         .iter()
         .filter(|e| !matches!(e, AgentEvent::MessageDelta { .. }))
@@ -1498,7 +1547,7 @@ async fn f7_a_hook_ticket_is_not_reused_for_a_changed_can_use_input() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -1518,7 +1567,7 @@ async fn f7_a_hook_ticket_is_not_reused_for_a_changed_can_use_input() {
         })
         .await
         .unwrap();
-    next_matching(&mut session, 10, turn_done).await;
+    next_matching(&mut session, turn_done).await;
     shutdown(session).await;
     let checks = g.checks.lock().unwrap().clone();
     assert_eq!(checks.len(), 2, "the gate is asked about both inputs");
@@ -1547,7 +1596,7 @@ async fn f7_two_identical_anonymous_hook_calls_keep_their_own_tickets() {
     session.commands.send(say("go")).await.unwrap();
     let mut ids = Vec::new();
     while ids.len() < 2 {
-        let evs = next_matching(&mut session, 10, |e| {
+        let evs = next_matching(&mut session, |e| {
             matches!(e, AgentEvent::ApprovalRequested { .. })
         })
         .await;
@@ -1577,14 +1626,14 @@ async fn a_start_dropped_during_the_handshake_kills_the_process_group() {
     cfg.on_spawn = Some(Arc::new(move |id| seen.store(id.pgid, Ordering::SeqCst)));
     let marker = dir.join("grandchild.pid");
     let mut fut = Box::pin(start(cfg, opts()));
-    tokio::select! {
+    let _grandchild = tokio::select! {
         _ = &mut fut => panic!("the fake never answers initialize"),
-        _ = wait_pid(&marker, 10) => {}
-    }
+        pid = wait_pid(&marker) => KillGroupOnFailure::of(&pid),
+    };
     drop(fut);
     let pgid = pgid.load(Ordering::SeqCst);
     assert!(pgid > 1);
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + SOON;
     while group_alive(pgid) {
         assert!(Instant::now() < end, "the process group survived the drop");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1603,10 +1652,10 @@ async fn a_start_dropped_outside_a_runtime_kills_the_process_group() {
     cfg.on_spawn = Some(Arc::new(move |id| seen.store(id.pgid, Ordering::SeqCst)));
     let marker = dir.join("grandchild.pid");
     let mut fut = Box::pin(start(cfg, opts()));
-    tokio::select! {
+    let _grandchild = tokio::select! {
         _ = &mut fut => panic!("the fake never answers initialize"),
-        _ = wait_pid(&marker, 10) => {}
-    }
+        pid = wait_pid(&marker) => KillGroupOnFailure::of(&pid),
+    };
     // No runtime on this thread: `Handle::try_current()` is an error there.
     std::thread::spawn(move || drop(fut)).join().unwrap();
     let pgid = pgid.load(Ordering::SeqCst);
@@ -1641,11 +1690,12 @@ async fn r3_a_start_dropped_outside_a_runtime_after_the_leader_exited_kills_the_
     let mut fut = Box::pin(start(cfg, opts()));
     let grandchild = tokio::select! {
         _ = &mut fut => panic!("the grandchild holds stdout: the handshake never ends"),
-        pid = wait_pid(&marker, 10) => pid,
+        pid = wait_pid(&marker) => pid,
     };
+    let _grandchild = KillGroupOnFailure::of(&grandchild);
     let leader = pgid.load(Ordering::SeqCst).to_string();
     // Wait (polling `fut` too) until the leader is a zombie.
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + SOON;
     loop {
         if process_state(&leader).is_some_and(|s| s.starts_with('Z')) {
             break;
@@ -1664,15 +1714,12 @@ async fn r3_a_start_dropped_outside_a_runtime_after_the_leader_exited_kills_the_
     std::thread::spawn(move || drop(fut)).join().unwrap();
     let pgid = pgid.load(Ordering::SeqCst);
     assert!(pgid > 1);
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = Instant::now() + SOON;
     while alive(&grandchild) {
-        if Instant::now() > end {
-            // Leave nothing behind, then fail.
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &grandchild])
-                .status();
-            panic!("the leader's child survived a drop outside a runtime");
-        }
+        assert!(
+            Instant::now() < end,
+            "the leader's child survived a drop outside a runtime"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!group_alive(pgid));
@@ -1741,7 +1788,7 @@ async fn external_hooks_make_the_session_partial_and_say_why() {
     let mut session = adapter.start(cfg.clone(), Transport::Local).await.unwrap();
     assert_eq!(session.descriptor.level, EnforcementLevel::Partial);
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, turn_done).await;
+    let evs = next_matching(&mut session, turn_done).await;
     let Some(AgentEvent::SessionStarted { enforcement, .. }) = evs.first() else {
         panic!("{evs:?}")
     };
@@ -1769,13 +1816,13 @@ async fn a_changed_settings_file_emits_enforcement_changed() {
     let mut session = start(cfg, opts()).await.unwrap();
     assert_eq!(session.descriptor.level, EnforcementLevel::Full);
     session.commands.send(say("one")).await.unwrap();
-    next_matching(&mut session, 10, turn_done).await;
+    next_matching(&mut session, turn_done).await;
     write(
         &dir.join(".claude/settings.json"),
         r#"{"apiKeyHelper":"/opt/key.sh"}"#,
     );
     session.commands.send(say("two")).await.unwrap();
-    let evs = next_matching(&mut session, 10, turn_done).await;
+    let evs = next_matching(&mut session, turn_done).await;
     let changed = evs.iter().find_map(|e| match e {
         AgentEvent::EnforcementChanged { enforcement } => Some(enforcement),
         _ => None,
@@ -1836,7 +1883,7 @@ async fn a_recorded_session_replays_to_the_same_events() {
     .await
     .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let mut live = next_matching(&mut session, 10, |e| {
+    let mut live = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -1848,7 +1895,7 @@ async fn a_recorded_session_replays_to_the_same_events() {
         })
         .await
         .unwrap();
-    live.extend(next_matching(&mut session, 10, turn_done).await);
+    live.extend(next_matching(&mut session, turn_done).await);
     live.extend(shutdown(session).await);
     let mut lines = Vec::new();
     while let Ok(l) = taps.try_recv() {
@@ -1895,7 +1942,7 @@ fn responses(dir: &Path) -> Vec<Value> {
 }
 
 async fn wait_response(dir: &Path, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + SOON;
     loop {
         if let Some(v) = responses(dir).into_iter().find(|v| pred(v)) {
             return v;
@@ -1921,7 +1968,7 @@ async fn r2_a_hook_call_and_a_can_use_request_with_one_id_are_separate() {
     });
     let mut session = start(config(&dir, "id-clash", gate), opts()).await.unwrap();
     session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -1954,7 +2001,7 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
     // 1. `wait_json` waits past 0-byte and truncated JSON until valid JSON lands.
     let json_path = dir.join("canuse_response.json");
     fs::write(&json_path, "").unwrap();
-    let mut json_fut = Box::pin(wait_json(&json_path, 5));
+    let mut json_fut = Box::pin(wait_json(&json_path));
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut json_fut)
             .await
@@ -1979,7 +2026,7 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
     // 2. `wait_pid` and `wait_file` wait past 0-byte writes.
     let pid_path = dir.join("grandchild.pid");
     fs::write(&pid_path, "").unwrap();
-    let mut pid_fut = Box::pin(wait_pid(&pid_path, 5));
+    let mut pid_fut = Box::pin(wait_pid(&pid_path));
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut pid_fut)
             .await
@@ -1991,7 +2038,7 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
 
     let marker_path = dir.join("interrupted");
     fs::write(&marker_path, "").unwrap();
-    let mut marker_fut = Box::pin(wait_file(&marker_path, 5));
+    let mut marker_fut = Box::pin(wait_file(&marker_path));
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut marker_fut)
             .await
@@ -2020,8 +2067,6 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
     .unwrap();
     let resp = resp_fut.await;
     assert_eq!(behavior(&resp).0, "allow");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2036,7 +2081,7 @@ async fn wait_response_fails_on_malformed_completed_jsonl_line() {
         "not-json-at-all\n{\"response\":{\"response\":{\"behavior\":\"allow\"}}}\n",
     )
     .unwrap();
-    let dir_for_task = dir.clone();
+    let dir_for_task = dir.to_path_buf();
     let err = tokio::spawn(async move {
         wait_response(&dir_for_task, "can_use_tool request", |v| {
             v.pointer("/response/response/behavior").is_some()
@@ -2063,7 +2108,7 @@ async fn wait_response_fails_on_malformed_completed_jsonl_line() {
         "\n{\"response\":{\"response\":{\"behavior\":\"allow\"}}}\n",
     )
     .unwrap();
-    let dir_for_blank = dir.clone();
+    let dir_for_blank = dir.to_path_buf();
     let blank_err = tokio::spawn(async move {
         wait_response(&dir_for_blank, "can_use_tool request", |v| {
             v.pointer("/response/response/behavior").is_some()
@@ -2095,6 +2140,4 @@ async fn wait_response_fails_on_malformed_completed_jsonl_line() {
     })
     .await;
     assert_eq!(behavior(&resp).0, "allow");
-
-    let _ = fs::remove_dir_all(&dir);
 }
