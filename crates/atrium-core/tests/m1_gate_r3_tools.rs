@@ -392,6 +392,22 @@ impl World {
         }
     }
 
+    /// [`Self::at`] with each setting's own verdict: the FullAccess one is
+    /// not read through [`full_access_column`].
+    fn direct(&mut self, cwd: &Path, settings: &[Setting], line: &str, want: Want) {
+        for s in settings {
+            let d = block_on(self.gate(cwd, s).check(&cmd_check(line)));
+            if !matches(&d, want) {
+                let at = cwd.strip_prefix(&self.t.root).unwrap_or(cwd).display();
+                self.report.push(format!(
+                    "{line:?} at {at} [{}]: wanted {want:?}, got {}",
+                    s.label,
+                    shown(&d)
+                ));
+            }
+        }
+    }
+
     /// Checks `line` in the project.
     fn cmd(&mut self, settings: &[Setting], line: &str, want: Want) {
         let p = self.proj.clone();
@@ -1584,6 +1600,154 @@ fn m2s1_06_grep_color_takes_no_next_word() {
     ] {
         w.cmd(&[home_any(), full_access()], line, Want::Allow);
     }
+    w.finish();
+}
+
+/// Issue 28: macOS `grep` takes `--context[=NUM]`, GNU `--context NUM`.
+/// The best-effort pass reads a line with a bare one both ways, and counts
+/// it as a walk if either build walks. `~/.ssh/work` leads to
+/// `~/vault/work`, and `~/.config/gh` holds a credential file, so a walk of
+/// `vault` or `.config/gh*` is a hard deny.
+#[test]
+fn i28_a_bare_context_hides_no_recursive_search() {
+    let mut w = World::new();
+    w.t.write("vault/work/id_work", "PRIVATE KEY");
+    symlink(w.home().join("vault/work"), w.home().join(".ssh/work")).unwrap();
+    w.t.write(".config/gh/hosts.yml", "oauth_token: x");
+    let home_dir = w.home().to_path_buf();
+    let vault = home_dir.join("vault");
+    let hard = Want::Hard("credential-read");
+    let settings = all_settings(&["grep"]);
+    // recursive on macOS; on GNU `-r` is the option's value
+    w.direct(&vault, &settings, "grep -e x --context -r .", hard);
+    w.direct(
+        &home_dir,
+        &settings,
+        "grep -e x --context -r .config/gh*",
+        hard,
+    );
+    for tool in ["grep", "egrep", "fgrep", "zgrep", "ggrep", "rgrep"] {
+        let line = format!("{tool} -e x --context -r vault");
+        w.direct(&home_dir, &all_settings(&[tool]), &line, hard);
+    }
+    for line in [
+        // macOS: `-e` takes `--`, so `-r` is still an option
+        "grep --context -e -- -r vault",
+        // macOS: an option that counts as recursive without a reading
+        "grep -e x --context -R vault",
+        // both builds
+        "grep --context 3 -r x vault",
+        // recursive on GNU, where the word after `--context` is its value;
+        // only the best-effort pass reads the text of an `eval`
+        "eval 'grep --context -A -r x vault'",
+        "eval 'grep --context --regexp -r x vault'",
+        "eval 'grep --context -- -r x vault'",
+        // the shortened spellings are unknown, so they count as recursive
+        "grep -e x --contex -r vault",
+        "grep -e x --cont vault",
+    ] {
+        w.direct(&home_dir, &settings, line, hard);
+    }
+    // no build searches a tree here, whatever a pattern or a value looks
+    // like (review round 1, finding 1)
+    let open = [home(), home_any(), full_access()];
+    for line in [
+        "grep --context 3 -e x vault",
+        "grep --context=3 -e x vault",
+        "grep -e x -C -r vault",
+        "grep -e x --context=3 -- -r vault",
+        "grep --context 3 -e -r vault",
+        "grep --context 3 -- -r vault",
+        "grep --context 3 -- --flag vault",
+        "grep --context 3 -e -foo vault",
+        "grep --context 3 -e - vault",
+        "grep --context 3 -e '->' vault",
+        "grep --context 3 -- '- [ ]' vault",
+        "grep --context 3 --regexp --dry-run vault",
+        "grep -n --context 3 -m 5 -e --recursive vault",
+        "grep --context 3 --group-separator --- foo vault",
+        "grep --context 3 --label - foo vault",
+        "grep --context 3 --context 5 -e --flag vault",
+    ] {
+        w.direct(&home_dir, &open, line, Want::Allow);
+    }
+    // (Home asks for a glob)
+    for line in [
+        "grep --context 3 -e --flag .config/gh*",
+        "grep --context 3 -- --flag .config/gh*",
+        "grep --context 3 --group-separator --- foo .config/gh*",
+    ] {
+        w.direct(&home_dir, &open[1..], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// Issue 28: the model reads `--context` as GNU does, with a value. Read as
+/// an unknown option, the lines with `--include` or `**` would lose their
+/// hard denies (#122): a filter after an unknown option is dropped, and
+/// D-P011 doesn't read the words after it. The others would keep theirs.
+#[test]
+fn i28_words_after_context_keep_their_hard_denies() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let proj = w.proj.clone();
+    let hard = Want::Hard("credential-read");
+    let settings = all_settings(&["grep"]);
+    for line in [
+        "grep -r --context 3 --include=.npmrc token ~",
+        "grep -r --context 3 --include .npmrc token ~",
+        "grep -r -e '^' --context 3 --include=klink .",
+        "grep -R -e '^' --context 2",
+        "grep -e '^' --context=2 sub/klink",
+    ] {
+        w.direct(&proj, &settings, line, hard);
+    }
+    // found by D-P011, which FullAccess skips
+    let blocked = [home(), home_prefix(&["grep"]), home_any()];
+    for line in [
+        "grep --context 2 -dsub/klink '^' empty",
+        "grep -e '^' --context sub/klink",
+        "grep -e '^' --context sub/**/klink",
+        "grep -C sub/klink '^' empty",
+    ] {
+        w.direct(&proj, &blocked, line, hard);
+        w.direct(&proj, &[full_access()], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// Issue 28: ordinary lines with a context run as before. A shortened
+/// spelling is an option Atrium doesn't know, with or without its value,
+/// though `grep` reads `--contex=3` as `--context=3`: stricter on purpose.
+#[test]
+fn i28_context_spellings_keep_their_verdicts() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("README.md", "x");
+    let proj = w.proj.clone();
+    let home_dir = w.home().to_path_buf();
+    for line in [
+        "grep --context 3 foo README.md",
+        "grep --context=3 foo README.md",
+        "grep -C 3 foo README.md",
+        "grep -C3 foo README.md",
+    ] {
+        let open = [home(), home_any(), full_access()];
+        w.direct(&proj, &open, line, Want::Allow);
+    }
+    for line in [
+        "grep --contex=3 foo src",
+        "grep --cont=3 foo src",
+        "grep --contex 3 foo src",
+    ] {
+        w.direct(&proj, &[home(), home_any()], line, Want::AskOrHard);
+        w.direct(&proj, &[full_access()], line, Want::Allow);
+    }
+    let settings = all_settings(&["grep"]);
+    let hard = Want::Hard("credential-read");
+    let line = "grep --contex=3 .npmrc README.md";
+    w.direct(&home_dir, &settings, line, hard);
+    w.direct(&proj, &settings, "grep -e '^' --contex sub/klink", hard);
     w.finish();
 }
 

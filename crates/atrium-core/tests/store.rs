@@ -1,7 +1,6 @@
 //! M1-02: store (contract §7).
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1558,19 +1557,19 @@ async fn three_million_token_stream_appends_and_closes() {
     let store = fx.open().await;
     let (t, inc) = started_thread(&store).await;
     let pid = std::process::id();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let (mut rss, mut fp) = (0, 0);
-            while !stop.load(Ordering::Relaxed) {
-                rss = rss.max(rss_kib(pid));
-                fp = fp.max(footprint_kib(pid));
-                std::thread::sleep(std::time::Duration::from_millis(250));
+    // The sampler runs until `sampling` is dropped, also when the test fails.
+    let (sampling, stopped) = std::sync::mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let (mut rss, mut fp) = (0, 0);
+        let pause = std::time::Duration::from_millis(250);
+        loop {
+            rss = rss.max(rss_kib(pid));
+            fp = fp.max(footprint_kib(pid));
+            if stopped.recv_timeout(pause) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return (rss, fp);
             }
-            (rss, fp)
-        })
-    };
+        }
+    });
     let before = rss_kib(pid);
     let started = std::time::Instant::now();
     const TOTAL: u64 = 3_000_000;
@@ -1597,7 +1596,20 @@ async fn three_million_token_stream_appends_and_closes() {
         assert_eq!(stored.len() as u64, BATCH);
     }
     let appended = started.elapsed();
+    // Asking what is open costs the open items, not the history: it must not
+    // read a single stored event. While `events` is away, a read of it fails.
+    let history = rusqlite::Connection::open(fx.path()).unwrap();
+    history
+        .busy_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    let rename = |from: &str, to: &str| {
+        history
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("events", "events_away");
     let open = store.open_items(&t, inc).await.unwrap();
+    rename("events_away", "events");
     let m = &open.messages[0];
     assert_eq!((m.deltas, m.chars), (TOTAL, chars));
     let sha: String = hasher
@@ -1639,7 +1651,7 @@ async fn three_million_token_stream_appends_and_closes() {
     assert_eq!(store.integrity_errors(), 0);
     assert_eq!(store.open_items(&t, inc).await.unwrap(), Default::default());
     let closed = started.elapsed();
-    stop.store(true, Ordering::Relaxed);
+    drop(sampling);
     let (peak_rss, peak_fp) = sampler.join().unwrap();
     eprintln!(
         "3M-stream: appended in {appended:.1?}, closed at {closed:.1?}; RSS before {} MiB, \
@@ -1649,11 +1661,9 @@ async fn three_million_token_stream_appends_and_closes() {
         peak_fp / 1024,
         rss_kib(pid) / 1024
     );
-    // The closing step is O(open items): the open-items query is instant even now.
-    let t0 = std::time::Instant::now();
-    store.open_items(&t, inc).await.unwrap();
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
-    let _: &Path = fx.dir.path();
+    // The same with nothing open any more.
+    rename("events", "events_away");
+    assert_eq!(store.open_items(&t, inc).await.unwrap(), Default::default());
 }
 
 #[tokio::test]
