@@ -1,8 +1,12 @@
 # issue113-more-time-limits handoff
 
-Tests only; no product code changed. **The worker ran no test** (D-123), so every "fails" below is expected from reading, not seen. It ran `cargo fmt --all` and `cargo check --locked --tests` for the five crates (in round 2 for the four it changed: core, daemon, host, agents), on macOS: clean, no warnings.
+Tests only; no product code changed. The worker ran no test (D-123). It ran `cargo fmt --all` and `cargo check --locked --tests` for the five crates (in round 2 for the four it changed: core, daemon, host, agents), on macOS: clean, no warnings.
 
-The coordinator ran round 1's state (`3c58bd58`) on macOS: fmt and clippy clean, every test in these files passes. Two failures were in `m2s1_pty.rs`, a product bug (#120). Nobody has run round 2's changes, or any defect check, yet.
+## Verified by the coordinator (macOS, `fd4d1064`)
+- fmt and clippy are clean for the five crates, and every test in these files passes. The full run had 1,896 tests pass and 2 fail, both time limits in files that this task doesn't own (#123). Alone, each passes 5 of 5 times.
+- **Every defect below that shows on macOS was applied alone, and each named test failed** with the expected message, (y) in 20 of 20 runs. Not applied: (i), (l), (q) and (r), which show only on Linux.
+- (ah) as first written was not caught: a second protection covers for it. The list now has the whole defect, and all four tests fail for it.
+- After the full run and after the defects, `pgrep` found none of the processes that step 3 names.
 
 ## Round 2: the review's findings
 | Finding | What was done |
@@ -193,7 +197,7 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 - (ae) `on_command`, `Interrupt`: remove `self.interrupt_deadline = Some(...)`: the ignored-interrupt test fails after 60 s. With `Some(TokioInstant::now())` it fails at the lower limit.
 - (af) `finish`: `self.stop_process(Duration::from_secs(3600))`. `shutdown_kills_the_whole_process_group` fails after 65 s.
 - (ag) `spawn_gate`: `timeout(Duration::from_secs(3600), res_rx)`. `gate_failures_deny` fails after 60 s.
-- (ah) `on_internal`, `Internal::Gate`: `if true` instead of `if self.live.contains(&reply.key())`. The `f1_...` tests fail.
+- (ah) `on_internal`, `Internal::Gate`: `if true` instead of `if self.live.contains(&reply.key())`, and also remove `self.gates.abort_all();` from `clear_requests` and the `task.abort()` from `forget_native`. The four `f1_...` tests fail. With only the first change they pass: the gate's task is already aborted, so no late answer arrives.
 - (ai) `finish`: move `self.finishing = true;` above `let code = self.stop_process(grace).await;`. The `f5_...` test fails at the closing events.
 
 **agents**, `src/codex/adapter.rs`
@@ -208,8 +212,8 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 
 ## Not covered, or not certain
 - **Linux only, not type-checked** (this Mac can't): the busy-script part of `M1-28-followups.rs`, the three tests of `protected_service_files.rs`, and in `supervise.rs` the module `leader_exited`. Read again by eye. CI on Linux is the first to compile them.
-- The hostile-paths test passes with 3,000 parts (coordinator's run), so correct code stays under the budget. That (c) goes over it is calculated.
-- The tests that wait for full buffers need the adapter to make exactly 5,120 events (1,024 + 4,096) before it stops reading. For Codex the coordinator's run of `saturation_declines_...` showed it. For Claude it is read from the code, not run. If one fails with "never full", the message has the numbers.
+- The hostile-paths test passes with 3,000 parts (coordinator's run), so correct code stays under the budget. With (c) the test fails, as calculated.
+- The tests that wait for full buffers need the adapter to make exactly 5,120 events (1,024 + 4,096) before it stops reading. For Codex the coordinator's run of `saturation_declines_...` showed it. For Claude the coordinator's run of `fd4d1064` did. If one fails with "never full", the message has the numbers.
 - "Within `SHUTDOWN_GRACE`" for the interrupt and the shutdown in the saturation tests is no longer measured. They catch an adapter that never obeys, not one that needs, say, 10 s.
 - The tests that try again hide a defect that shows only now and then. Each says in a comment when it does.
 - **An installed provider did run before round 2**, if there was one: `codex --version` on every run of the two `atriumd_...` tests, and `claude --version` when the login shell was too slow. The Mac used here has `/opt/homebrew/bin/claude`. From round 2 on, only the stubs can run, as long as the daemon keeps its inherited `PATH` first (`provider_path_with_shell`). A defect in that order could reach an installed one.
