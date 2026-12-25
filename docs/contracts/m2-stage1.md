@@ -414,6 +414,9 @@ impl Runner {
 pub trait RunSink: Send + Sync {
     /// Order per run, each awaited before the next: may_start → fingerprint (before) → updated(Running)
     /// → [per check: updated(check Running) → output* → updated(check done)] → fingerprint (after) → updated(Finished).
+    /// A failed `updated` pauses the runner. After the pause, `may_start` is asked again before the next check process
+    /// (`prepare` included) of a run whose `Start` was asked for before it, also of a running one. No fingerprint (after)
+    /// if the run started no check process.
     fn may_start(&self, run: &CheckRunId, worktree: &WorktreeId, slot: u32, config_sha256: &str) -> BoxFuture<'_, StartDecision>;
     /// Ok only once persisted. Err: the runner stops the run's processes (S13), starts nothing more until `wake`,
     /// and leaves the stored row as it was; recovery finishes it Interrupted.
@@ -424,7 +427,9 @@ pub trait RunSink: Send + Sync {
 }
 ```
 
-`Hold` keeps the run queued until `wake`. `Reject` finishes it `Error`.
+`Hold` keeps a queued run queued until `wake`. `Reject` finishes it `Error`.
+
+For a run that is already running (#99), `Hold` keeps it running, in its slot, without a process or a process record, until `wake`; a cancel or `shutdown` ends the wait. `Reject` ends its current check and the run as `Error`. S2's four conditions decide here too. That the daemon starts no new runs while it waits for running turns to finish before it stops (`WhenIdle`, `SIGTERM`) is no reason to hold a run that is already running. Once it is stopping, S13 allows no new check process, and `Hold` is right for every run.
 
 ### 3.6 Store (`atrium-core`; `Store::workspaces() -> Arc<dyn WorkspaceStore>`)
 
@@ -568,7 +573,7 @@ Presets that can't be chosen:
   - untrusted bytes: `Untrusted`;
   - an empty selection or an unknown check name: `Invalid`.
 - **What a run executes:** exactly its stored `RunConfig`.
-- **At start**, `may_start` checks four things:
+- **At start**, and when asked again after a pause (§3.5), `may_start` checks four things:
   - the root's trusted hash still equals the run's; otherwise `Reject` ("configuration changed since it was queued");
   - the folder of an `Owned` worktree is still that worktree (S7, Use); otherwise `Reject`, with the reason;
   - no block covers the run's worktree, root or slot; otherwise `Hold`;
@@ -1086,7 +1091,7 @@ That makes **20 tasks**.
 5. run `prepare` as result 0;
 6. run each check under `/bin/sh -c`, with stdin `/dev/null`, one pipe for output, the daemon's environment without `ATRIUM_*` plus the `ATRIUM_*` run variables and the config's `env`;
 7. on timeout, SIGTERM then SIGKILL after `CHECK_KILL_GRACE` for the whole group: `request_stop`, then `wait_group_exited` for at most that long, then `terminate` with no grace. Take the exit code or signal from `wait_exited`;
-8. compute `changed_during_run` from the before and after fingerprints, or `None` if either one failed;
+8. compute `changed_during_run` from the before and after fingerprints, or `None` if either one failed or the run started no check process;
 9. follow S8, S13, S15 and the `RunSink` order;
 10. keep two runners with distinct `RunnerConfig.data_dir`s in one process fully apart: logs, slot folders and markers.
 
