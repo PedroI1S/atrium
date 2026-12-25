@@ -1,11 +1,13 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use atrium_client::{Client, ClientOptions, ConnectionState, StartDaemon};
+use atrium_daemon::NO_PATH_EXTRAS_ENV;
 use atrium_host::lifecycle::{InstanceLock, Paths, default_paths, secure_dir, spawn_detached_wait};
+use atrium_host::supervise::{ProcessIdentity, identify, kill_recorded};
 use atrium_protocol::PROTOCOL_VERSION;
 use atrium_protocol::wire::{ClientMessage, ClientRole, FrameKind, ServerMessage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,38 +37,99 @@ fn paths_for(root: &Path) -> Paths {
     }
 }
 
+/// How long a test waits for something that is bound to happen, on a machine
+/// that may be busy.
+const SOON: Duration = Duration::from_secs(60);
+
+/// What every `atriumd` here gets. It then doesn't ask the login shell for
+/// `PATH`, which alone may take 2 s, and one that should have refused and
+/// didn't finds no provider to run.
+const DAEMON_ENV: [(&str, &str); 2] = [(NO_PATH_EXTRAS_ENV, "1"), ("PATH", "/usr/bin:/bin")];
+
+/// Runs an `atriumd` that has to refuse. One that is still there after `SOON`
+/// is killed.
 fn run_atriumd(home: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_atriumd"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_atriumd"))
         .env("ATRIUM_HOME", home)
         .env("HOME", home)
-        .output()
-        .expect("run atriumd")
+        .envs(DAEMON_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run atriumd");
+    let end = Instant::now() + SOON;
+    while child.try_wait().expect("wait for atriumd").is_none() {
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let output = child.wait_with_output().expect("reap atriumd");
+            panic!("atriumd didn't refuse, it kept running: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().expect("atriumd's output")
 }
 
-fn start_hook_for(home: &Path, paths: &Paths) -> StartDaemon {
-    let home = home.to_path_buf();
-    let log = paths.logs_dir.join("atriumd.log");
-    let socket = paths.socket.clone();
-    Arc::new(move || {
-        let args = vec![
-            format!("ATRIUM_HOME={}", home.display()),
-            format!("HOME={}", home.display()),
-            env!("CARGO_BIN_EXE_atriumd").to_string(),
-        ];
-        spawn_detached_wait(
-            Path::new("env"),
-            &args,
-            &log,
-            &socket,
-            Duration::from_millis(1000),
-        )
-        .map(|_| ())
-    })
+/// The daemons that a test's start hook starts. All of them should refuse; one
+/// that didn't is killed when this drops, which first waits for a hook that is
+/// still running. So drop it before the lock that the daemons must meet.
+#[derive(Default)]
+struct Daemons(Arc<Mutex<Started>>);
+
+#[derive(Default)]
+struct Started {
+    /// The test is over: the hook starts nothing more.
+    over: bool,
+    running: Vec<ProcessIdentity>,
+}
+
+impl Daemons {
+    /// Starts `program` with `args`, and waits until it listens or ends.
+    fn hook(&self, program: &'static str, args: Vec<String>, paths: &Paths) -> StartDaemon {
+        let started = self.0.clone();
+        let log = paths.logs_dir.join("atriumd.log");
+        let socket = paths.socket.clone();
+        Arc::new(move || {
+            let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
+            if started.over {
+                return Err(std::io::Error::other("the test is over"));
+            }
+            let pid = spawn_detached_wait(Path::new(program), &args, &log, &socket, SOON)?;
+            // It didn't refuse. The pid may be another program's by now.
+            let atriumd = std::fs::canonicalize(env!("CARGO_BIN_EXE_atriumd"))?;
+            if let Ok(Some(process)) = identify(pid)
+                && process.executable == atriumd
+            {
+                started.running.push(process);
+            }
+            Ok(())
+        })
+    }
+
+    fn hook_for(&self, home: &Path, paths: &Paths) -> StartDaemon {
+        let args = [("ATRIUM_HOME", home), ("HOME", home)]
+            .map(|(name, value)| format!("{name}={}", value.display()))
+            .into_iter()
+            .chain(DAEMON_ENV.map(|(name, value)| format!("{name}={value}")))
+            .chain([env!("CARGO_BIN_EXE_atriumd").to_string()])
+            .collect();
+        self.hook("env", args, paths)
+    }
+}
+
+impl Drop for Daemons {
+    fn drop(&mut self) {
+        let mut started = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        started.over = true;
+        for process in started.running.drain(..) {
+            let _ = kill_recorded(&process);
+        }
+    }
 }
 
 async fn wait_for_failed(client: &Client) -> String {
     let mut rx = client.connection();
-    timeout(Duration::from_secs(5), async {
+    timeout(SOON, async {
         loop {
             let state = rx.borrow_and_update().clone();
             if let ConnectionState::Failed { message } = state {
@@ -108,11 +171,12 @@ async fn loose_0755_logs_dir_refusal_reaches_stderr_and_client() {
         "stderr must name mode and expected mode: {stderr}"
     );
 
+    let daemons = Daemons::default();
     let client = Client::start(ClientOptions {
         socket: paths.socket.clone(),
         name: "n9-test".into(),
         role: ClientRole::Dev,
-        start_daemon: Some(start_hook_for(home.path(), &paths)),
+        start_daemon: Some(daemons.hook_for(home.path(), &paths)),
     });
     let message = wait_for_failed(&client).await;
     assert!(
@@ -146,11 +210,12 @@ async fn symlinked_logs_dir_refusal_reaches_stderr_and_client() {
         "stderr must name folder, symlink, and expected: {stderr}"
     );
 
+    let daemons = Daemons::default();
     let client = Client::start(ClientOptions {
         socket: paths.socket.clone(),
         name: "n9-sym-test".into(),
         role: ClientRole::Dev,
-        start_daemon: Some(start_hook_for(home.path(), &paths)),
+        start_daemon: Some(daemons.hook_for(home.path(), &paths)),
     });
     let message = wait_for_failed(&client).await;
     assert!(
@@ -182,7 +247,8 @@ async fn held_instance_lock_refusal_reaches_stderr_and_client_keeps_retrying() {
 
     let refused = Arc::new(Notify::new());
     let refused_signal = Arc::clone(&refused);
-    let inner = start_hook_for(home.path(), &paths);
+    let daemons = Daemons::default();
+    let inner = daemons.hook_for(home.path(), &paths);
     let hook: StartDaemon = Arc::new(move || {
         let res = inner();
         assert!(res.is_err(), "start_hook must see AlreadyRunning error");
@@ -197,12 +263,12 @@ async fn held_instance_lock_refusal_reaches_stderr_and_client_keeps_retrying() {
         start_daemon: Some(hook),
     });
 
-    timeout(Duration::from_secs(5), refused.notified())
+    timeout(SOON, refused.notified())
         .await
         .expect("start_hook runs and sees refusal");
 
     let mut rx = client.connection();
-    timeout(Duration::from_secs(5), async {
+    timeout(SOON, async {
         loop {
             let state = rx.borrow_and_update().clone();
             assert!(
@@ -219,6 +285,7 @@ async fn held_instance_lock_refusal_reaches_stderr_and_client_keeps_retrying() {
     .expect("client keeps retrying in Connecting");
 
     client.shutdown();
+    drop(daemons);
     drop(lock);
 }
 
@@ -232,7 +299,8 @@ async fn held_instance_lock_connects_once_socket_appears() {
 
     let refused = Arc::new(Notify::new());
     let refused_signal = Arc::clone(&refused);
-    let inner = start_hook_for(home.path(), &paths);
+    let daemons = Daemons::default();
+    let inner = daemons.hook_for(home.path(), &paths);
     let hook: StartDaemon = Arc::new(move || {
         let res = inner();
         if res.is_err() {
@@ -249,7 +317,7 @@ async fn held_instance_lock_connects_once_socket_appears() {
     });
 
     // Wait for the first start attempt to fail with "another daemon is already running".
-    timeout(Duration::from_secs(5), refused.notified())
+    timeout(SOON, refused.notified())
         .await
         .expect("start_hook sees refused start");
 
@@ -299,7 +367,7 @@ async fn held_instance_lock_connects_once_socket_appears() {
     });
 
     let mut rx = client.connection();
-    timeout(Duration::from_secs(5), async {
+    timeout(SOON, async {
         loop {
             let state = rx.borrow_and_update().clone();
             if let ConnectionState::Failed { message } = state {
@@ -316,12 +384,17 @@ async fn held_instance_lock_connects_once_socket_appears() {
 
     client.shutdown();
     let _ = accept_task.await;
+    drop(daemons);
     drop(lock);
 }
 
 /// What an ending daemon leaves for a moment: its lock is held and its socket
 /// file is there, but nobody listens. The real `atriumd` started then ends
 /// because of the lock, and the client starts one again soon after.
+///
+/// "Soon" is counted in the client's attempts, whose waits are its own
+/// (`the_start_hook_runs_again_soon_and_ever_later` in atrium-client): without
+/// the sooner starts, the next one comes with attempt 21.
 #[tokio::test]
 async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
     let home = temp_home("atrium-ending-");
@@ -332,14 +405,18 @@ async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
     drop(UnixListener::bind(&paths.socket).expect("bind the old socket"));
 
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let inner = start_hook_for(home.path(), &paths);
+    let daemons = Daemons::default();
+    let inner = daemons.hook_for(home.path(), &paths);
     let first = std::sync::Once::new();
+    let connection = Arc::new(OnceLock::<tokio::sync::watch::Receiver<ConnectionState>>::new());
+    let seen = connection.clone();
     // Only the first call starts a real daemon: the lock is still held then,
-    // so none is left running.
+    // so none is left running. The client waits for the hook, so its state is
+    // that of the attempt that called it.
     let hook: StartDaemon = Arc::new(move || {
         let mut answer = Ok(());
         first.call_once(|| answer = inner());
-        let _ = started.send(());
+        let _ = started.send(seen.get().map(|state| state.borrow().clone()));
         answer
     });
     let client = Client::start(ClientOptions {
@@ -349,12 +426,14 @@ async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
         start_daemon: Some(hook),
     });
 
-    timeout(Duration::from_secs(5), starts.recv())
+    let _ = connection.set(client.connection());
+
+    timeout(SOON, starts.recv())
         .await
         .expect("the hook runs")
         .expect("hook alive");
     let log = paths.logs_dir.join("atriumd.log");
-    timeout(Duration::from_secs(10), async {
+    timeout(SOON, async {
         while !std::fs::read_to_string(&log).is_ok_and(|log| log.contains("already running")) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -362,10 +441,14 @@ async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
     .await
     .expect("the new daemon ends because of the lock");
     drop(lock);
-    timeout(Duration::from_secs(5), starts.recv())
+    let again = timeout(SOON, starts.recv())
         .await
-        .expect("the hook runs again soon")
+        .expect("the hook runs again")
         .expect("hook alive");
+    assert!(
+        matches!(again, Some(ConnectionState::Connecting { attempt }) if attempt < 20),
+        "the hook runs again soon, not at {again:?}"
+    );
     assert!(
         !matches!(
             *client.connection().borrow(),
@@ -382,18 +465,8 @@ async fn default_paths_0755_logs_dir_refuses_open_private_log_and_falls_back_to_
         == Some(std::ffi::OsStr::new("pipe-fallback"))
     {
         let paths = default_paths().expect("default_paths with ATRIUM_HOME");
-        let log = paths.logs_dir.join("atriumd.log");
-        let socket = paths.socket.clone();
-        let hook: StartDaemon = Arc::new(move || {
-            spawn_detached_wait(
-                Path::new(env!("CARGO_BIN_EXE_atriumd")),
-                &[],
-                &log,
-                &socket,
-                Duration::from_millis(500),
-            )
-            .map(|_| ())
-        });
+        let daemons = Daemons::default();
+        let hook = daemons.hook(env!("CARGO_BIN_EXE_atriumd"), Vec::new(), &paths);
         let client = Client::start(ClientOptions {
             socket: paths.socket.clone(),
             name: "n9-pipe-fallback-test".into(),
@@ -427,6 +500,7 @@ async fn default_paths_0755_logs_dir_refuses_open_private_log_and_falls_back_to_
         .env("ATRIUM_N9_SUBPROCESS", "pipe-fallback")
         .env("ATRIUM_HOME", home.path())
         .env("HOME", home.path())
+        .envs(DAEMON_ENV)
         .status()
         .expect("run pipe-fallback subtest");
     assert!(status.success(), "pipe-fallback subtest failed: {status}");
