@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 mod common;
 
-use common::{Rig, Start, native};
+use common::{Rig, Start, native, posted};
 
 fn fake_approval() -> AgentLaunch {
     AgentLaunch::Fake {
@@ -88,6 +88,11 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
     let mut rig = Rig::start().await;
     let mut wire = rig.dev().await;
 
+    // A fake thread that is idle again is past its notification: its session
+    // stores the next events only once the ones before were shown and posted.
+    // A failed thread has nothing later to wait for but the daemon's stop,
+    // which waits for its session's task.
+
     // 1. Default (absent): all three notify.
     let t_a1 = wire
         .start_thread(fake_approval(), Some("a1"))
@@ -115,18 +120,12 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
         .await;
     *rig.adapter.start.lock().expect("lock") = Start::Script;
 
-    let notes = rig.notes();
-    assert_eq!(
-        notes
-            .iter()
-            .map(|n| (&n.thread_id, n.reason))
-            .collect::<Vec<_>>(),
-        vec![
-            (&t_a1, NotifyReason::Approval),
-            (&t_q1, NotifyReason::Question),
-            (&t_f1, NotifyReason::Failed),
-        ]
-    );
+    let mut expected = vec![
+        (&t_a1, NotifyReason::Approval),
+        (&t_q1, NotifyReason::Question),
+        (&t_f1, NotifyReason::Failed),
+    ];
+    posted(&rig, &expected, "all three notify by default").await;
 
     // 2. Disable notify_approval: approval does not post, question and failed still post.
     set_setting(&mut wire, NOTIFY_APPROVAL_SETTING, json!(false)).await;
@@ -139,7 +138,7 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
     wire.ok(interrupt(&t_a2)).await;
     wire.thread_when(&t_a2, |s| s.state == ThreadState::Idle)
         .await;
-    assert_eq!(rig.notes().len(), 3, "approval notification suppressed");
+    posted(&rig, &expected, "approval notification suppressed").await;
 
     let t_q2 = wire
         .start_thread(fake_question(), Some("q2"))
@@ -150,16 +149,17 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
     wire.ok(interrupt(&t_q2)).await;
     wire.thread_when(&t_q2, |s| s.state == ThreadState::Idle)
         .await;
-    assert_eq!(rig.notes().len(), 4);
-    assert_eq!(rig.notes()[3].reason, NotifyReason::Question);
+    expected.push((&t_q2, NotifyReason::Question));
+    posted(&rig, &expected, "question still notifies").await;
 
     *rig.adapter.start.lock().expect("lock") = Start::Fail;
     let t_f2 = wire.start_thread(native(), Some("f2")).await.thread_id;
     wire.thread_when(&t_f2, |s| matches!(s.state, ThreadState::Failed { .. }))
         .await;
     *rig.adapter.start.lock().expect("lock") = Start::Script;
-    assert_eq!(rig.notes().len(), 5);
-    assert_eq!(rig.notes()[4].reason, NotifyReason::Failed);
+    // Before the switch below: it would suppress one not posted yet.
+    expected.push((&t_f2, NotifyReason::Failed));
+    posted(&rig, &expected, "failed still notifies").await;
 
     // 3. Re-enable approval, disable question & failed, and restart to verify startup loading.
     set_setting(&mut wire, NOTIFY_APPROVAL_SETTING, json!(true)).await;
@@ -167,6 +167,7 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
     set_setting(&mut wire, NOTIFY_FAILED_SETTING, json!(false)).await;
     drop(wire);
     rig.stop(true).await;
+    posted(&rig, &expected, "nothing more by the first stop").await;
     rig.boot(|_| {}).await;
     let mut wire = rig.dev().await;
 
@@ -179,22 +180,14 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
     wire.ok(interrupt(&t_q3)).await;
     wire.thread_when(&t_q3, |s| s.state == ThreadState::Idle)
         .await;
-    assert_eq!(
-        rig.notes().len(),
-        5,
-        "question stayed suppressed after restart"
-    );
+    posted(&rig, &expected, "question stayed suppressed after restart").await;
 
     *rig.adapter.start.lock().expect("lock") = Start::Fail;
     let t_f3 = wire.start_thread(native(), Some("f3")).await.thread_id;
     wire.thread_when(&t_f3, |s| matches!(s.state, ThreadState::Failed { .. }))
         .await;
     *rig.adapter.start.lock().expect("lock") = Start::Script;
-    assert_eq!(
-        rig.notes().len(),
-        5,
-        "failed stayed suppressed after restart"
-    );
+    // Too early to say that nothing was posted for it: the checks below do.
 
     let t_a3 = wire
         .start_thread(fake_approval(), Some("a3"))
@@ -205,13 +198,14 @@ async fn notify_switches_gate_each_reason_and_persist_across_restart() {
     wire.ok(interrupt(&t_a3)).await;
     wire.thread_when(&t_a3, |s| s.state == ThreadState::Idle)
         .await;
-    assert_eq!(
-        rig.notes().len(),
-        6,
-        "re-enabled approval notifies after restart"
-    );
-    assert_eq!(rig.notes()[5].reason, NotifyReason::Approval);
-    assert_eq!(rig.notes()[5].thread_id, t_a3);
+    expected.push((&t_a3, NotifyReason::Approval));
+    posted(
+        &rig,
+        &expected,
+        "re-enabled approval notifies after restart",
+    )
+    .await;
 
     rig.stop(true).await;
+    posted(&rig, &expected, "failed stayed suppressed after restart").await;
 }
