@@ -175,7 +175,7 @@ Tests and this file only. In `shell.rs`, `Steps` and `MAX_STEPS` became `pub(sup
 2. **The number of words** in "The price" was wrong: 25 or more, not 22.
 3. **A repeated `env` step** once the list is full is not left out. No test covered that; `i48_a_repeated_step_is_not_left_out` asks `Steps` directly.
 
-**Not verified:** both tests have been compiled, not run.
+**Verified by the orchestrator** at `ec400bae` (macOS): `cargo fmt` and clippy are clean, and `atrium-core` has 1,006 tests passed, 0 failed, 1 ignored. `Steps::takes` was broken in five ways, and the tests of this issue caught each: never noted; noted for every `env` step once the list is full; noted for steps that aren't `env`; one step early; one step late.
 
 ## How it was checked
 This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
