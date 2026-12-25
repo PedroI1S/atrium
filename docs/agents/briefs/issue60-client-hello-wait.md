@@ -9,6 +9,7 @@ The client waits for the daemon's answer to its `Hello` at least as long as the 
 ## Owned paths
 - `crates/atrium-client/src/connection.rs`
 - `crates/atrium-client/tests/**`
+- `crates/atrium-client/src/delivery.rs` and `app/src/daemon/types.ts`: the comments about "too many clients" (added after the first round)
 - `docs/agents/handoffs/issue60-client-hello-wait.md`
 
 ## What must hold
