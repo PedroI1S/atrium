@@ -8,6 +8,7 @@ The tests that the issue and its comment name no longer fail on a busy machine, 
 
 ## Owned paths
 - `crates/atrium-core/tests/policy.rs`
+- `crates/atrium-core/tests/adversarial_fuzz.rs`: its two time limits only (added after the first test run)
 - `crates/atrium-host/tests/adversarial_supervise.rs`
 - `crates/atrium-host/src/lifecycle.rs`: the `unit_tests` module only
 - `crates/atrium-git/tests/m2s1_git.rs`
