@@ -141,4 +141,5 @@ I ran the first (10 pass, about 12 s), the unit tests of `policy::v4::paths` (13
 - **Not run:** the full suite, any other integration test, the comparison with `dev`, anything on Linux, a release build. The branch isn't merged with the `dev` that has #28, so nothing was measured together with it.
 - `a_big_tree_is_no_new_ask` makes 3,000 files and needs `rg -g '*.rs' foo .` to run out (`XXXX`). If the caps grow, that line of the test needs a bigger tree.
 - A pattern filter in a very big tree can still go unchecked, silently. The search then keeps its old verdict: Ask, or Allow under Full Access.
+- `hits_past_git_grep` reads the `cd`s as if P1 had no Unread part, also when another command of the line caused one. So a line with a doubtful `git grep` can be denied for a path that only counts if the `cd` works. It asked before.
 - `hits_past_git_grep` doesn't run when P1 found parentheses it can't read (`p1_parens`). I measured no such line.
