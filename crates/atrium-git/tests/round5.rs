@@ -207,7 +207,7 @@ mod drain {
     use std::{
         future::Future,
         path::{Path, PathBuf},
-        time::{Duration, Instant, SystemTime},
+        time::{Duration, Instant},
     };
 
     /// How long the product waits for a command's output to close once the
@@ -220,13 +220,53 @@ mod drain {
     const TRYING: Duration = Duration::from_secs(120);
 
     /// The start of a script that leaves a process in a session of its own,
-    /// which holds the script's output open. It ends with the fixture's folder.
+    /// which holds the script's output open for as long as there is a `Try`.
     fn hold_output(f: &Fixture) -> String {
-        std::fs::write(f.path().join("hooks/hold"), "").unwrap();
         format!(
             "#!/bin/sh\nsetsid sh -c ': > \"{0}/held\"; while [ -e \"{0}/hold\" ]; do sleep 0.05; done' &\nwhile [ ! -e \"{0}/held\" ]; do sleep 0.01; done\n",
             f.path().join("hooks").display()
         )
+    }
+
+    /// One try. When it drops, the process that holds the output ends by
+    /// itself, and nothing of the try is left.
+    struct Try {
+        hooks: PathBuf,
+    }
+
+    impl Try {
+        fn new(f: &Fixture) -> Self {
+            let hooks = f.path().join("hooks");
+            std::fs::write(hooks.join("hold"), "").unwrap();
+            Self { hooks }
+        }
+
+        /// Whether a process has the file `hold` of this fixture in its
+        /// command line: only the one that holds the output does.
+        fn is_held(&self) -> bool {
+            let hold = self.hooks.join("hold").display().to_string();
+            std::fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    std::fs::read(entry.path().join("cmdline"))
+                        .is_ok_and(|line| String::from_utf8_lossy(&line).contains(&hold))
+                })
+        }
+    }
+
+    impl Drop for Try {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.hooks.join("hold"));
+            let end = Instant::now() + Duration::from_secs(10);
+            while self.is_held() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for name in ["held", "ending"] {
+                let _ = std::fs::remove_file(self.hooks.join(name));
+            }
+        }
     }
 
     /// Where a script writes the pid of the command the product started, as
@@ -236,28 +276,33 @@ mod drain {
     }
 
     /// Waits until the command is gone (the product has reaped it, and only
-    /// waits for the output); returns when it wrote its pid.
-    async fn gone(ending: &Path) -> SystemTime {
+    /// waits for the output). Returns the last moment, from `before` on, at
+    /// which it is known to have been there still.
+    async fn gone(ending: &Path, mut before: Instant) -> Instant {
         loop {
+            let now = Instant::now();
             if let Ok(pid) = std::fs::read_to_string(ending)
                 && let Ok(pid) = pid.trim().parse::<u32>()
                 && !Path::new("/proc").join(pid.to_string()).exists()
             {
-                return std::fs::metadata(ending).unwrap().modified().unwrap();
+                return before;
             }
+            before = now;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    /// The answer of `op`, and how long before it the command ended: `None` if
-    /// it was not seen to end before `deadline`, so that the product may not
-    /// have waited for the output at all. `then` runs once it is gone.
+    /// The answer of `op`, and how long before it the command ended, or a
+    /// little more: `None` if it was not seen to end before `deadline`, so that
+    /// the product may not have waited for the output at all. `then` runs once
+    /// it is gone.
     async fn answer<T>(
         op: impl Future<Output = T>,
         ending: &Path,
         deadline: Instant,
         then: impl FnOnce(),
     ) -> (T, Option<Duration>) {
+        let before = Instant::now();
         let op = async {
             tokio::time::timeout(TRYING, op)
                 .await
@@ -267,12 +312,12 @@ mod drain {
         let ended = tokio::select! {
             biased;
             answer = &mut op => return (answer, None),
-            at = gone(ending) => at,
+            at = gone(ending, before) => at,
         };
         let in_time = Instant::now() < deadline;
         then();
         let answer = op.await;
-        (answer, in_time.then(|| ended.elapsed().unwrap_or_default()))
+        (answer, in_time.then(|| ended.elapsed()))
     }
 
     /// A git that leaves its output open.
@@ -282,12 +327,6 @@ mod drain {
             hold_output(f),
             ending(f).display()
         ))
-    }
-
-    fn forget_last_try(f: &Fixture) {
-        for name in ["held", "ending"] {
-            let _ = std::fs::remove_file(f.path().join("hooks").join(name));
-        }
     }
 
     #[tokio::test]
@@ -301,7 +340,7 @@ mod drain {
             let trying = Instant::now();
             let mut patience = Duration::from_millis(250);
             loop {
-                forget_last_try(&f);
+                let _try = Try::new(&f);
                 let mut ctx = f.ctx.clone();
                 ctx.deadline = Instant::now() + patience;
                 let op = g.resolve(&ctx, &repo, "HEAD");
@@ -330,7 +369,7 @@ mod drain {
             let g = git_with_open_output(&f);
             let trying = Instant::now();
             loop {
-                forget_last_try(&f);
+                let _try = Try::new(&f);
                 let started = Instant::now();
                 let mut ctx = f.ctx.clone();
                 ctx.cancel = Default::default();
@@ -361,6 +400,7 @@ mod drain {
         let mut patience = Duration::from_millis(500);
         loop {
             let f = Fixture::new();
+            let _try = Try::new(&f);
             f.write("initial", "committed\n");
             // The hook's parent is the `git commit` that the product started.
             f.hook(
