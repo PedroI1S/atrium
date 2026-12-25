@@ -50,7 +50,7 @@ No signature changed.
 ## Speed
 A start with an old file now goes like one without: the hook answers when the daemon listens (checked every 10 ms), and the client connects after its usual 50 ms. Before, the hook answered at once and the client met the daemon on its backoff. By reading the code, one start can be up to about 60 ms later than before, and others are earlier (a daemon ready after 160 ms: about 220 ms instead of 350).
 
-Round 1 changes nothing here, except that an old file now costs no connection at all while the daemon starts. A failure right after another daemon ended is shown 0.75 s later than it could be.
+Round 1 changes nothing here, except that an old file now costs no connection at all while the daemon starts. A failure right after another daemon ended is shown one start later than it could be: 0.75 s after the first attempt, up to about 20 s when the client has been trying for long (the schedule of #78).
 
 ## Tests
 | Test | What it shows |
