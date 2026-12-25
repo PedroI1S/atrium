@@ -1587,6 +1587,121 @@ fn m2s1_06_grep_color_takes_no_next_word() {
     w.finish();
 }
 
+/// Issue 28: macOS `grep` takes `--context[=NUM]`, GNU `--context NUM`.
+/// Whether a line walks trees doesn't depend on which build runs it: after
+/// a bare `--context` the best-effort pass reads every later option.
+/// `~/.ssh/work` leads to `~/vault/work`, so a walk that reaches `vault`
+/// reads keys.
+#[test]
+fn i28_a_bare_context_hides_no_recursive_search() {
+    let mut w = World::new();
+    w.t.write("vault/work/id_work", "PRIVATE KEY");
+    symlink(w.home().join("vault/work"), w.home().join(".ssh/work")).unwrap();
+    let home_dir = w.home().to_path_buf();
+    let vault = home_dir.join("vault");
+    let hard = Want::Hard("credential-read");
+    let settings = all_settings(&["grep"]);
+    // recursive on macOS; on GNU `-r` is the option's value
+    w.at(&vault, &settings, "grep -e x --context -r .", hard);
+    for tool in ["grep", "egrep", "fgrep", "zgrep", "ggrep", "rgrep"] {
+        let line = format!("{tool} -e x --context -r vault");
+        w.at(&home_dir, &all_settings(&[tool]), &line, hard);
+    }
+    for line in [
+        // macOS: `-e` takes `--`, so `-r` is still an option
+        "grep --context -e -- -r vault",
+        // recursive on GNU, where the word after `--context` is its value;
+        // only the best-effort pass reads the text of an `eval`
+        "eval 'grep --context -A -r x vault'",
+        "eval 'grep --context --regexp -r x vault'",
+        "eval 'grep --context -- -r x vault'",
+        // the shortened spellings are unknown, so they count as recursive
+        "grep -e x --contex -r vault",
+        "grep -e x --cont vault",
+    ] {
+        w.at(&home_dir, &settings, line, hard);
+    }
+    // no build searches a tree here
+    let open = [home(), home_any(), full_access()];
+    for line in [
+        "grep --context 3 -e x vault",
+        "grep --context=3 -e x vault",
+        "grep -e x -C -r vault",
+        "grep -e x --context=3 -- -r vault",
+    ] {
+        w.at(&home_dir, &open, line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// Issue 28: the model reads `--context` as GNU does, with a value. Read as
+/// an unknown option it would lose the hard denies below: a filter after an
+/// unknown option is dropped, and D-P011 doesn't read the words after it.
+#[test]
+fn i28_words_after_context_keep_their_hard_denies() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    let hard = Want::Hard("credential-read");
+    let settings = all_settings(&["grep"]);
+    for line in [
+        "grep -r --context 3 --include=.npmrc token ~",
+        "grep -r --context 3 --include .npmrc token ~",
+        "grep -r -e '^' --context 3 --include=klink .",
+        "grep -R -e '^' --context 2",
+        "grep -e '^' --context=2 sub/klink",
+    ] {
+        w.cmd(&settings, line, hard);
+    }
+    // found by D-P011, which FullAccess skips
+    let blocked = [home(), home_prefix(&["grep"]), home_any()];
+    for line in [
+        "grep --context 2 -dsub/klink '^' empty",
+        "grep -e '^' --context sub/klink",
+        "grep -e '^' --context sub/**/klink",
+        "grep -C sub/klink '^' empty",
+    ] {
+        w.cmd(&blocked, line, hard);
+        w.cmd(&[full_access()], line, Want::Allow);
+    }
+    w.finish();
+}
+
+/// Issue 28: ordinary lines with a context run as before. A shortened
+/// spelling is an option Atrium doesn't know, with or without its value,
+/// though `grep` reads `--contex=3` as `--context=3`: stricter on purpose.
+#[test]
+fn i28_context_spellings_keep_their_verdicts() {
+    let mut w = World::new();
+    w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
+    w.file("README.md", "x");
+    for line in [
+        "grep --context 3 foo README.md",
+        "grep --context=3 foo README.md",
+        "grep -C 3 foo README.md",
+        "grep -C3 foo README.md",
+    ] {
+        w.cmd(&[home(), home_any(), full_access()], line, Want::Allow);
+    }
+    for line in [
+        "grep --contex=3 foo src",
+        "grep --cont=3 foo src",
+        "grep --contex 3 foo src",
+    ] {
+        w.cmd(&[home(), home_any(), full_access()], line, Want::AskOrHard);
+    }
+    let home_dir = w.home().to_path_buf();
+    let settings = all_settings(&["grep"]);
+    let hard = Want::Hard("credential-read");
+    w.at(
+        &home_dir,
+        &settings,
+        "grep --contex=3 .npmrc README.md",
+        hard,
+    );
+    w.cmd(&settings, "grep -e '^' --contex sub/klink", hard);
+    w.finish();
+}
+
 /// M2S1-06 round 7, finding 3: D-P010's check of a big cwd spends caps of
 /// its own, so it never makes a search of a clean tree Exhausted, and a cwd
 /// is checked once in a call.

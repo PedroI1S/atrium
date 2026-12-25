@@ -2681,12 +2681,12 @@ const GREP_BOOL_L: &[&str] = &[
     "color",
     "colour",
 ];
+/// Without `--context`, whose next word differs by build ([`grep_recursive`]).
 const GREP_VAL_L: &[&str] = &[
     "regexp",
     "max-count",
     "after-context",
     "before-context",
-    "context",
     "directories",
     "devices",
     "include",
@@ -2702,10 +2702,19 @@ const GREP_VAL_L: &[&str] = &[
 /// `-`, or `-R`/`--dereference-recursive` (which `dev` returned as `None`
 /// too). The caller (`recursive_reader`) bounds the work: `args` were
 /// charged by size.
+///
+/// macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (issue 28).
+/// After a bare one the two builds may disagree on which words are options,
+/// so every later word that looks like an option is read as one: no word is
+/// skipped as a value, and `--` doesn't end the options. That finds a
+/// recursive search in either build's reading, and sometimes in neither
+/// (`grep --context 3 -e -r f`).
 fn grep_recursive(args: &[String]) -> Option<bool> {
     let mut recursive = false;
     let mut i = 0;
     let mut dd = false;
+    // a bare `--context` was read
+    let mut either = false;
     while i < args.len() {
         let a = &args[i];
         i += 1;
@@ -2716,12 +2725,16 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
             continue;
         }
         if a == "--" {
-            dd = true;
+            dd = !either;
         } else if let Some(rest) = a.strip_prefix("--") {
             let (name, has_val) = match rest.split_once('=') {
                 Some((n, _)) => (n, true),
                 None => (rest, false),
             };
+            if name == "context" {
+                either |= !has_val;
+                continue;
+            }
             if name.len() >= 3 && "dereference-recursive".starts_with(name) {
                 return None;
             }
@@ -2736,7 +2749,7 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
                 recursive = true;
             }
             if GREP_VAL_L.contains(&name) {
-                if !has_val {
+                if !has_val && !either {
                     i += 1;
                 }
             } else if !GREP_BOOL_L.contains(&name) {
@@ -2754,7 +2767,7 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
                     recursive = true;
                 }
                 if GREP_VAL_S.contains(c) {
-                    if k + c.len_utf8() == cluster.len() {
+                    if k + c.len_utf8() == cluster.len() && !either {
                         i += 1;
                     }
                     break;
