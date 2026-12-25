@@ -4,7 +4,7 @@ Round 2: the six findings of the review, the guards and endless loops it lists a
 
 Tests only; no product code changed. **The worker ran no test** (D-123). It ran `cargo fmt --all` and `cargo check --tests` for the four crates, on macOS: clean, no warnings.
 
-**Verified by the coordinator at `58f898d2`:** 1,528 tests pass, 0 fail, 88 are ignored; `cargo fmt` and clippy are clean. Every defect below was applied, and each time the tests it names failed (the values and lines in the text are partly predicted). The first version of (e) was not caught; the one below is.
+**Verified by the coordinator at `58f898d2`:** 1,528 tests pass, 0 fail, 88 are ignored; `cargo fmt` and clippy are clean. On macOS every defect below except (l) and (n) was applied, and each time the tests it names failed (the values and lines in the text are partly predicted). (l) and (n) show only on Linux and nobody has tried them. The first version of (e) was not caught; the one below is.
 
 ## What changed, test by test
 
@@ -135,7 +135,7 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 **host**, `src/supervise.rs`
 - (k) `finish_termination`: `killed: false`. The unlinked and the odd-name tests fail. With `killed: true`, the fast-exit test fails.
 - (l) `kill_recorded`: remove `if live != *recorded { ... }`. The unlinked test fails, on Linux only.
-- (m) `platform_identify` returns a zombie as running: the zombie test fails.
+- (m) `platform_identify` returns a zombie as running: the zombie test fails. On macOS it must also ask with `proc_bsd_info_allowing_zombies`, because the kernel leaves zombies out otherwise.
 - (n) Linux: split `/proc/<pid>/stat` at the first `)` instead of the last. The odd-name test fails.
 - The guards, without a defect: in `KillGroupOnDrop::drop` (the test file), print the result of `terminate_blocking`, and run with `--nocapture`. In a passing run of the unlinked and the odd-name tests it must be the error "already reaped", so nothing was signalled.
 
