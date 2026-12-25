@@ -1,0 +1,40 @@
+# issue110-restart-keeps-wait review, round 1 (Neon)
+
+## Verdict
+
+**request changes** — 3 findings in [upgrade.rs](../../../app/src-tauri/src/upgrade.rs).
+
+## Findings
+
+1. **`hand_over` defeats `Upgrade::cancel()` and lets a cancelled call reconnect the client** — [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L550-L555), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L567-L570), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L617-L643)
+
+   **Concrete case:** Call 1 (`turn = 1`, `refusal = V1`) is awaiting `self.stop(&old, mode).await` (or is between line 550 and `wait_for_exit` at line 567). A caller invokes `upgrade.cancel()`, which increments `wait.turn` to `2`, aborts any task, and clears `wait.leaving` — documenting that the caller of `cancel()` "alone may start the next one". Call 1's `stop` then returns `Ok(())`. Call 1 sees `self.superseded(&call)` (or `wait_for_exit` returns `None`) and calls `self.hand_over(client, leaving)`. Because `hand_over` only checks `if !wait.runs()`, it calls `self.start_wait(&mut wait, client, leaving, ...)` **using `wait.turn` (`2`)** and `leaving.refusal` (`V1`, which is still `client.connection_now().1`). That wait never sees itself as superseded: `upgrade.is_waiting()` becomes `true`, and when the older daemon exits, the cancelled call reconnects `client`.
+
+   **Fix:** Distinguish an explicit `cancel()` turn from a `take_turn()` turn on `Wait` (for example, `cancelled: bool`, set to `true` in `cancel()` and `false` in `take_turn()`), and have `hand_over` do nothing when `wait.cancelled` is `true`. Add a unit test covering `cancel()` while `stop` is in flight.
+
+2. **`replace` keeps a strong `Arc<Leaving>` alive across `timeout`, keeping the lock file open and letting `take_turn` resurrect a finished wait** — [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L305-L307), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L567-L571), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L625-L633)
+
+   **Concrete case:** `Wait::leaving` is documented as `/// What task waits for. The task owns it.` and `take_turn` relies on `wait.leaving.upgrade()` returning `None` once the wait ends. However, line 567 passes `leaving.clone()` into `wait_for_exit` and keeps the original `Arc<Leaving>` in `replace`'s frame across `tokio::time::timeout(limit, &mut wait).await` (up to `REPLACE_LIMIT`, 45 s):
+   - **Resurrection:** If Call 1's wait task T1 finishes on its own (because `released(&leaving.lock)` returned `Err`, the client reconnected/shut down, or T1 already saw the exit and reconnected), `T1.is_finished()` is `true` (`wait.runs() == false`), yet `Arc::strong_count(&leaving)` is still `1` until Call 1 resumes from `timeout` and drops `leaving`. A Call 2 entering `take_turn` in that window gets `Some(leaving)` from `wait.leaving.upgrade()` (it never checks `wait.runs()`) and spawns a brand new wait task for the already-finished wait. (The same happens whenever any external `Arc<Leaving>` outlives the task.)
+   - **Lock fd / pidfd kept open:** Once T1 ends or is replaced by a newer wait's `Leaving` (with a new `File`), Call 1 still holds the old `Leaving`'s open lock `File` and `VerifiedDaemon` pin until Call 1's future is polled to completion or dropped. On `dev`, `lock` was moved directly into `wait_for_exit` and was not held across `timeout`.
+
+   **Fix:** Drop `leaving` before awaiting `timeout` in `replace` (e.g., `drop(leaving);` right after `let Some(mut wait) = ... else { ... };`, or have `wait_for_exit` take `Arc<Leaving>` by value and return `Result<JoinHandle<Result<(), String>>, Arc<Leaving>>`). In `take_turn`, also require `wait.runs()` before upgrading `wait.leaving`.
+
+3. **`hand_over` and `take_turn` spawn a wait task for an already-expired refusal (after reconnect, newer refusal, or shutdown)** — [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L550-L555), [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L625-L643)
+
+   **Concrete cases:**
+   - **`hand_over`:** Call 1 (`turn = 1`, `refusal = V1`) is in `self.stop(&old, mode).await`. The client reconnects (moving to `Failed`, `Connected`, or a new refusal `V2` from another daemon) or shuts down, with no second `replace` (or a second `replace` for `V2` fails). When Call 1's `stop` returns `Ok(())`, `self.superseded(&call)` is `true` because `connection_now().1 != V1`, so Call 1 invokes `self.hand_over(client, leaving)`. Neither `replace` nor `hand_over` checks `client.connection_now().1 == leaving.refusal`, so `hand_over` spawns a new wait task (holding `Client` and `leaving.lock`) for the dead refusal `V1`. Right after `replace` returns `Ok(())`, `upgrade.is_waiting()` / `bridge.awaits_exit()` is `true` until Tokio schedules that task to exit on `superseded`. (This currently happens in [m2s1_bridge.rs](../../../app/src-tauri/tests/m2s1_bridge.rs#L761) `s16_a_newer_connection_stays_when_the_old_daemon_answers`, which only passes `assert!(!b.awaits_exit())` at line 754 because it waits 200 ms first.)
+   - **`take_turn`:** Wait task T1 for `V1` is sleeping in `POLL` (25 ms) or `SLOW_POLL` (250 ms) when the client reconnects to another daemon (`V2`) or shuts down. Before T1 wakes, Call 2 runs `replace` and fails synchronously (`Next::Refuse` or `"the daemon is not an older one"`). `take_turn` aborts T1 and spawns a fresh wait task T2 for the stale `V1`, leaving `upgrade.is_waiting() == true` right when Call 2 returns `Err` (which is why [upgrade.rs](../../../app/src-tauri/src/upgrade.rs#L1216-L1220) had to poll `until(|| !app.upgrade.is_waiting())`).
+
+   **Fix:** In both `take_turn` and `hand_over`, check `client.connection_now().1 == leaving.refusal` after obtaining `leaving` and skip `start_wait` when it does not match. (Calling `client.connection_now()` under `self.waiting()` cannot deadlock: `Client`'s `Shared.state` is a leaf lock that never calls back into `Upgrade`, and `ConnectionVersion` is strictly monotonic.) Assert `!upgrade.is_waiting()` immediately after `replace` returns in the stale-refusal and post-reconnect/shutdown `hand_over` tests.
+
+## Already on dev
+
+None.
+
+## Checked and fine
+
+- **Owned paths & scope:** Only [upgrade.rs](../../../app/src-tauri/src/upgrade.rs), the two briefed tests in [m2s1_bridge.rs](../../../app/src-tauri/tests/m2s1_bridge.rs), and [issue110-restart-keeps-wait.md](../../../docs/agents/handoffs/issue110-restart-keeps-wait.md) (plus the orchestrator's brief commits) were modified. `next`, `stop`, pins, lock checks, and user-facing messages are unchanged (brief point 4, S16 in [m2-stage1.md](../../../docs/contracts/m2-stage1.md)). *(Note: `gh issue view 110` was blocked by the worker command policy hook, so review was done against the brief, handoff, S16 contract, and code.)*
+- **Wait replacement & concurrency:** At most one wait task runs at a time (`Wait::next_turn` and `start_wait`'s `wait.task.replace(...).abort()` run under `self.waiting()`); no task aborts itself; `wait_for_exit_with` checks `released(&leaving.lock)` before replacing an existing wait; lock ordering across `self.pin`, `self.wait`, and `Client`'s `Shared.state` is acyclic with no deadlock.
+- **Linux-only code:** `no_lock` (`rustix::fs::OFlags::PATH` with `OpenOptions::read(true).custom_flags(...)` on `/`, where `flock` returns `EBADF`) and `linux::a_request_that_fails_leaves_the_wait_before_it` (including `std::sync::mpsc::Sender` being `Sync` on workspace MSRV 1.99, `hello` skipping the closed unaccepted connection, and `kill_on_drop(true)` plus explicit `daemon.kill()`) check out for compilation and runtime on Linux.
+- **Tests & handoff:** Every new and updated test in [upgrade.rs](../../../app/src-tauri/src/upgrade.rs) and [m2s1_bridge.rs](../../../app/src-tauri/tests/m2s1_bridge.rs) waits on events rather than wall-clock delays, cleans up clients/tempdirs/processes, and fails under the mutations listed in the handoff; caller audit in [bridge.rs](../../../app/src-tauri/src/bridge.rs), [lib.rs](../../../app/src-tauri/src/lib.rs), and [ConnectionBanner.tsx](../../../app/src/ui/ConnectionBanner.tsx) matches the handoff (modulo the transient `awaits_exit` in Finding 3).

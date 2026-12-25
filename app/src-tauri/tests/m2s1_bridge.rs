@@ -653,11 +653,11 @@ async fn s16_a_long_turn_outlasts_the_call_and_the_app_still_connects() {
     }
 }
 
-/// A wait that outlasts the call is cancelled by a new replacement, by a
-/// reconnect and by the app closing, and leaves no task behind.
+/// A wait that outlasts the call is cancelled by a reconnect and by the app
+/// closing, and leaves no task behind.
 #[tokio::test]
 async fn s16_the_wait_for_an_old_daemon_is_cancelled() {
-    for by in ["replace", "reconnect", "shutdown", "drop"] {
+    for by in ["reconnect", "shutdown", "drop"] {
         let mut old = Old::start("turns-1", false).await;
         let b = old.bridge();
         old.incompatible(&b).await;
@@ -666,12 +666,6 @@ async fn s16_the_wait_for_an_old_daemon_is_cancelled() {
             .unwrap();
         assert!(b.awaits_exit(), "{by}");
         match by {
-            "replace" => {
-                // This one is refused, so nothing waits after it.
-                fs::write(old.lock(), b"{").unwrap();
-                assert!(soon(b.replace(StopMode::Now)).await.is_err());
-                assert!(!b.awaits_exit());
-            }
             "reconnect" => {
                 b.client().reconnect();
                 until(|| !b.awaits_exit()).await;
@@ -698,9 +692,10 @@ async fn s16_the_wait_for_an_old_daemon_is_cancelled() {
 }
 
 /// "Interrupt and restart now", while "Restart when idle" is still waiting:
-/// the first call ends quietly and only the second one counts.
+/// the first call ends quietly. The second one fails, but the daemon still
+/// stops as the first one asked, and the app connects without another click.
 #[tokio::test]
-async fn s16_a_newer_replacement_ends_the_call_before_it() {
+async fn s16_a_newer_replacement_that_fails_leaves_the_wait_before_it() {
     let mut old = Old::start("turns-1", false).await;
     let b = old.bridge();
     old.incompatible(&b).await;
@@ -713,9 +708,13 @@ async fn s16_a_newer_replacement_ends_the_call_before_it() {
         }
     );
     first.unwrap();
-    assert!(!b.awaits_exit());
+    assert!(b.awaits_exit());
     assert_eq!(old.starts(), 0);
     old.alive();
+    fs::write(old.dir.path().join("finish"), b"").unwrap();
+    old.reconnected().await;
+    until(|| !b.awaits_exit()).await;
+    assert!(old.status().await.success());
 }
 
 /// A window reconnects while a replacement is at work, and that newer
@@ -746,6 +745,8 @@ async fn newer_connection_stays(script: &str, asked: &str, answer: &str) {
         }
     );
     assert_eq!(replaced, Ok(()));
+    // At once: a wait that only ends at its next look is too much.
+    assert!(!b.awaits_exit());
     fs::write(old.dir.path().join("finish"), b"").unwrap();
     assert!(old.status().await.success());
     let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;
