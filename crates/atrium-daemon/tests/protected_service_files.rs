@@ -699,35 +699,60 @@ async fn a_failing_unit_paths_command_keeps_the_defaults() {
     rig.stop(true).await;
 }
 
+/// `run`, again while a script just written is "text file busy" (another test
+/// thread forked holding its write fd).
+#[cfg(target_os = "linux")]
+fn retry_busy(run: impl Fn() -> std::io::Result<Vec<u8>>) -> std::io::Result<Vec<u8>> {
+    let started = std::time::Instant::now();
+    loop {
+        match run() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < common::SOON =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => break other,
+        }
+    }
+}
+
 /// A unit-paths command that outlasts its timeout (a fake that sleeps) does
 /// not hold the daemon up past the bound, and the defaults stay protected.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_slow_unit_paths_command_does_not_hold_the_daemon_up() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let mut rig = Rig::in_folder(common::folder());
     let home = rig.home.clone();
     let script = rig.folder.path().join("slow.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("script");
+    // Far longer than the limit below: a start under that didn't wait for it.
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 300\n").expect("script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let timed_out = std::sync::Arc::new(AtomicBool::new(false));
     let started = std::time::Instant::now();
     rig.boot(|options| {
         let script = script.clone();
+        let timed_out = timed_out.clone();
         options.xdg_config_home = None;
         options.unit_paths_runner = Some(std::sync::Arc::new(move || {
-            atrium_host::lifecycle::run_unit_paths_command(
-                script.as_os_str(),
-                &[],
-                std::time::Duration::from_millis(300),
-            )
+            let answer = retry_busy(|| {
+                atrium_host::lifecycle::run_unit_paths_command(
+                    script.as_os_str(),
+                    &[],
+                    std::time::Duration::from_millis(300),
+                )
+            });
+            let late = matches!(&answer, Err(e) if e.kind() == std::io::ErrorKind::TimedOut);
+            timed_out.store(late, Ordering::SeqCst);
+            answer
         }));
     })
     .await;
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
-    );
+    let took = started.elapsed();
+    assert!(took < 2 * common::SOON, "{took:?}");
+    assert!(timed_out.load(Ordering::SeqCst), "it didn't time out");
     let script = session(&mut rig, Preset::FullAccess).await;
     let path = text(&home.join(".config/systemd/user/atriumd.service.d/override.conf"));
     assert_self_denied(&script, &writes(&path, &path), "default").await;
@@ -792,11 +817,15 @@ async fn an_oversized_manager_answer_fails_closed() {
     rig.boot(|options| {
         let script = script.clone();
         options.unit_paths_runner = Some(std::sync::Arc::new(move || {
-            atrium_host::lifecycle::run_unit_paths_command(
-                script.as_os_str(),
-                &[],
-                std::time::Duration::from_secs(10),
-            )
+            // A timeout or a busy script would make the gap too, whatever
+            // happens to the long answer.
+            retry_busy(|| {
+                atrium_host::lifecycle::run_unit_paths_command(
+                    script.as_os_str(),
+                    &[],
+                    common::SOON,
+                )
+            })
         }));
     })
     .await;
@@ -1614,19 +1643,14 @@ async fn the_manager_endpoint_is_chosen_and_a_failing_present_manager_is_a_gap()
             let fake = fake.clone();
             let run_root = run_root.clone();
             options.unit_paths_runner = Some(std::sync::Arc::new(move || {
-                loop {
-                    match atrium_host::lifecycle::query_user_manager(
+                retry_busy(|| {
+                    atrium_host::lifecycle::query_user_manager(
                         &run_root,
                         uid,
                         Some(&fake),
-                        std::time::Duration::from_secs(5),
-                    ) {
-                        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        other => break other,
-                    }
-                }
+                        common::SOON,
+                    )
+                })
             }));
         })
         .await;
