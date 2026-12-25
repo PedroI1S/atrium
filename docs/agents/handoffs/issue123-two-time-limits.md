@@ -13,8 +13,7 @@ The three policy tests pass, 0.1 s together. What they spend of the 7 MiB that a
 
 The limit of the first stays at half of the budget and no lower, because #109 changes how nested `env -S` values are read.
 
-The full run of core, agents, daemon, git and checks at `c89a7159`, before the rework below: 1,853 passed, 0 failed, 77 ignored. Nothing has been run since, and no defect was tried.
-
+The full run of core, agents, daemon, git and checks at `c89a7159`, before the rework below: 1,853 passed, 0 failed, 77 ignored. 
 ## Rework after review round 1
 All five findings were right, and all are fixed. So are the three points marked "Already on dev".
 
@@ -25,9 +24,17 @@ All five findings were right, and all are fixed. So are the three points marked 
 | 3. The hook could run before the test had the connection | It waits for it (`OnceLock::wait`, which does what the review's `Condvar` would). |
 | 4. A wall clock set back looked like 0 s | No wall clock any more: the time counts from the last look (every 10 ms) at which git was still there. A step back that is smaller than the wait would have passed the review's fix. |
 | 5. The writers ended themselves at the limit | They live 60 s by themselves, and the limit stays 20 s. |
-| On dev: raw pids in `m2s1_checks.rs` | A pid counts only if its process is in the check's group (`Harness::still_runs`). |
+| On dev: raw pids in `m2s1_checks.rs` | A pid counts only if its process is in the check's group (`Harness::still_runs`; corrected in round 2, below). |
 | On dev: writers left if a test fails early | `InFolder` kills every process whose working folder is the test's own, also when the test fails. |
 | On dev: holders left in `round5.rs` | Each try (`Try`) ends its holder and waits until it is gone. |
+
+## Rework after review round 2
+Only `m2s1_checks.rs` changed. The coordinator's run of checks, daemon and git at `7c774cd5`, before it: 478 passed, 0 failed, 76 ignored.
+
+- **`Harness::still_runs`** is now what the review proposes: `identify` shows a process, and it is in the check's group. By reading `identify`: a zombie gives `Ok(None)` on both systems (on Linux, once its other threads are gone; these shells have none). A living `sh` or `sleep` of the same user gives its real group; none of them leaves the check's group. It gives an error only for one that is ending just then (Linux), or whose program file was deleted or can't be read.
+- So that the check can't turn blind unnoticed, `cancel_and_shutdown_run_while_confirm_hangs` first waits until `still_runs` sees the child while it lives.
+- **On dev, both fixed:** `Recorder::clear` and `dropped_runtime_terminates_child_...` (Linux) use `is_unreaped`: a process with this pid and the recorded start time, or a zombie with this pid. A zombie must still fail there, so `identify` alone isn't enough. A zombie of another program with the same pid would still be taken for the check's.
+- I looked through all six files for other raw pids. There is one: `gone` in `round5.rs` looks only for `/proc/<pid>`. A reused pid there leads to another try, not to a failure or a pass.
 
 ## What changed, test by test
 "Found" marks a test that the brief doesn't name by line.
@@ -82,7 +89,7 @@ Common cause: the start hook waited 1 s (0.5 s in the last test) for `atriumd` t
 | `shutdown_shortens_existing_stop`, `confirm_failure_skips_grace_for_sigterm_ignoring_command` | 4 s | The stop must take less than the 5 s of the full grace, which the defect always needs. A slower one is tried again, for up to a minute. |
 | `detached_continuous_output_has_bounded_final_drain` (Linux) | 5 s | The run must finish within 20 s, while its writers still write (they live 60 s). A slower one is tried again. The writers are now killed only if their working folder is this test's own. |
 
-`cancel_and_shutdown_run_while_confirm_hangs` and `natural_leader_exit_kills_remaining_group_members` changed only in how they look at a pid.
+`cancel_and_shutdown_run_while_confirm_hangs`, `natural_leader_exit_kills_remaining_group_members` and `dropped_runtime_terminates_child_and_keeps_recovery_record` (Linux) changed only in how they look at a pid.
 
 ## Commands for the verification task
 From the worktree; they work in fish and bash.
