@@ -59,11 +59,11 @@ In compute units. A call has 16,777,216.
 | Stricter: an exhausted Ask that is now a Deny | 275 |
 | Different in another way (below) | 75 |
 
-**No verdict in this corpus became weaker, apart from the 40 below. That did not hold for all lines:** review round 2 found lines that `dev` stops and `e3276bd5` allowed. The corpus had plain commands behind the `-S`s and single `-S` values, but no command in quotes, or with a backslash, behind nested `-S`s. Round 3 fixes this. These numbers are from before that fix; the orchestrator adds the new tails and runs the comparison again.
+**No verdict in this corpus became weaker, apart from the 40 below. That did not hold for all lines:** review round 2 found lines that `dev` stops and `e3276bd5` allowed. The corpus had plain commands behind the `-S`s and single `-S` values, but no command in quotes, or with a backslash, behind nested `-S`s. Round 3 fixes this. These numbers are from before that fix; round 3's are under "Round 3".
 
 The 75 are two cases:
 - **35 (7 random lines): a Deny with a rule's name is now a Deny "too large to check".** The branch reads further before its budget ends and meets a size limit. `dev` says the same of all 7 on 256 times the budget. The same happens to 5 lines that `dev` asked about.
-- **40 (8 lines, `env -S-S…` 40 times before `ls`, `nohup`, `time` or `nice`): Ask (Exhausted) is now Ask (Unread), and Allow under Full Access.** `dev`'s cost doubles with each `-S`, so no budget settles them there. `dev` allows the same lines with 1 to 12 `-S`. On this branch, every length that was tried from 8 to 100 is allowed under Full Access once the budget is large enough. With `sudo id`, `x sudo id`, `rm -rf /` or a private key behind the `-S`s, no length that was tried from 8 to 100 is allowed, on either budget. **By the rule of round 3 these 40 should be an exhausted Ask again** (not yet measured).
+- **40 (8 lines, `env -S-S…` 40 times before `ls`, `nohup`, `time` or `nice`): Ask (Exhausted) is now Ask (Unread), and Allow under Full Access.** `dev`'s cost doubles with each `-S`, so no budget settles them there. `dev` allows the same lines with 1 to 12 `-S`. On this branch, every length that was tried from 8 to 100 is allowed under Full Access once the budget is large enough. With `sudo id`, `x sudo id`, `rm -rf /` or a private key behind the `-S`s, no length that was tried from 8 to 100 is allowed, on either budget. **Since round 3 these 40 are an exhausted Ask again** (measured).
 
 On a call's own budget the lengths 20 to 31, and 60 and more, still ran out and asked, while 32 to 40 didn't: from 32 on, the list of readings is full and the expansion ends early.
 
@@ -84,6 +84,34 @@ What it does not do: a plain word that `dev`'s list doesn't know (`launchctl` as
 
 **For Pedro to confirm: this is stricter than `dev` under Full Access for some harmless lines.** D-133 keeps `dev`'s Allow for a long `env` line that can't be read, and leaves changing that to Pedro (D-013). Its line (`env -A0 v0 … make`) is still allowed. But a line with more than 24 words behind an unknown option now asks when a word has a space or a quote, for example a commit message. It changes only lines where a reading was left out.
 
+### Verdict comparison (orchestrator, macOS, `a55e821c` against `dev`)
+**The same corpus as in round 2**, 636,120 verdicts:
+
+| Change from `dev` | |
+|---|---|
+| Allow to an exhausted Ask, under Full Access (lines with 26 or more `-S`-like words among them) | 2,031 |
+| An exhausted Ask to a Deny | 55 lines in each preset |
+| An exhausted Ask to Allow, under Full Access (`wget x \|\| ` repeated; `dev` allows it on a larger budget) | 6 |
+| A Deny to an exhausted Ask (see below: not caused by the code) | 2 lines in each preset |
+| Another reason for the same Ask | the rest |
+
+**A new corpus**, 34,636 lines in five presets:
+- 18 hidden commands (`-S '-S "sudo id"'`, `\_sudo`, `s\udo`, `-Ssudo id` and others) behind every `-S` and `-C` form, 0 to 40 times: no verdict is weaker than on `dev`. 361 lines in each preset go from an exhausted Ask to a Deny.
+- **The price:** 3,640 ordinary lines (`make`, `cargo test`, `git commit -m '…'`, `node -e` and others; 14 heads, 0 to 100 further words). 96 newly ask under Full Access. All 96 have `env -Z` (an option the engine doesn't know), more than 24 words, and a word with a quote or a space. None of the lines with `env`, `env -i`, `env -u X`, `env A=1`, `env -S`, `nohup env` or `xargs env` does. The orchestrator is asking Pedro.
+
+### The two lines that `dev` denies and round 3 asked about
+They are `env -Z A=<120,000 a> --chdir=/d` and `… --chdir /d`, each before a `grep` of a credential file. A third line, `env -Z A=<40,000 a> --chdir /d`, moved from an ordinary Ask to an exhausted one in the same run.
+
+**Round 3 adds no cost to them.** `shell.rs` of `e3276bd5` and of `a55e821c`, side by side in a scratch program, charge exactly the same units and bytes for 96 lines of this kind, and note nothing as left out. Without a note, the new check doesn't run. These are the only code paths round 3 changed. `i48_a_line_with_nothing_left_out_costs_what_it_did` keeps it so.
+
+**What differs is the folder the comparison ran in.** Each call's budget also pays for `build_protected_set`, which lists every folder above the home folder (`folded_spellings`). The fake home was in the session's scratch folder, which filled up between the runs: of the files there now, 356 existed at the time of the `dev` and round 2 runs and 568 at the time of round 3's. The 212 more cost at least 62,000 bytes, 0.7% of a call's 8 MiB: the list doubles at 512 entries (32,768), and each entry is copied and kept (about 137). These three lines were that close to the end of the budget.
+
+This last step is worked out from the code and the files' dates, not measured. To settle it, run the three lines on `dev`, `e3276bd5` and this branch at the same time, with the fake home in a folder that doesn't change. All three should agree.
+
+It is so on `dev` too: how much of a line fits the budget depends on how many files lie beside the home folder's ancestors.
+
+**Where a reading was left out**, the new check adds about one unit for each byte of the words noted. The two notes that round 3 no longer drops (`$(which env) …`, 64 intermediate commands) also cost a copy of the command's words and the check of them.
+
 ## How it was checked
 This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
 - 12 million generated raw texts: the same answers, of which 1.86 million were `~/.ssh/` or credential hits and 127,000 pipe hits.
@@ -101,7 +129,8 @@ All in `dev/tests.rs`:
 | `i48_the_list_of_p1s_units_is_charged_as_it_grows` | fails (checked with `dev`'s `mod.rs`) |
 | `i48_repeated_ssh_names_are_read_once` | fails (its cost part) |
 | `i48_repeated_downloads_are_read_once` | fails (its cost part) |
-| `i48_a_command_in_a_reading_left_out_never_passes` (round 3) | fails on round 2's code, by the orchestrator's measurements; never run |
+| `i48_a_command_in_a_reading_left_out_never_passes` (round 3) | fails on round 2's code, by the orchestrator's measurements |
+| `i48_a_line_with_nothing_left_out_costs_what_it_did` (round 3) | passes: guards the cost; not run yet |
 | `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
 | `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
 | `i48_the_readings_of_an_env_word_are_unchanged` | passes: guards the verdicts |
@@ -112,8 +141,10 @@ All in `dev/tests.rs`:
 
 The verdict tests hold the old raw-text loops as a reference, and compare every text of four tokens with them.
 
-## Round 3: not verified yet
-The writer ran only `cargo fmt` and `cargo check`. No test, clippy or comparison has run on round 3's code.
+## Verified (orchestrator, macOS, commit `a55e821c`)
+Format and clippy are clean. `atrium-core`: 1,003 tests passed, none failed, 1 ignored. `i48_a_command_in_a_reading_left_out_never_passes` is among them.
+
+After that commit only one test and this file changed. The new test has been compiled (`cargo check`), not run.
 
 ## Verified (orchestrator, macOS, commit `e3276bd5`, before round 3)
 Format and clippy are clean. `atrium-core`: 1,002 tests passed, none failed, the new ones of round 2 among them.

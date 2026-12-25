@@ -1795,6 +1795,68 @@ fn i48_a_command_in_a_reading_left_out_never_passes() {
     }
 }
 
+/// Issue 48 (round 3): when no reading was left out, the check for hidden
+/// commands costs nothing. The lexer charges at most what it did before that
+/// check (the numbers, measured on the commit before it), and the check of
+/// the words left doesn't run.
+#[test]
+fn i48_a_line_with_nothing_left_out_costs_what_it_did() {
+    use std::path::Path;
+
+    let (home, cwd) = (Path::new("/h/u"), Path::new("/h/u/proj"));
+    let long = format!("A={}", "a".repeat(120_000));
+    let left_out = (0..25)
+        .map(|k| format!("w{k}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (line, before) in [
+        (
+            format!("env -Z {long} --chdir=/d; ls x"),
+            Some((4_329_042, 2_646_525)),
+        ),
+        (
+            format!("env -Z {long} --chdir /d; ls x"),
+            Some((4_453_751, 2_771_360)),
+        ),
+        (
+            format!("env -Z --chdir /d {long}; ls x"),
+            Some((11_774_045, 7_931_798)),
+        ),
+        // here the check does run
+        (format!("env -Z {left_out}"), None),
+    ] {
+        let shown = &line[line.len() - 20..];
+        let mut m = budget();
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        let l = shell::lex(&line, &mut m);
+        assert!(!m.is_exhausted(), "{shown}");
+        assert_eq!(
+            l.unbounded_unknown_words.is_empty(),
+            before.is_some(),
+            "{shown}"
+        );
+        if let Some((u, a)) = before {
+            let units = units - m.remaining_units();
+            let alloc = alloc - m.remaining_alloc_bytes();
+            assert!(units <= u && alloc <= a, "{shown}: {units}, {alloc}");
+        }
+
+        let s = deny::Sensitive::new(&protected(), &mut budget());
+        let charged = |unknown| {
+            let mut m = budget();
+            let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+            deny::lex_line(&line, cwd, unknown, true, &mut m);
+            assert!(!m.is_exhausted(), "{shown}");
+            (
+                units - m.remaining_units(),
+                alloc - m.remaining_alloc_bytes(),
+            )
+        };
+        let (with, without) = (charged(Some((home, &s))), charged(None));
+        assert_eq!(with == without, before.is_some(), "{shown}");
+    }
+}
+
 /// Issue 48 (review round 1): the empty reading of a wrapper with no command
 /// (`nohup`, `exec`) takes none of the `MAX_UNKNOWN_EMIT` places and isn't
 /// noted as left out, as before. The line then asks everywhere from the first
