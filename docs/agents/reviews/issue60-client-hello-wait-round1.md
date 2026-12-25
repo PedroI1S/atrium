@@ -37,4 +37,4 @@ One finding, in the handoff only. I found no fault in the code.
 - **Comments:** those in `connection.rs`, `delivery.rs` and `types.ts` agree with the code.
 
 ## Added by the orchestrator
-The tests were run with each rule taken out. One of them doesn't notice: with `within(codec::read_control(&mut reader))` in place of `within_limit(patience, …)`, `a_daemon_that_never_answers_is_given_up_when_the_wait_is_over` still passes. Both limits are then `IO_TIMEOUT`, they end together, and the inner one is looked at first. The other seven changes fail the tests that the handoff names.
+The tests were run with each rule taken out. One of them doesn't notice: with `within(codec::read_control(&mut reader))` in place of `within_limit(patience, …)`, `a_daemon_that_never_answers_is_given_up_when_the_wait_is_over` still passes. Both limits are then `IO_TIMEOUT`, they end together, and the inner one is looked at first. The other six that were tried fail the tests that the handoff names.

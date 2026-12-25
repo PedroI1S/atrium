@@ -82,8 +82,8 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-60 cargo test -p atrium-client
 Repeat the first test of `connection.rs`, for example 20 times, also on a busy machine. `types.ts` has only a changed comment.
 
 ## Verified
-- **By the orchestrator, on `7492a0df`, macOS:** format and clippy are clean; 72 tests passed, 0 failed, 3 ignored. With seven of the changes above, the tests named there fail. The one for "the limit isn't used" didn't fail; that is fixed since.
-- **After `7492a0df`** only that test and this handoff changed. `cargo fmt --all` and `cargo check -p atrium-client --tests` ran without warnings. Still to run: `a_daemon_that_never_answers_…`, with and without its change.
+- **By the orchestrator, on `3cd8e2cd`, macOS:** format and clippy are clean; 72 tests passed, 0 failed, 3 ignored. All nine changes above were tried, and the tests named there fail. Six of them were tried on `7492a0df`, whose code differs only in the test for "the limit isn't used".
+- Linux: only in CI.
 
 ## Not covered
 - **That `run` and `replace_hello` pass `ANSWER_TIMEOUT`:** no test would notice another limit there. It would need 6 real seconds or paused time.
