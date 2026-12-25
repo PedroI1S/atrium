@@ -207,6 +207,10 @@ async fn until(mut met: impl FnMut() -> bool) {
 ///   until the file `finish` exists;
 /// - `unlocks`: protocol 2. After its refusal it gives the lock up, stays
 ///   alive, and expects no `Hello` on the next connection;
+/// - `ends`: has given its lock up already. It closes the first connection
+///   without an answer, and exits;
+/// - `ends-greeting`: the same, but it gives the lock up after `Hello`, and
+///   welcomes the app before it closes;
 /// - `leaves`: protocol 4. It exits by itself when the replacement connects;
 /// - `answers-late`, `leaves-late`: protocol 4. Asked to stop, it writes
 ///   `asked` and waits for the file `answer`. Then it gives the lock up,
@@ -242,7 +246,34 @@ async fn old_daemon_fixture() {
     let lock = fs::File::create("daemon.lock").unwrap();
     lock.try_lock().unwrap();
     serde_json::to_writer(&lock, &id).unwrap();
+    if script == "ends" {
+        lock.unlock().unwrap();
+    }
     let listener = tokio::net::UnixListener::bind("daemon.sock").unwrap();
+    if script.starts_with("ends") {
+        let mut p = Peer(soon(listener.accept()).await.unwrap().0);
+        if script == "ends-greeting" {
+            assert!(matches!(p.read().await, ClientMessage::Hello { .. }));
+            lock.unlock().unwrap();
+            p.send(ServerMessage::Welcome {
+                protocol_version: atrium_protocol::PROTOCOL_VERSION,
+                daemon_version: "current".into(),
+                daemon_pid: id.pid,
+                role: ClientRole::App,
+            })
+            .await;
+        }
+        // Long enough for the app to be in its check.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Only macOS's interim rule doesn't look at the lock.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            p.0.try_read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a daemon that failed the check was sent something"
+        );
+        return;
+    }
     for replace in [None, Some(StopMode::WhenIdle)] {
         let mut p = Peer(soon(listener.accept()).await.unwrap().0);
         #[cfg(target_os = "linux")]
@@ -426,6 +457,26 @@ async fn s16_lock_changed_while_waiting_for_welcome_blocks_subscriptions() {
         }
     );
     old.expect_marker("refused").await;
+}
+
+/// S16, #79: the daemon exits while the app checks it, at the first check and
+/// at the one after the greeting. The app doesn't stop at a refusal.
+/// `s16_a_free_lock_signals_nobody_and_accepts_nobody` is the same free lock
+/// with a process that lives.
+#[tokio::test]
+async fn s16_a_daemon_that_exits_while_it_is_checked_is_tried_again() {
+    for script in ["ends", "ends-greeting"] {
+        let mut old = Old::start(script, false).await;
+        let b = old.bridge();
+        let mut states = b.client().connection();
+        tokio::select! {
+            () = old.reconnected() => {}
+            state = states.wait_for(|s| matches!(s, ConnectionState::Failed { .. })) => {
+                panic!("{script}: {:?}", *state.unwrap());
+            }
+        }
+        assert!(old.status().await.success(), "{script}");
+    }
 }
 
 /// S16, replacing: the old process has exited. Nothing is signalled,

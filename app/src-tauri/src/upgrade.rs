@@ -11,6 +11,10 @@
 //! system's rule. A daemon that has gone is success: nothing is sent, and the
 //! app connects again. That never vouches for what answers next, which passes
 //! the whole check from the beginning.
+//!
+//! A daemon can also go while the first connection to it is checked, and then
+//! the check fails. If the connection or the pin proves it ([`Flaw::gone`]),
+//! the client tries again; anything else is a refusal.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
@@ -20,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use atrium_client::{
-    CheckedPeer, Client, ClientOptions, ConnectionState, ConnectionVersion, PeerCheck,
+    CheckError, CheckedPeer, Client, ClientOptions, ConnectionState, ConnectionVersion, PeerCheck,
     replace_hello, unverified,
 };
 use atrium_host::peer::{self, DaemonInstall, PeerError, VerifiedDaemon};
@@ -39,6 +43,11 @@ pub const REPLACE_LIMIT: Duration = Duration::from_secs(45);
 /// How often the lock is looked at, until and after [`REPLACE_LIMIT`].
 const POLL: Duration = Duration::from_millis(25);
 const SLOW_POLL: Duration = Duration::from_millis(250);
+
+/// How long a check that failed waits for the peer to close. A process that
+/// exits loses its executable, and a daemon its lock, a moment before the
+/// system closes its connections.
+const EXIT_TIME: Duration = Duration::from_millis(200);
 
 /// The daemon lock: free, or held by the process it names. The file is kept
 /// open, so a wait polls the lock that was read and never a reopened path.
@@ -81,6 +90,88 @@ fn released(lock: &File) -> io::Result<bool> {
     }
 }
 
+/// What the check found wrong with a peer.
+struct Flaw {
+    path: PathBuf,
+    /// For the log, like `why`, which must not quote a file's content.
+    step: &'static str,
+    why: String,
+    /// Whether a daemon that exits can cause it.
+    by_exit: bool,
+    /// The process, if it was verified and only the lock was wrong.
+    pin: Option<Box<VerifiedDaemon>>,
+}
+
+impl Flaw {
+    fn of_process(path: PathBuf, error: &PeerError) -> Self {
+        Self {
+            path,
+            step: "its process",
+            why: error.to_string(),
+            // Another user's process, or a system that can't check, is
+            // refused whether or not the peer has closed.
+            by_exit: matches!(error, PeerError::Inspect(_)),
+            pin: None,
+        }
+    }
+
+    fn of_lock(peer: VerifiedDaemon, why: String) -> Self {
+        Self {
+            path: peer.executable.clone(),
+            step: "its lock file",
+            why,
+            by_exit: true,
+            pin: Some(Box::new(peer)),
+        }
+    }
+
+    /// Whether the peer is proven to have closed or exited. Neither `why` nor
+    /// the lock counts as proof. Blocks for up to [`EXIT_TIME`].
+    fn gone(&self, stream: &UnixStream) -> bool {
+        self.by_exit && (closes(stream) || self.pin.as_deref().is_some_and(exited))
+    }
+}
+
+/// Whether the other end closes the connection within [`EXIT_TIME`], or at
+/// least the direction in which it would answer `Hello`. Only for a
+/// connection whose check failed: it drops what the peer had sent.
+fn closes(stream: &UnixStream) -> bool {
+    use rustix::io::Errno;
+    let until = Instant::now() + EXIT_TIME;
+    let mut unread = [0u8; 4096];
+    loop {
+        // Not through Tokio, whose own record of the socket can be behind.
+        // The socket is non-blocking.
+        match rustix::io::read(stream, &mut unread) {
+            // Linux says `ECONNRESET` when the peer never accepted the
+            // connection, or left something unread.
+            Ok(0) | Err(Errno::CONNRESET) => return true,
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => std::thread::sleep(Duration::from_millis(1)),
+            Err(_) => return false,
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+    }
+}
+
+/// Whether the pinned process is known to have exited. Only an answer that
+/// can mean nothing else counts.
+fn exited(pin: &VerifiedDaemon) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let esrch = rustix::io::Errno::SRCH.raw_os_error();
+        matches!(pin.signal(0), Err(error) if error.raw_os_error() == Some(esrch))
+    }
+    // Its pin can't be asked before M2S1-18.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pin;
+        false
+    }
+}
+
 /// The sole exception to verification, removed with the macOS interim rule.
 pub fn interim(error: &PeerError) -> bool {
     cfg!(target_os = "macos")
@@ -120,15 +211,11 @@ struct Old {
 }
 
 impl Old {
-    /// Whether the process is known to have exited. Only an answer that can
-    /// mean nothing else counts.
+    /// Whether the process is known to have exited, as in [`exited`].
     fn gone(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let esrch = rustix::io::Errno::SRCH.raw_os_error();
-            self.pin.as_ref().is_some_and(
-                |pin| matches!(pin.signal(0), Err(error) if error.raw_os_error() == Some(esrch)),
-            )
+            self.pin.as_deref().is_some_and(exited)
         }
         // No pin to ask (S16). That no process has the pid proves the exit;
         // a process that has it proves nothing.
@@ -270,7 +357,8 @@ impl Upgrade {
         path
     }
 
-    fn verify(&self, stream: &UnixStream) -> Result<Option<VerifiedDaemon>, PathBuf> {
+    /// S16's check of the process and its lock. Logs nothing yet.
+    fn examine(&self, stream: &UnixStream) -> Result<Option<VerifiedDaemon>, Flaw> {
         match peer::verify_daemon_peer(stream, &self.install) {
             Ok(peer) => {
                 let why = match read_lock(&self.lock) {
@@ -279,19 +367,31 @@ impl Upgrade {
                     Ok(Lock::Free) => "nobody holds it".to_string(),
                     Err(error) => error.to_string(),
                 };
-                Err(self.refuse(peer.executable, "its lock file", &why))
+                Err(Flaw::of_lock(peer, why))
             }
             Err(error) if interim(&error) && matches!(self.install, DaemonInstall::Dev { .. }) => {
                 Ok(None)
             }
-            Err(error) => Err(self.refuse(self.path(), "its process", &error)),
+            Err(error) => Err(Flaw::of_process(self.path(), &error)),
         }
+    }
+
+    /// The check where every failure is a refusal.
+    fn verify(&self, stream: &UnixStream) -> Result<Option<VerifiedDaemon>, PathBuf> {
+        self.examine(stream)
+            .map_err(|flaw| self.refuse(flaw.path, flaw.step, &flaw.why))
     }
 
     pub fn checker(self: &Arc<Self>) -> PeerCheck {
         let this = self.clone();
         Arc::new(move |stream| {
-            let pin = this.verify(stream)?;
+            let pin = this.examine(stream).map_err(|flaw| {
+                if flaw.gone(stream) {
+                    CheckError::Gone
+                } else {
+                    CheckError::Refused(this.refuse(flaw.path, flaw.step, &flaw.why))
+                }
+            })?;
             let checked = CheckedPeer {
                 pid: pin.as_ref().map(|p| p.pid),
                 executable: pin
@@ -304,16 +404,22 @@ impl Upgrade {
     }
 
     /// The check of the fresh connection that asks a daemon to stop: the
-    /// whole check again, and the very process that was refused before.
+    /// whole check again, and the very process that was refused before. It
+    /// never answers `Gone`: the request isn't repeated, and [`next`] decides
+    /// what became of the daemon.
     fn same_daemon(self: &Arc<Self>, pin: Option<Arc<VerifiedDaemon>>) -> PeerCheck {
         let this = self.clone();
         Arc::new(move |stream| {
-            let fresh = this.verify(stream)?;
+            let fresh = this.verify(stream).map_err(CheckError::Refused)?;
             match (&pin, fresh) {
                 (Some(original), Some(next)) if original.identity == next.identity => {
                     #[cfg(target_os = "linux")]
                     original.signal(0).map_err(|error| {
-                        this.refuse(original.executable.clone(), "its first connection", &error)
+                        CheckError::Refused(this.refuse(
+                            original.executable.clone(),
+                            "its first connection",
+                            &error,
+                        ))
                     })?;
                     Ok(CheckedPeer {
                         pid: Some(next.pid),
@@ -325,11 +431,11 @@ impl Upgrade {
                     pid: None,
                     executable: this.path(),
                 }),
-                _ => Err(this.refuse(
+                _ => Err(CheckError::Refused(this.refuse(
                     this.path(),
                     "its first connection",
                     &"another process answers now",
-                )),
+                ))),
             }
         })
     }
@@ -598,6 +704,64 @@ mod tests {
         assert!(matches!(read_lock(&lock), Ok(Lock::Free)));
         // Looking at a free lock leaves it free for a daemon that starts.
         held.try_lock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_gone_only_when_the_peer_closed() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream as Peer;
+        let flaw = |error| Flaw::of_process("/dev/atriumd".into(), &error);
+        // What the check says when the process has exited. The text alone
+        // proves nothing.
+        let missing = || {
+            flaw(PeerError::Inspect(
+                "No such file or directory (os error 2)".into(),
+            ))
+        };
+        // `sent` is what the peer never reads.
+        let pair = |sent: &[u8]| {
+            let (mut ours, peer) = Peer::pair().unwrap();
+            ours.write_all(sent).unwrap();
+            ours.set_nonblocking(true).unwrap();
+            (UnixStream::from_std(ours).unwrap(), peer)
+        };
+
+        let (stream, mut peer) = pair(b"");
+        assert!(!missing().gone(&stream), "it lives");
+        peer.write_all(b"unasked").unwrap();
+        assert!(!missing().gone(&stream), "it lives and talks");
+        peer.write_all(b"last words").unwrap();
+        drop(peer);
+        assert!(missing().gone(&stream));
+        // It has gone, but that isn't why the check failed.
+        for error in [PeerError::Unsupported, PeerError::OtherUser(1234)] {
+            assert!(!flaw(error).gone(&stream));
+        }
+
+        let (stream, peer) = pair(b"unread");
+        drop(peer);
+        assert!(missing().gone(&stream));
+
+        // A process that exits closes a moment after the check has failed.
+        let (stream, peer) = pair(b"");
+        let exits = std::thread::spawn(move || {
+            std::thread::sleep(EXIT_TIME / 10);
+            drop(peer);
+        });
+        assert!(missing().gone(&stream));
+        exits.join().unwrap();
+    }
+
+    /// The daemon exits with the connection still in its queue.
+    #[tokio::test]
+    async fn a_connection_that_was_never_accepted_closes_with_its_daemon() {
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = folder.path().join("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let stream = UnixStream::connect(&socket).await.unwrap();
+        assert!(!closes(&stream));
+        drop(listener);
+        assert!(closes(&stream));
     }
 
     const LINUX: Rule = Rule {
@@ -884,7 +1048,10 @@ mod tests {
             // This test's own process: right user, wrong executable.
             let (stream, _other) = UnixStream::pair().unwrap();
             let path = folder.path().join("atriumd");
-            assert_eq!(upgrade.checker()(&stream).err(), Some(path.clone()));
+            assert_eq!(
+                upgrade.checker()(&stream).err(),
+                Some(CheckError::Refused(path.clone()))
+            );
             let line = log.try_recv().unwrap();
             assert!(line.contains("its process"), "{line}");
             assert!(line.contains(&path.display().to_string()), "{line}");
@@ -901,6 +1068,15 @@ mod tests {
                     .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 let _ = stream.read(&mut [0]);
+            }
+        }
+
+        /// Takes connections into its queue and never answers.
+        #[test]
+        fn listening_fixture() {
+            if let Some(socket) = std::env::var_os("ATRIUM_UPGRADE_TEST_LISTEN") {
+                let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
             }
         }
 
@@ -926,16 +1102,17 @@ mod tests {
                 }
             }
 
-            /// A process that passes the check, connected.
-            async fn daemon(&self) -> (tokio::process::Child, UnixStream) {
+            /// Runs one of the tests above in its own process, as the
+            /// `atriumd` of this folder. `var` tells it which socket.
+            async fn spawn(&self, test: &str, var: &str, socket: &Path) -> tokio::process::Child {
                 let mut command = tokio::process::Command::new(self.dir.join("atriumd"));
                 command
-                    .args(["--exact", "upgrade::tests::linux::daemon_fixture"])
+                    .args(["--exact", &format!("upgrade::tests::linux::{test}")])
                     .env_clear()
-                    .env("ATRIUM_UPGRADE_TEST_SOCKET", self.dir.join("daemon.sock"))
+                    .env(var, socket)
                     .stdout(std::process::Stdio::null())
                     .kill_on_drop(true);
-                let child = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
                         // Another test's fork may hold the copy's writable
                         // descriptor until its own exec (ETXTBSY).
@@ -948,7 +1125,15 @@ mod tests {
                     }
                 })
                 .await
-                .unwrap();
+                .unwrap()
+            }
+
+            /// A process that passes the check, connected.
+            async fn daemon(&self) -> (tokio::process::Child, UnixStream) {
+                let socket = self.dir.join("daemon.sock");
+                let child = self
+                    .spawn("daemon_fixture", "ATRIUM_UPGRADE_TEST_SOCKET", &socket)
+                    .await;
                 let (stream, _) =
                     tokio::time::timeout(Duration::from_secs(10), self.listener.accept())
                         .await
@@ -997,6 +1182,114 @@ mod tests {
             assert!(second.try_wait().unwrap().is_none());
             first.kill().await.unwrap();
             second.kill().await.unwrap();
+        }
+
+        /// The kill can land anywhere in the check, which still passes while
+        /// the signal is on its way. The first answer after that, and every
+        /// later one, is that the daemon has gone.
+        #[tokio::test]
+        async fn a_daemon_that_exits_during_its_check_is_gone() {
+            let fixture = Fixture::new();
+            let lock = fixture.dir.join("daemon.lock");
+            let held = File::create(&lock).unwrap();
+            held.try_lock().unwrap();
+            let (upgrade, log) = logged(lock.clone(), &fixture.dir);
+            let check = upgrade.checker();
+            for _ in 0..5 {
+                let (mut daemon, stream) = fixture.daemon().await;
+                let id = atrium_host::supervise::identify(daemon.id().unwrap());
+                std::fs::write(&lock, serde_json::to_vec(&id.unwrap().unwrap()).unwrap()).unwrap();
+                assert!(check(&stream).is_ok());
+                daemon.start_kill().unwrap();
+                let until = Instant::now() + LIMIT;
+                let error = loop {
+                    assert!(Instant::now() < until, "a killed daemon still passes");
+                    if let Err(error) = check(&stream) {
+                        break error;
+                    }
+                };
+                assert_eq!(error, CheckError::Gone);
+                daemon.wait().await.unwrap();
+                assert_eq!(check(&stream).err(), Some(CheckError::Gone));
+            }
+            assert!(log.try_recv().is_err(), "nobody was refused");
+        }
+
+        /// A free lock proves nothing. The pin does, also when something else
+        /// keeps the connection open.
+        #[tokio::test]
+        async fn a_free_lock_is_a_refusal_until_the_process_has_exited() {
+            let fixture = Fixture::new();
+            let lock = fixture.dir.join("daemon.lock");
+            File::create(&lock).unwrap();
+            let (upgrade, log) = logged(lock, &fixture.dir);
+            let (mut daemon, stream) = fixture.daemon().await;
+            assert_eq!(
+                upgrade.checker()(&stream).err(),
+                Some(CheckError::Refused(fixture.dir.join("atriumd")))
+            );
+            let line = log.try_recv().unwrap();
+            assert!(line.contains("its lock file"), "{line}");
+            assert!(line.contains("nobody holds it"), "{line}");
+
+            let Err(flaw) = upgrade.examine(&stream) else {
+                panic!("a free lock passed");
+            };
+            let (open, _other) = UnixStream::pair().unwrap();
+            assert!(!flaw.gone(&open));
+            daemon.kill().await.unwrap();
+            assert!(flaw.gone(&open));
+        }
+
+        /// The whole client: the daemon exits between `connect` and the check.
+        #[tokio::test]
+        async fn a_daemon_that_exits_before_its_check_is_tried_again() {
+            let fixture = Fixture::new();
+            let socket = fixture.dir.join("own.sock");
+            let mut daemon = fixture
+                .spawn("listening_fixture", "ATRIUM_UPGRADE_TEST_LISTEN", &socket)
+                .await;
+            let listens = async {
+                while UnixStream::connect(&socket).await.is_err() {
+                    assert!(daemon.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(LIMIT, listens).await.unwrap();
+
+            let (upgrade, log) = logged(fixture.dir.join("daemon.lock"), &fixture.dir);
+            let check = upgrade.checker();
+            let daemon = Mutex::new(daemon);
+            let (answer, answers) = mpsc::channel();
+            let exits_first: PeerCheck = Arc::new(move |stream| {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.start_kill().unwrap();
+                while daemon.try_wait().unwrap().is_none() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let checked = check(stream);
+                answer.send(checked.as_ref().err().cloned()).unwrap();
+                checked
+            });
+            let (start, mut starts) = tokio::sync::mpsc::unbounded_channel();
+            let options = ClientOptions {
+                start_daemon: Some(Arc::new(move || {
+                    let _ = start.send(());
+                    Ok(())
+                })),
+                ..options(socket)
+            };
+            let client = Client::start_checked(options, exits_first);
+            let started = tokio::time::timeout(LIMIT, starts.recv()).await;
+            started.unwrap().unwrap();
+            assert_eq!(answers.try_recv().unwrap(), Some(CheckError::Gone));
+            let state = client.connection_now().0;
+            assert!(
+                matches!(state, ConnectionState::Connecting { .. }),
+                "{state:?}"
+            );
+            assert!(log.try_recv().is_err(), "nobody was refused");
+            client.shutdown();
         }
     }
 }

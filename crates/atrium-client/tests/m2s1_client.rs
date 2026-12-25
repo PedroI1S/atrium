@@ -4,14 +4,19 @@
 //! un-ignores each one as it implements it (contract §8).
 
 mod support;
-use atrium_client::{CheckedPeer, Client, ConnectionState, ConnectionVersion, StreamEvent};
+use atrium_client::{
+    CheckError, CheckedPeer, Client, ConnectionState, ConnectionVersion, StreamEvent,
+};
 use atrium_protocol::{
     PROTOCOL_VERSION,
     terminal::StreamEnd,
-    wire::{ClientMessage, ClientRole, DaemonCommand, ServerMessage},
+    wire::{ClientMessage, ClientRole, DaemonCommand, ServerMessage, StopMode},
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, Ordering},
+};
 use support::*;
 
 /// §3.4: binary stream frames, `StreamClosed` and `StreamInputDropped` are delivered per stream id.
@@ -175,7 +180,7 @@ async fn s16_lock_file_naming_another_process_doesnt_help() {
     .unwrap();
     let c = Client::start_checked(
         d.options(ClientRole::App),
-        Arc::new(|_| Err("/outside/atriumd".into())),
+        Arc::new(|_| Err(CheckError::Refused("/outside/atriumd".into()))),
     );
     let mut p = d.accept().await;
     p.eof().await;
@@ -386,6 +391,169 @@ async fn a_daemon_that_closes_before_it_is_named_is_tried_again() {
             ConnectionState::Connected { .. }
         ));
     }
+}
+
+fn passes() -> Result<CheckedPeer, CheckError> {
+    Ok(CheckedPeer {
+        pid: Some(42),
+        executable: "/safe/atriumd".into(),
+    })
+}
+
+/// A client whose checks answer `script`, one after another, and then pass.
+/// Also returns how often it wanted to start a daemon.
+fn scripted(d: &Daemon, script: Vec<Result<CheckedPeer, CheckError>>) -> (Client, Arc<AtomicU32>) {
+    let starts = Arc::new(AtomicU32::new(0));
+    let counted = starts.clone();
+    let mut options = d.options(ClientRole::App);
+    options.start_daemon = Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    let script = Mutex::new(script.into_iter());
+    let check = move |_: &_| script.lock().unwrap().next().unwrap_or_else(passes);
+    (Client::start_checked(options, Arc::new(check)), starts)
+}
+
+/// What a daemon can answer to `Hello`, from the process that passes.
+fn greetings() -> [ServerMessage; 2] {
+    [
+        ServerMessage::Welcome {
+            role: ClientRole::App,
+            protocol_version: PROTOCOL_VERSION,
+            daemon_pid: 42,
+            daemon_version: "current".into(),
+        },
+        ServerMessage::Incompatible {
+            protocol_version: 2,
+            daemon_pid: 42,
+            daemon_version: "old".into(),
+            running_turns: 0,
+            message: "old".into(),
+        },
+    ]
+}
+
+async fn greet(p: &mut Peer, greeting: ServerMessage) {
+    assert!(matches!(
+        p.read().await,
+        ClientMessage::Hello { replace: None, .. }
+    ));
+    p.send(greeting).await;
+}
+
+/// S16, #79: a daemon that is proven to have gone while it was checked is
+/// nobody listening. The next one is checked from the beginning.
+#[tokio::test]
+async fn a_daemon_that_is_gone_when_checked_is_tried_again() {
+    let [welcome, incompatible] = greetings();
+    // `None`: it goes during the first check, before `Hello`.
+    for greeting in [None, Some(welcome.clone()), Some(incompatible)] {
+        let d = Daemon::new();
+        let mut script = vec![Err(CheckError::Gone)];
+        if greeting.is_some() {
+            script.insert(0, passes());
+        }
+        let (c, starts) = scripted(&d, script);
+        let mut p = d.accept().await;
+        if let Some(greeting) = greeting {
+            greet(&mut p, greeting).await;
+        }
+        // It gets nothing more, not even a subscription.
+        p.eof().await;
+        let mut next = d.accept().await;
+        greet(&mut next, welcome.clone()).await;
+        assert!(matches!(
+            next.read().await,
+            ClientMessage::SubscribeInbox { .. }
+        ));
+        assert!(matches!(
+            settled(&c).await,
+            ConnectionState::Connected { .. }
+        ));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// S16: a refusal is final at both checks, also when the peer closes after
+/// it. Nobody is started and nobody else is asked.
+#[tokio::test]
+async fn a_refusal_by_the_check_is_never_tried_again() {
+    let [welcome, incompatible] = greetings();
+    for greeting in [None, Some(welcome), Some(incompatible)] {
+        let d = Daemon::new();
+        let mut script = vec![Err(CheckError::Refused("/outside/atriumd".into()))];
+        if greeting.is_some() {
+            script.insert(0, passes());
+        }
+        let (c, starts) = scripted(&d, script);
+        let mut p = d.accept().await;
+        if let Some(greeting) = greeting {
+            greet(&mut p, greeting).await;
+        }
+        p.eof().await;
+        drop(p);
+        let refused = ConnectionState::Failed {
+            message: "Atrium couldn't verify its daemon (/outside/atriumd)".into(),
+        };
+        assert_eq!(settled(&c).await, refused);
+        let quiet = std::time::Duration::from_millis(200);
+        assert!(
+            tokio::time::timeout(quiet, d.listener.accept())
+                .await
+                .is_err(),
+            "a refusal was tried again"
+        );
+        assert_eq!(c.connection_now().0, refused);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A daemon that always goes during a check is met with the usual backoff,
+/// whichever check it is.
+#[tokio::test]
+async fn a_daemon_that_always_goes_during_its_check_is_not_hammered() {
+    let [welcome, _] = greetings();
+    for greeting in [None, Some(welcome)] {
+        let d = Daemon::new();
+        let gone = || Err(CheckError::Gone);
+        let script = (0..20)
+            .flat_map(|_| match greeting {
+                None => vec![gone()],
+                Some(_) => vec![passes(), gone()],
+            })
+            .collect();
+        let since = std::time::Instant::now();
+        let (_c, _) = scripted(&d, script);
+        for _ in 0..5 {
+            let mut p = d.accept().await;
+            if let Some(greeting) = greeting.clone() {
+                greet(&mut p, greeting).await;
+            }
+            p.eof().await;
+        }
+        // 50, 100, 200 and 400 ms.
+        assert!(since.elapsed() >= std::time::Duration::from_millis(750));
+    }
+}
+
+/// A request to stop isn't repeated: whoever asked decides what became of the
+/// older daemon. It is never reported as done.
+#[tokio::test]
+async fn a_replacement_that_meets_a_daemon_that_has_gone_is_an_error() {
+    let d = Daemon::new();
+    let options = d.options(ClientRole::App);
+    let (answer, ()) = tokio::join!(
+        soon(atrium_client::replace_hello(
+            &options,
+            Arc::new(|_| Err(CheckError::Gone)),
+            StopMode::WhenIdle,
+            PROTOCOL_VERSION + 1,
+            42,
+        )),
+        async { d.accept().await.eof().await }
+    );
+    assert_eq!(answer, Err(atrium_client::unverified(&d.socket)));
 }
 
 /// Replacing an older daemon asks to connect again because of a refusal it

@@ -9,9 +9,9 @@
 //! - the socket closed or stalled: reconnect at once, then with backoff
 //!   (connections that keep dropping before [`SETTLED`] are spaced like
 //!   failed attempts, so a daemon that welcomes and closes isn't hammered);
-//! - nothing is listening, or it closed before the handshake was over: call
-//!   the start hook (again after a while, see [`starts`]), keep trying with
-//!   backoff;
+//! - nothing is listening, or it closed or exited before the handshake was
+//!   over: call the start hook (again after a while, see [`starts`]), keep
+//!   trying with backoff;
 //! - the daemon answered `Incompatible`, the socket isn't safe, or the
 //!   daemon broke the protocol: stop, and wait for [`crate::Client::reconnect`].
 //!   None of these starts a daemon.
@@ -31,7 +31,9 @@ use tokio::sync::mpsc;
 
 use crate::codec::{self, Frame};
 use crate::streams::{Drain, Inputs};
-use crate::{ClientOptions, ConnectionState, ConnectionVersion, PeerCheck, Shared, unverified};
+use crate::{
+    CheckError, ClientOptions, ConnectionState, ConnectionVersion, PeerCheck, Shared, unverified,
+};
 
 /// A control frame for the daemon. `drain` is the terminal input that was
 /// accepted before it and must be written first (S10): a detach or a close
@@ -107,7 +109,7 @@ enum Ended {
     Retry,
     /// It was up and dropped.
     Lost,
-    /// Nothing is listening.
+    /// Nothing is listening, or it went before the handshake was over.
     Unreachable,
     /// Not to be retried without being asked.
     Refused(ConnectionState),
@@ -166,6 +168,15 @@ fn refused(why: &str, path: &Path) -> Ended {
         path.display()
     );
     failed(unverified(path))
+}
+
+/// The [`PeerCheck`] didn't accept the peer. Only one that is proven to have
+/// gone is tried again.
+fn unchecked(error: CheckError) -> Ended {
+    match error {
+        CheckError::Gone => Ended::Unreachable,
+        CheckError::Refused(path) => failed(unverified(&path)),
+    }
 }
 
 struct Connection {
@@ -313,7 +324,7 @@ async fn connect(
     // itself, whatever the path named by the time it was made.
     same_user(stream.peer_cred().map(|peer| peer.uid()), options)?;
     let checked = if options.role == ClientRole::App {
-        let peer = check(&stream).map_err(|path| failed(unverified(&path)))?;
+        let peer = check(&stream).map_err(unchecked)?;
         // Only macOS's interim rule connects without a verified pid (S16).
         if !cfg!(target_os = "macos") && peer.pid.is_none() {
             return Err(refused("the check gave no pid", &peer.executable));
@@ -366,8 +377,7 @@ async fn connect(
         // connected socket and lock before publishing authority or sending
         // subscriptions. A replacement Hello can itself release the lock.
         if replace.is_none() {
-            let current =
-                check(reader.get_ref().as_ref()).map_err(|path| failed(unverified(&path)))?;
+            let current = check(reader.get_ref().as_ref()).map_err(unchecked)?;
             if current.pid != Some(pid) || current.executable != peer.executable {
                 return Err(refused(
                     "it changed while it was greeting",

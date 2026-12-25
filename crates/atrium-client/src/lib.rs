@@ -60,7 +60,20 @@ pub struct CheckedPeer {
     pub executable: PathBuf,
 }
 pub type PeerCheck =
-    Arc<dyn Fn(&tokio::net::UnixStream) -> Result<CheckedPeer, PathBuf> + Send + Sync>;
+    Arc<dyn Fn(&tokio::net::UnixStream) -> Result<CheckedPeer, CheckError> + Send + Sync>;
+
+/// Why a [`PeerCheck`] didn't accept a peer. Either way nothing more is sent
+/// to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckError {
+    /// The connection or the pinned process proves that the peer closed or
+    /// exited. The client tries again, as when nobody listens. A check that
+    /// can't prove it answers `Refused`.
+    Gone,
+    /// Not the daemon, or not proven to be. Final until the user asks again.
+    /// The path is the one the window names.
+    Refused(PathBuf),
+}
 
 pub fn unverified(path: &std::path::Path) -> String {
     format!("Atrium couldn't verify its daemon ({})", path.display())
@@ -157,7 +170,8 @@ impl Client {
     /// always fails before Hello.
     pub fn start(options: ClientOptions) -> Self {
         let path = options.socket.clone();
-        Self::start_checked(options, Arc::new(move |_| Err(path.clone())))
+        let refuse = move |_: &_| Err(CheckError::Refused(path.clone()));
+        Self::start_checked(options, Arc::new(refuse))
     }
 
     /// Check each App connection before Hello and corroborate the peer
