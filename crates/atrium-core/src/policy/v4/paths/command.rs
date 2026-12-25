@@ -749,23 +749,16 @@ fn doubt_filter_hits(
         outcomes,
     }: &mut Share,
 ) -> Result<(), Exhausted> {
-    if !doubt.recursive || doubt.filters.is_empty() {
-        return Ok(());
-    }
-    for root in roots {
-        if is_cwd(root) && !doubt.may_name_no_tree {
-            continue;
-        }
+    let searched = |root: &&Target| !is_cwd(root) || doubt.may_name_no_tree;
+    for (filters, root) in doubt
+        .filters
+        .iter()
+        .filter(|filters| doubt.recursive && !filters.is_empty())
+        .flat_map(|filters| roots.iter().filter(searched).map(move |r| (filters, r)))
+    {
         let mut found: Vec<PartResult> = Vec::new();
         let done = check_filters_alone(
-            root,
-            &doubt.filters,
-            protected,
-            resolver,
-            caps,
-            budget,
-            aliases,
-            &mut found,
+            root, filters, protected, resolver, caps, budget, aliases, &mut found,
         );
         keep_hard_denies(done, found, outcomes, budget)?;
     }

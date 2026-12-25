@@ -1278,8 +1278,10 @@ fn classify_search(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SearchDoubt {
     /// The filters the effects leave out. Each is checked alone: any of them
-    /// may be the unknown option's value, and so may the word before it.
-    pub(crate) filters: Vec<SearchFilter>,
+    /// may be the unknown option's value, and so may the word before it. The
+    /// plain names, then the patterns: a name costs less to check, so a
+    /// pattern that selects a whole tree can't spend the budget before it.
+    pub(crate) filters: [Vec<SearchFilter>; 2],
     /// The search reads trees in some reading (`grep -kr`).
     pub(crate) recursive: bool,
     /// The links followed in some reading (`rg -kL`).
@@ -1325,7 +1327,7 @@ pub(crate) fn read_search_in_doubt(
         // are in doubt
         _ => Ok(
             trees::git_option_unknown(unit, budget)?.then(|| SearchDoubt {
-                filters: Vec::new(),
+                filters: [Vec::new(), Vec::new()],
                 recursive: effects.reads_recursively,
                 links: effects.links,
                 may_name_no_tree: false,
@@ -1450,25 +1452,19 @@ fn search_in_doubt(
         return Ok(None);
     }
 
-    // the plain names first: they cost less to check than a pattern, so one
-    // that selects a whole tree can't spend the budget before them
-    let (mut plain, mut wide) = (Vec::new(), Vec::new());
-    for filter in found {
+    let (mut names, mut patterns) = (Vec::new(), Vec::new());
+    for (spec, word, from, in_doubt) in found {
         // one read before the doubt is among the effects, as it was read
-        if !filter.3 && !case_in_doubt {
+        if !in_doubt && !case_in_doubt {
             continue;
         }
-        let pattern = &unit.argv[filter.1].literal_bytes()[filter.2..];
-        budget.charge(pattern.len() as u64 + 1)?;
-        let list = if pattern.iter().any(|b| b"*?[{!\\".contains(b)) {
-            &mut wide
+        let text = &unit.argv[word].literal_bytes()[from..];
+        budget.charge(text.len() as u64 + 1)?;
+        let list = if text.iter().any(|b| b"*?[{!\\".contains(b)) {
+            &mut patterns
         } else {
-            &mut plain
+            &mut names
         };
-        vec_push_budgeted(list, filter, budget)?;
-    }
-    let mut filters: Vec<SearchFilter> = Vec::new();
-    for (spec, word, from, _) in plain.into_iter().chain(wide) {
         let cases: &[bool] = match spec.case {
             FilterCase::AlwaysSensitive => &[false],
             FilterCase::AlwaysInsensitive => &[true],
@@ -1479,7 +1475,7 @@ fn search_in_doubt(
         for &case_insensitive in cases {
             let pattern = slice_word_budgeted(&unit.argv[word], from, budget)?;
             vec_push_budgeted(
-                &mut filters,
+                list,
                 SearchFilter {
                     dialect: spec.dialect,
                     pattern,
@@ -1491,7 +1487,7 @@ fn search_in_doubt(
         }
     }
     Ok(Some(SearchDoubt {
-        filters,
+        filters: [names, patterns],
         recursive,
         links,
         may_name_no_tree: !names_tree,
