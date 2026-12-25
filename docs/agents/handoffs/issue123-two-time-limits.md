@@ -34,8 +34,8 @@ Only `m2s1_checks.rs` changed. The coordinator's run of checks, daemon and git a
 
 - **`Harness::still_runs`** is now what the review proposes: `identify` shows a process, and it is in the check's group. By reading `identify`: a zombie gives `Ok(None)` on both systems (on Linux, once its other threads are gone; these shells have none). A living `sh` or `sleep` of the same user gives its real group; none of them leaves the check's group. It gives an error only for one that is ending just then (Linux), or whose program file was deleted or can't be read.
 - So that the check can't turn blind unnoticed, `cancel_and_shutdown_run_while_confirm_hangs` first waits until `still_runs` sees the child while it lives.
-- **On dev, both fixed:** `Recorder::clear` and `dropped_runtime_terminates_child_...` (Linux) use `is_unreaped`: a process with this pid and the recorded start time, or a zombie with this pid. A zombie must still fail there, so `identify` alone isn't enough. A zombie of another program with the same pid would still be taken for the check's.
-- I looked through all six files for other raw pids. There is one: `gone` in `round5.rs` looks only for `/proc/<pid>`. A reused pid there leads to another try, not to a failure or a pass.
+- **Left as on `dev`:** `Recorder::clear` and `dropped_runtime_terminates_child_...` (Linux) still look at a raw pid. They were like that before this task, and my replacement missed a child that is still exiting (review round 3), so they have an issue of their own (D-P012).
+- I looked through all six files for other raw pids. There is one more: `gone` in `round5.rs` looks only for `/proc/<pid>`. A reused pid there leads to another try, not to a failure or a pass.
 
 ## What changed, test by test
 "Found" marks a test that the brief doesn't name by line.
@@ -90,7 +90,7 @@ Common cause: the start hook waited 1 s (0.5 s in the last test) for `atriumd` t
 | `shutdown_shortens_existing_stop`, `confirm_failure_skips_grace_for_sigterm_ignoring_command` | 4 s | The stop must take less than the 5 s of the full grace, which the defect always needs. A slower one is tried again, for up to a minute. |
 | `detached_continuous_output_has_bounded_final_drain` (Linux) | 5 s | The run must finish within 20 s, while its writers still write (they live 60 s). A slower one is tried again. The writers are now killed only if their working folder is this test's own. |
 
-`cancel_and_shutdown_run_while_confirm_hangs`, `natural_leader_exit_kills_remaining_group_members` and `dropped_runtime_terminates_child_and_keeps_recovery_record` (Linux) changed only in how they look at a pid.
+`cancel_and_shutdown_run_while_confirm_hangs` and `natural_leader_exit_kills_remaining_group_members` changed only in how they look at a pid.
 
 ## Commands for the verification task
 From the worktree; they work in fish and bash.

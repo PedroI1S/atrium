@@ -597,14 +597,6 @@ fn process_state(pid: u32) -> Option<u8> {
     }
 }
 
-/// Whether the process of `identity` still runs or is a zombie. `identify` is
-/// first because it shows no zombie, and a process that has ended since is one.
-/// Its pid may be another program's by now, which began at another time.
-fn is_unreaped(identity: &ProcessIdentity) -> bool {
-    matches!(identify(identity.pid), Ok(Some(now)) if now.start_time == identity.start_time)
-        || process_state(identity.pid) == Some(b'Z')
-}
-
 #[derive(Default)]
 struct Recorder {
     intent_returned: std::sync::atomic::AtomicUsize,
@@ -702,7 +694,7 @@ impl ProcessRecorder for Recorder {
         Box::pin(async move {
             *self.ended_at.lock().unwrap() = Some(tokio::time::Instant::now());
             if let Some(identity) = self.by_id.lock().unwrap().remove(&id.0) {
-                assert!(!is_unreaped(&identity), "child must be reaped");
+                assert_eq!(process_state(identity.pid), None, "child must be reaped");
             }
             self.events.lock().unwrap().push("clear".into());
             self.cleanup_complete
@@ -2204,7 +2196,7 @@ fn dropped_runtime_terminates_child_and_keeps_recovery_record() {
     });
     drop(runtime);
     for identity in h.recorder.identities.lock().unwrap().iter() {
-        assert!(!is_unreaped(identity), "child must be reaped");
+        assert!(!Path::new(&format!("/proc/{}", identity.pid)).exists());
     }
     assert_eq!(
         *h.recorder.events.lock().unwrap(),
