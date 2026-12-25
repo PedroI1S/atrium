@@ -1836,26 +1836,24 @@ fn i48_steps_are_noted_only_when_one_is_left_out() {
     // one reading. They make 1 + 5 * 11 steps, and the words at the end one
     // each. The words that may start a command add 5 more, the last one an
     // `env` that no other list has. (With `-S` for the long name the steps are
-    // the same, but the gate denies the line as too large to check.)
-    let text = |n, command| format!(" -Z '--split-string={}{command}'", "nohup ".repeat(n));
-    let start = ["x1", "x2", "x3", "x4"].map(|x| text(11, x)).concat();
+    // the same, but the gate denies the line as too large to check.) No text
+    // has more than 12 wrappers, which would be noted too (issue 109).
+    let text = |command| format!(" -Z '--split-string={}{command}'", "nohup ".repeat(11));
+    let start = ["x1", "x2", "x3", "x4"].map(text).concat();
     for (end, left_out) in [
-        ("nohup nohup x6", false),      // 64 steps
-        ("nohup nohup nohup x6", true), // 65
+        ("nohup nohup nohup x6", false),      // 64 steps
+        ("nohup nohup nohup nohup x6", true), // 65
     ] {
-        let line = format!("env{start}{} {end}", text(12, "env x5"));
+        let line = format!("env{start}{} {end}", text("env x5"));
         let mut m = budget();
         let l = shell::lex(&line, &mut m);
         assert!(!m.is_exhausted(), "{end}");
         let noted = l.unbounded_unknown_words.len();
         assert_eq!(noted, usize::from(left_out), "{end}");
+        // (both ask everywhere since issue 109: with the texts split, more
+        // than `MAX_UNKNOWN_STARTS` words follow the unknown `-Z`)
         for (preset, v) in i48_verdicts(&line) {
-            let ok = if preset == Preset::FullAccess && !left_out {
-                matches!(v, PolicyVerdict::Allow { .. })
-            } else {
-                matches!(v, PolicyVerdict::Ask)
-            };
-            assert!(ok, "{end} [{preset:?}]: {v:?}");
+            assert!(matches!(v, PolicyVerdict::Ask), "{end} [{preset:?}]: {v:?}");
         }
     }
 }
@@ -2119,7 +2117,8 @@ fn i48_pipe_before(text: &str) -> bool {
             let seg = rest.split([';', '\n', '&']).next().unwrap_or("");
             if let Some((_, after)) = seg.split_once('|') {
                 let w = deny::raw_words(after, &mut m);
-                if deny::reads_stdin_as_code(&shell::unwrap(&w, &mut m), &mut m) {
+                let eff = shell::unwrap(&w, &mut m);
+                if deny::reads_stdin_as_code(&eff, shell::EnvRead::AsBefore, &mut m) {
                     return true;
                 }
             }
@@ -2316,4 +2315,266 @@ fn i48_a_name_settles_a_pipe_only_when_no_argument_matters() {
     }
     assert!(!m.is_exhausted());
     assert!(hits > 500, "{hits}");
+}
+
+/// Issue 109: a text is split as `env -S` splits it. The first group is what
+/// macOS's `env` gave for the same texts (run with `printf`, harmless).
+#[test]
+fn i109_a_text_is_split_as_env_splits_it() {
+    for (text, words) in [
+        // run on macOS
+        (r#"a\_b "a\_b""#, &["a", "b", "a b"][..]),
+        (r"a\#b a#b #c d", &["a#b", "a#b"]),
+        (r#"a\ b "c'd""#, &["a b", "c'd"]),
+        (r"a\_\_b \_c", &["a", "b", "c"]),
+        (r"a\cb c", &["a"]),
+        ("", &[]),
+        // both sources
+        ("a\tb\nc\x0bd\x0ce\rf", &["a", "b", "c", "d", "e", "f"]),
+        (r"a\tb \n \$X \' \\", &["a\tb", "\n", "$X", "'", r"\"]),
+        (
+            r"'a\_b' 'a\'b' 'a\\b' '${X}'",
+            &[r"a\_b", "a'b", r"a\b", "${X}"],
+        ),
+        (r#""" '' a"" "b c"d"#, &["", "", "a", "b cd"]),
+        (r#""a # b" c"#, &["a # b", "c"]),
+        ("# a", &[]),
+        // a variable Atrium knows stays as `dev` reads it
+        ("${HOME}/x ${SHELL}", &["${HOME}/x", "${SHELL}"]),
+        // both refuse these: read up to their end
+        (r"a\", &["a"]),
+        ("'a b", &["a b"]),
+        (r"a\qb", &["aqb"]),
+        ("$X ${X", &["$X", "${X"]),
+    ] {
+        let mut m = budget();
+        assert_eq!(shell::split_env_text(text, false, &mut m), words, "{text}");
+        assert!(!m.is_exhausted());
+    }
+    // an unknown one is marked, also `HOME` when the line may set it
+    for (text, names_set) in [("a${X}b", false), ("a${HOME}b", true)] {
+        let words = shell::split_env_text(text, names_set, &mut budget());
+        assert_eq!(words.len(), 1);
+        assert!(!words[0].contains('$'), "{words:?}");
+    }
+}
+
+/// The words of the line's commands in the reading `env`, by unit.
+fn i109_argvs(line: &str, env: EnvRead) -> Vec<Vec<String>> {
+    let mut m = budget();
+    let (l, _) = shell::lex_as(line, env, &mut m);
+    assert!(!m.is_exhausted(), "{line}");
+    l.units.into_iter().map(|u| u.seg.argv).collect()
+}
+
+/// Issue 109: the words `env` splits take the place of the text, wherever
+/// the `env` stands, and `dev`'s own reading keeps the line as it was.
+#[test]
+fn i109_the_split_words_take_the_place_of_the_text() {
+    for (line, words) in [
+        (r#"env -S '-S "a b" c' d"#, "env a b c d"),
+        (r#"env -iS '-u X -S "a b"'"#, "env -u X a b"),
+        (r#"env -S '-C d --uns=X "a"'"#, "env -C d --unset=X a"),
+        (r#"env -S '-- a.b=1 A=2 - "a"'"#, "env _a_b=1 A=2 a"),
+        (
+            r#"nohup env -S 'nice env -S "a b"'"#,
+            "nohup env nice env a b",
+        ),
+        (r#"env -L me -S '"a"'"#, "env a"),
+        // no build knows `-Z`: every word stays, and every text is split
+        (r#"env -Z x -S '"a b" -rf' -r"#, "env -Z x a b -rf -r"),
+        // an unknown variable, as written
+        ("env -S 'a${X}b -u'", "env a${X}b -u"),
+    ] {
+        let argv = i109_argvs(line, EnvRead::Kept);
+        assert_eq!(argv[0].join(" "), words, "{line}");
+        let before = i109_argvs(line, EnvRead::AsBefore);
+        assert!(before[0].iter().any(|w| w.contains('S')), "{line}");
+    }
+    // without the unknown variables, up to the command's name
+    let argv = i109_argvs("env -S '${X} -u ${X} N a${X}b ${X}'", EnvRead::Unset);
+    assert_eq!(argv[0], ["env", "-u", "N", "ab", "${X}"]);
+}
+
+/// A line of a given size.
+type I109Line = fn(usize) -> String;
+
+/// Issue 109: `-S` texts whose cost could grow faster than the line, each
+/// with a size that doubles.
+fn i109_shapes() -> Vec<(&'static str, I109Line)> {
+    vec![
+        ("glued", |n| format!("env {}x", "-S".repeat(n))),
+        ("glued, a variable", |n| {
+            format!("env {}'x${{HOME}}${{X}}'", "-S".repeat(n))
+        }),
+        ("glued, long", |n| format!("env {}x", "--s=".repeat(n))),
+        ("glued, doubted", |n| format!("env -Z {}x", "-uS".repeat(n))),
+        ("one text", |n| format!("env -S '{}'", "\"a\" ".repeat(n))),
+        ("nested", |n| {
+            format!("env -S '-S \"-S \\\"x {}\\\"\"'", "a\\\\_".repeat(n))
+        }),
+        ("in a row", |n| {
+            format!("env {}x", "-S '-S \"-i\"' ".repeat(n))
+        }),
+        ("no brace", |n| format!("env -S '{}'", "${".repeat(n))),
+        ("variables", |n| format!("env -S 'x {}'", "${A} ".repeat(n))),
+        ("before", |n| format!("env -S '{}x'", "${A} ".repeat(n))),
+        ("options", |n| {
+            format!("env -S '{}\"x\"'", "-u A ".repeat(n))
+        }),
+        ("assignments", |n| {
+            format!("env -S '{}\"x\"'", "a.b=1 ".repeat(n))
+        }),
+        ("escapes", |n| format!("env -S 'x {}'", "\\\\".repeat(n))),
+    ]
+}
+
+/// Issue 109, the cost: reading the texts of `env -S` as `env` does costs
+/// units in proportion to the line, however they are nested.
+#[test]
+fn i109_the_cost_grows_with_the_line() {
+    for (name, line) in i109_shapes() {
+        for env in [EnvRead::Kept, EnvRead::Unset] {
+            let cost = |n: usize| {
+                let line = line(n);
+                i48_cost(|m| {
+                    shell::lex_as(&line, env, m);
+                })
+            };
+            let (one, two) = (cost(500), cost(1_000));
+            assert!(two <= 2 * one + one / 4, "{name} {env:?}: {one}, {two}");
+        }
+    }
+}
+
+/// Issue 109: what `dev` found before is found within the same budget. The
+/// new reading runs on what is left of it, so a line denied before is never
+/// only exhausted now.
+#[test]
+fn i109_the_new_reading_never_takes_the_budget_of_a_hit() {
+    let text = "\"a\" ".repeat(2_000);
+    let line = format!("env -S '-S \"x\" {text}'; cat ~/.ssh/id_rsa; sudo id");
+    let lines = [line];
+    let protected = protected();
+    let hooks = Hooks::default();
+    let ids = |out: &[PartResult]| -> Vec<&'static str> {
+        out.iter()
+            .filter_map(|p| match &p.outcome {
+                PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                _ => None,
+            })
+            .collect()
+    };
+    let before = |m: &mut ComputeBudget| {
+        let (home, cwd) = (path_of(&protected.home), path_of(&protected.cwd));
+        let s = deny::Sensitive::new(&protected, m);
+        let facts = deny::CallFacts {
+            kind: ToolKind::Execute,
+            cwd: &cwd,
+            home: &home,
+            search: None,
+            hooks: &hooks,
+        };
+        let (mut out, mut checked, mut texts) = (vec![], vec![], vec![]);
+        let _ = check_as_before(
+            &lines,
+            &[],
+            &cwd,
+            &facts,
+            &s,
+            m,
+            &mut out,
+            None,
+            &mut checked,
+            &mut texts,
+        );
+        ids(&out)
+    };
+    let now = |m: &mut ComputeBudget| {
+        let mut out = vec![];
+        let r = check_command(
+            &lines,
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected,
+            &hooks,
+            m,
+            &mut out,
+        );
+        (ids(&out), r.is_err())
+    };
+    let whole = i48_cost(|m| {
+        before(m);
+    });
+    let (mut found, mut spent_by_the_new) = (0, 0);
+    for k in 1..=60 {
+        let new = || ComputeBudget::new(whole * k / 40, usize::MAX / 4);
+        let (was, (is, exhausted)) = (before(&mut new()), now(&mut new()));
+        assert!(was.iter().all(|id| is.contains(id)), "{k}: {was:?} {is:?}");
+        found += usize::from(was.len() == 2);
+        spent_by_the_new += usize::from(was.len() == 2 && exhausted);
+    }
+    // (both cases were met)
+    assert!(
+        found > 5 && spent_by_the_new > 5,
+        "{found}, {spent_by_the_new}"
+    );
+}
+
+/// Issue 109: a call that spent its budget is read once more on what the
+/// reserve has left, so a nested command is still denied.
+#[test]
+fn i109_the_reserve_reads_nested_texts_too() {
+    for (line, id) in [
+        (r#"env -S '-S "sudo id"'"#, "privilege-escalation"),
+        ("env -S 's${X}udo id'", "privilege-escalation"),
+        (r#"env -S '-S "rm -rf /"'"#, "recursive-delete-outside-cwd"),
+        (
+            r#"env -S '-S "cat ~/.local/share/atri\"um\"/x"'"#,
+            "atrium-self",
+        ),
+    ] {
+        let mut call = ComputeBudget::with_default_limits();
+        let mut out = vec![];
+        check_on_reserve(
+            &[line],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &Hooks::default(),
+            &mut call.take_hard_deny_reserve(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|p| matches!(&p.outcome,
+                PartOutcome::HardDenyHit(h) if h.hard_deny_id == Some(id))),
+            "{line}"
+        );
+    }
+}
+
+/// Issue 109: the ways a reading ends early are noted, so the words left
+/// decide whether the line asks: more than `MAX_WRAPPERS` wrappers, and more
+/// options read both ways than every reading is made of, also when another
+/// wrapper has an unknown option.
+#[test]
+fn i109_a_reading_that_ends_early_is_noted() {
+    let noted = |line: &str| {
+        let mut m = budget();
+        let l = shell::lex(line, &mut m);
+        assert!(!m.is_exhausted(), "{line}");
+        !l.unbounded_unknown_words.is_empty()
+    };
+    for (line, is_noted) in [
+        (format!("{}make", "nohup ".repeat(12)), false),
+        (format!("{}make", "nohup ".repeat(13)), true),
+        ("xargs -i -i -i -i make".into(), false),
+        ("xargs -i -i -i -i -i make".into(), true),
+        ("xargs -i -i -i -i -i nice --zz make".into(), true),
+        ("xargs -i nice --zz make".into(), false),
+    ] {
+        assert_eq!(noted(&line), is_noted, "{line}");
+    }
 }

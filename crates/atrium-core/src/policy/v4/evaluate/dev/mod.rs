@@ -43,6 +43,7 @@ use crate::policy::v4::paths::sensitive::push_charged;
 use crate::policy::{Redirect, RedirectOp, Segment};
 
 use deny::Reading;
+use shell::EnvRead;
 use words::Words;
 
 pub(crate) use deny::{ExactUnit, GlobExpand, Hooks, UnitHooks, UnitPaths, ValueKey, WordHook};
@@ -363,55 +364,136 @@ pub(super) fn check_command_noting_cd(
         search: None,
         hooks,
     };
+    // the raw texts' analyses that ran to the end, and the text of each
+    let (mut checked, mut texts) = (vec![], vec![]);
+    check_as_before(
+        lines,
+        units,
+        &start,
+        &facts,
+        &s,
+        m,
+        out,
+        changes_dir.as_deref_mut(),
+        &mut checked,
+        &mut texts,
+    )?;
+    for (line, a) in texts.into_iter().zip(checked) {
+        if shell::env_reads_more(&a.units, m) {
+            check_env_texts(line, &start, &facts, &s, m, out, changes_dir.as_deref_mut())?;
+        }
+    }
+    finish(m)
+}
+
+/// Issue 109: a line whose `env -S` texts `env` may split otherwise than
+/// `dev` does, read again as `env` reads them: with each unknown variable as
+/// written, then without them where that may change a command. Every line was
+/// read `dev`'s way first and its hits recorded, so this only adds hits and
+/// asks, and spends only what that left of the budget.
+fn check_env_texts(
+    line: &str,
+    start: &std::path::Path,
+    facts: &deny::CallFacts<'_>,
+    s: &deny::Sensitive,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+    mut changes_dir: Option<&mut bool>,
+) -> Result<(), Exhausted> {
+    let literal = !facts.hooks.read_in_full;
+    for env in [EnvRead::Kept, EnvRead::Unset] {
+        let a = deny::analyze_line(line, start, facts.home, s, literal, env, m);
+        note_unread(&a, out, m)?;
+        if !a.overflow {
+            record(deny::hard_deny(facts, &a, s, m), out, m)?;
+        }
+        if let Some(c) = changes_dir.as_deref_mut()
+            && !*c
+        {
+            *c = shell::changes_dir(&a.units, m);
+        }
+        finish(m)?;
+        if !a.env_vars {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Records what `dev` left unread in a text, if anything.
+fn note_unread(
+    a: &deny::Analysis,
+    out: &mut Vec<PartResult>,
+    m: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
+    // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
+    // (P5 round 4)
+    if a.unbounded_unknown_dangerous && !m.is_exhausted() {
+        push_part(
+            out,
+            PartId::WholeCall,
+            PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+            m,
+        )?;
+    }
+    // §1 step 1, §8: more uses or paths than `dev` takes on is "too
+    // large", as on `dev` (integrated review 1, finding 2); an
+    // expansion it couldn't bound is not, and keeps the raw text
+    if a.structural && !m.is_exhausted() {
+        push_part(
+            out,
+            PartId::WholeCall,
+            PartOutcome::TooLarge(crate::policy::model::Cap::Uses),
+            m,
+        )?;
+    }
+    // M1-57 round 3 (review round 2, finding 3; §8, fail closed): any
+    // other analysis `dev` couldn't finish (a line over `MAX_BYTES`,
+    // more units than `MAX_UNITS`, a unit with more words than
+    // `MAX_USES`) left the rest of the line unread, and with it every
+    // hit `dev` would find there: Exhausted, which asks everywhere. (A
+    // brace expansion over the limit no longer ends the reading.)
+    if a.overflow && !a.structural && !m.is_exhausted() {
+        push_part(
+            out,
+            PartId::WholeCall,
+            PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
+            m,
+        )?;
+    }
+    Ok(())
+}
+
+/// The pass as it was before issue 109. `checked`: the raw texts' analyses
+/// that ran to the end, for the P1 pass and [`check_env_texts`]; `texts`: the
+/// text of each.
+#[allow(clippy::too_many_arguments)]
+fn check_as_before<'l>(
+    lines: &'l [String],
+    units: &[BestEffortUnit],
+    start: &std::path::Path,
+    facts: &deny::CallFacts<'_>,
+    s: &deny::Sensitive,
+    m: &mut ComputeBudget,
+    out: &mut Vec<PartResult>,
+    mut changes_dir: Option<&mut bool>,
+    checked: &mut Vec<std::rc::Rc<deny::Analysis>>,
+    texts: &mut Vec<&'l str>,
+) -> Result<(), Exhausted> {
+    let home = facts.home;
     // D-212 (M1-52 round 21): `dev` reads a `~` with quoting near it both
     // ways only on a call not read in full
-    let literal = !hooks.read_in_full;
-    // the raw texts' analyses that ran to the end, for the P1 pass below
-    let mut checked: Vec<std::rc::Rc<deny::Analysis>> = vec![];
+    let literal = !facts.hooks.read_in_full;
     for line in lines {
         if m.is_exhausted() {
             break;
         }
-        let a = deny::analyze_line_kept(line, &start, &home, &s, literal, m);
-        // §2: "Exhausted asks everywhere, as on `dev` for … K9": `dev`'s
-        // M1-18 K1 fail-closed reading of an unbounded unknown wrapper
-        // (P5 round 4)
-        if a.unbounded_unknown_dangerous && !m.is_exhausted() {
-            push_part(
-                out,
-                PartId::WholeCall,
-                PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
-                m,
-            )?;
-        }
-        // §1 step 1, §8: more uses or paths than `dev` takes on is "too
-        // large", as on `dev` (integrated review 1, finding 2); an
-        // expansion it couldn't bound is not, and keeps the raw text
-        if a.structural && !m.is_exhausted() {
-            push_part(
-                out,
-                PartId::WholeCall,
-                PartOutcome::TooLarge(crate::policy::model::Cap::Uses),
-                m,
-            )?;
-        }
-        // M1-57 round 3 (review round 2, finding 3; §8, fail closed): any
-        // other analysis `dev` couldn't finish (a line over `MAX_BYTES`,
-        // more units than `MAX_UNITS`, a unit with more words than
-        // `MAX_USES`) left the rest of the line unread, and with it every
-        // hit `dev` would find there: Exhausted, which asks everywhere. (A
-        // brace expansion over the limit no longer ends the reading.)
-        if a.overflow && !a.structural && !m.is_exhausted() {
-            push_part(
-                out,
-                PartId::WholeCall,
-                PartOutcome::Exhausted(ExhaustReason::ComputeBudget),
-                m,
-            )?;
-        }
+        let a = deny::analyze_line_kept(line, start, home, s, literal, m);
+        note_unread(&a, out, m)?;
         // (an analysis bigger than `dev` takes on comes back with its raw
         // text only, `analyze_line_kept`)
-        let ids = deny::hard_deny(&facts, &a, &s, m);
+        let ids = deny::hard_deny(facts, &a, s, m);
         record(ids, out, m)?;
         // D-218: a unit of the text that changes directory; a text left
         // without units (an expansion `dev` couldn't bound) is read raw
@@ -427,10 +509,11 @@ pub(super) fn check_command_noting_cd(
         // (an overflowing analysis was replaced above, with no units)
         if !m.is_exhausted() && !a.units.is_empty() {
             checked.push(a);
+            texts.push(line);
         }
     }
     if !units.is_empty() && !m.is_exhausted() {
-        let seen = RawUnits::of(&checked, m);
+        let seen = RawUnits::of(checked, m);
         // charged as it grows, before the memory is taken (§8; issue 48): the
         // units a raw text covers take no room
         let mut conv = vec![];
@@ -449,7 +532,7 @@ pub(super) fn check_command_noting_cd(
         if conv.is_empty() {
             return finish(m);
         }
-        let a = deny::analyze_units(conv, &start, &home, Words::All, m);
+        let a = deny::analyze_units(conv, start, home, Words::All, m);
         // D-218, on the tolerant lexer's units too
         if let Some(c) = changes_dir
             && !*c
@@ -457,7 +540,7 @@ pub(super) fn check_command_noting_cd(
             *c = shell::changes_dir(&a.units, m);
         }
         if !a.overflow {
-            let ids = deny::hard_deny(&facts, &a, &s, m);
+            let ids = deny::hard_deny(facts, &a, s, m);
             record(ids, out, m)?;
         } else if !m.is_exhausted() {
             // round 3 (fail closed, as above): P1's units `dev` couldn't
@@ -488,7 +571,9 @@ pub(super) fn check_command_noting_cd(
 /// 5. each text's words read as paths, but not the values inside a
 ///    short-option cluster: those that name the same path wherever the
 ///    command runs;
-/// 6. the same words, each where step 3 found its command.
+/// 6. the same words, each where step 3 found its command;
+/// 7. on what the others leave of theirs, each text's commands and words
+///    again with `env -S` read as `env` does (issue 109).
 ///
 /// Steps 3 and 6 cost the commands (or words) times the folders the line
 /// changes to, and no share covers every such line; the others' cost grows
@@ -630,6 +715,26 @@ fn check_in_steps<S: AsRef<str>>(
             }
             let a = deny::read_again(a, &home, literal, Reading::WordsInPlace, m);
             record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
+        }
+        finish(m)
+    });
+    // (its share is what the others leave)
+    steps.run(|m| {
+        for line in lines {
+            for env in [EnvRead::Kept, EnvRead::Unset] {
+                let mut a = deny::lex_line_as(line.as_ref(), &start, None, literal, env, m);
+                if a.overflow {
+                    break;
+                }
+                for r in [Reading::Commands, Reading::Words] {
+                    finish(m)?;
+                    a = deny::read_again(a, &home, literal, r, m);
+                    record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
+                }
+                if !a.env_vars {
+                    break;
+                }
+            }
         }
         finish(m)
     });
