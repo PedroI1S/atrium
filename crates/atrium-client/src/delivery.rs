@@ -19,8 +19,10 @@ pub enum ConnectionState {
         daemon_pid: u32,
     },
     /// The daemon refused this client: another protocol version (the app was
-    /// upgraded and the daemon wasn't, contract §10), an unverified app, or
-    /// too many clients. Not tried again until [`crate::Client::reconnect`].
+    /// upgraded and the daemon wasn't, contract §10) or an unverified app. Not
+    /// tried again until [`crate::Client::reconnect`]. A daemon of the app's
+    /// own version that has too many clients isn't this: the app stays
+    /// `Connecting` until a place frees. A client with another role is refused.
     Incompatible {
         protocol_version: u32,
         message: String,
