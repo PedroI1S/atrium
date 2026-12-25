@@ -12735,3 +12735,145 @@ fn m1_52_r9_f4_function_sets_charge_their_own_scope() {
         );
     }
 }
+
+/// The units and effects of `;`-separated plain words, as P1 and P3 read
+/// them.
+fn read_plain(line: &str) -> (Vec<CommandUnit>, Vec<ToolEffects>) {
+    let mut budget = ComputeBudget::with_default_limits();
+    let units: Vec<CommandUnit> = line
+        .split(';')
+        .enumerate()
+        .map(|(n, part)| {
+            let argv = part.split_whitespace().map(|w| unquoted(w.as_bytes()));
+            let sep = [Separator::Start, Separator::Semi][n.min(1)];
+            unit(n, argv.collect(), vec![], sep, None)
+        })
+        .collect();
+    let effects = units
+        .iter()
+        .map(|u| crate::policy::v4::tools::classify_unit(u, &FoldRules::REV4, &mut budget).unwrap())
+        .collect();
+    (units, effects)
+}
+
+/// Issue 122: a search with an unknown option whose tree the call's own pass
+/// read is not walked again, and its hits are kept once each, however many
+/// words name the same file.
+#[test]
+fn issue122_the_second_reading_repeats_nothing() {
+    use crate::policy::model::{DirEntry, PathMetadata};
+    use std::cell::Cell;
+
+    struct Counting(FakeFs, Cell<usize>);
+    impl PathResolver for Counting {
+        fn stat(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<PathMetadata, ResolveError> {
+            self.0.stat(path, caps, budget)
+        }
+        fn lstat(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<PathMetadata, ResolveError> {
+            self.0.lstat(path, caps, budget)
+        }
+        fn read_link(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<Vec<u8>, ResolveError> {
+            self.0.read_link(path, caps, budget)
+        }
+        fn canonicalize(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<Vec<u8>, ResolveError> {
+            self.0.canonicalize(path, caps, budget)
+        }
+        fn read_dir(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<Vec<DirEntry>, ResolveError> {
+            if path == b"/h/u/proj/src/deep" {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.read_dir(path, caps, budget)
+        }
+    }
+
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_file(b"/h/u/proj/src/deep/main.rs");
+    fs.add_symlink(b"/h/u/proj/klink", b"/h/u/.ssh/id_rsa");
+    let fs = Counting(fs, Cell::new(0));
+    let prot = default_protected(&fs);
+    let run = |line: &str| {
+        let (units, effects) = read_plain(line);
+        fs.1.set(0);
+        let out = resolve_command_targets(
+            &units,
+            &effects,
+            b"/h/u/proj",
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .unwrap();
+        (out, fs.1.get())
+    };
+    // the tree named and the cwd it is in, once each
+    let known = run("rg foo src").1 + run("rg foo").1;
+    assert_eq!(run("rg --zz foo src").1, known);
+    // recursion only in doubt is a walk the call's own pass didn't make
+    assert!(run("grep -kr foo src").1 > run("grep -k foo src").1);
+
+    let words: String = (1..60)
+        .map(|n| format!(" -m{}klink", "./".repeat(n)))
+        .collect();
+    let (out, _) = run(&format!("rg --zz foo{words}"));
+    let hits = out.outcomes.iter().filter(
+        |r| matches!(&r.outcome, PartOutcome::HardDenyHit(h) if h.source == HitSource::SearchWord),
+    );
+    assert_eq!(hits.count(), 1);
+}
+
+/// Issue 122, round 1, finding 6: D-P011's budget shrinks for good to an
+/// eighth of what the call has left at a word, so a costly unit before the
+/// search leaves it less. The units are far from both ends of the range
+/// (350,000 to 410,000) in which only that runs it out.
+#[test]
+fn issue122_d_p011_has_less_after_a_costly_unit() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_file(b"/h/u/proj/src/main.rs");
+    let prot = default_protected(&fs);
+    let files: String = (0..300).map(|n| format!(" f{n}")).collect();
+    let words: String = (0..200).map(|n| format!(" -e w{n}")).collect();
+    let (units, effects) = read_plain(&format!("cat{files}; rg{words} src"));
+    let out = resolve_command_targets(
+        &units,
+        &effects,
+        b"/h/u/proj",
+        &prot,
+        &fs,
+        &mut FsCaps::with_default_limits(),
+        &mut ComputeBudget::new(380_000, 1 << 23),
+    )
+    .unwrap();
+    let ran_out = out.outcomes.iter().any(|r| {
+        matches!(r.outcome, PartOutcome::Exhausted(_))
+            && matches!(r.part, PartId::Operand { unit: UnitIndex(1), .. })
+    });
+    assert!(ran_out, "{:?}", out.outcomes);
+}
