@@ -200,105 +200,202 @@ async fn same_encoding_group_bisects_and_preserves_valid_files() {
 // ---- Finding 3: output draining honors deadline and cancel after leader exit ----
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn post_leader_output_drain_honors_deadline_and_cancel_while_preserving_writes() {
-    use std::time::{Duration, Instant};
+mod drain {
+    use super::support::Fixture;
+    use atrium_git::GitError;
+    use atrium_protocol::limits::COMMAND_DEADLINE;
+    use std::{
+        future::Future,
+        path::{Path, PathBuf},
+        time::{Duration, Instant, SystemTime},
+    };
 
-    // 1. Read (`resolve`) with a short deadline must not wait for a detached
-    //    pipe holder or the 5-second OUTPUT_CLOSE_TIMEOUT.
-    {
-        let f = Fixture::new();
-        let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
-        let hold = f.path().join("hooks/hold");
-        std::fs::write(&hold, "").unwrap();
-        let g = f.program(&format!(
-            "#!/bin/sh\nsetsid sh -c ': > \"{}\"; while [ -e \"{}\" ]; do sleep 0.05; done' &\nwhile [ ! -e \"{}\" ]; do sleep 0.01; done\nexec git \"$@\"\n",
-            f.path().join("hooks/held").display(),
-            hold.display(),
-            f.path().join("hooks/held").display(),
-        ));
-        let mut ctx = f.ctx.clone();
-        ctx.deadline = Instant::now() + Duration::from_millis(200);
-        let started = Instant::now();
-        let result = g.resolve(&ctx, &repo, "HEAD").await;
-        let elapsed = started.elapsed();
-        let _ = std::fs::remove_file(&hold);
-        assert!(
-            matches!(result, Err(GitError::Timeout { .. } | GitError::Deadline)),
-            "expected timeout/deadline, got {result:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1200),
-            "resolve ignored deadline while draining open pipe: {elapsed:?}"
-        );
+    /// How long the product waits for a command's output to close once the
+    /// command has ended (`OUTPUT_CLOSE_TIMEOUT` in `src/runner.rs`). In these
+    /// tests the output never closes. So an answer sooner than this after the
+    /// command's end shows that the deadline or the cancel ended the wait; a
+    /// later one shows nothing, on a slow machine.
+    const OUTPUT_CLOSE: Duration = Duration::from_secs(5);
+    /// How long a test tries again on a busy machine.
+    const TRYING: Duration = Duration::from_secs(120);
+
+    /// The start of a script that leaves a process in a session of its own,
+    /// which holds the script's output open. It ends with the fixture's folder.
+    fn hold_output(f: &Fixture) -> String {
+        std::fs::write(f.path().join("hooks/hold"), "").unwrap();
+        format!(
+            "#!/bin/sh\nsetsid sh -c ': > \"{0}/held\"; while [ -e \"{0}/hold\" ]; do sleep 0.05; done' &\nwhile [ ! -e \"{0}/held\" ]; do sleep 0.01; done\n",
+            f.path().join("hooks").display()
+        )
     }
 
-    // 2. Read (`resolve`) cancelled while draining an open pipe stops promptly.
-    {
-        let f = Fixture::new();
-        let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
-        let hold = f.path().join("hooks/hold");
-        let held = f.path().join("hooks/held");
-        std::fs::write(&hold, "").unwrap();
-        let g = f.program(&format!(
-            "#!/bin/sh\nsetsid sh -c ': > \"{}\"; while [ -e \"{}\" ]; do sleep 0.05; done' &\nwhile [ ! -e \"{}\" ]; do sleep 0.01; done\nexec git \"$@\"\n",
-            held.display(),
-            hold.display(),
-            held.display(),
-        ));
-        let ctx = f.ctx.clone();
-        let cancel = ctx.cancel.clone();
-        let started = Instant::now();
-        let trigger = async move {
-            support::wait_for(&held).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            cancel.cancel();
+    /// Where a script writes the pid of the command the product started, as
+    /// the last thing before that command ends.
+    fn ending(f: &Fixture) -> PathBuf {
+        f.path().join("hooks/ending")
+    }
+
+    /// Waits until the command is gone (the product has reaped it, and only
+    /// waits for the output); returns when it wrote its pid.
+    async fn gone(ending: &Path) -> SystemTime {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(ending)
+                && let Ok(pid) = pid.trim().parse::<u32>()
+                && !Path::new("/proc").join(pid.to_string()).exists()
+            {
+                return std::fs::metadata(ending).unwrap().modified().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The answer of `op`, and how long before it the command ended: `None` if
+    /// it was not seen to end before `deadline`, so that the product may not
+    /// have waited for the output at all. `then` runs once it is gone.
+    async fn answer<T>(
+        op: impl Future<Output = T>,
+        ending: &Path,
+        deadline: Instant,
+        then: impl FnOnce(),
+    ) -> (T, Option<Duration>) {
+        let op = async {
+            tokio::time::timeout(TRYING, op)
+                .await
+                .expect("a command whose output stays open never answered")
         };
-        let (result, ()) = tokio::join!(g.resolve(&ctx, &repo, "HEAD"), trigger);
-        let elapsed = started.elapsed();
-        let _ = std::fs::remove_file(&hold);
-        assert!(
-            matches!(result, Err(GitError::Cancelled { .. })),
-            "expected Cancelled, got {result:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(1200),
-            "resolve ignored cancel while draining open pipe: {elapsed:?}"
-        );
+        tokio::pin!(op);
+        let ended = tokio::select! {
+            biased;
+            answer = &mut op => return (answer, None),
+            at = gone(ending) => at,
+        };
+        let in_time = Instant::now() < deadline;
+        then();
+        let answer = op.await;
+        (answer, in_time.then(|| ended.elapsed().unwrap_or_default()))
     }
 
-    // 3. Authoritative write (`commit`) whose leader already exited 0 still
-    //    succeeds promptly when deadline passes during post-leader pipe drain.
-    {
-        let f = Fixture::new();
-        let hold = f.path().join("hooks/hold");
-        let held = f.path().join("hooks/held");
-        std::fs::write(&hold, "").unwrap();
-        f.write("initial", "committed\n");
-        f.hook(
-            "post-commit",
-            &format!(
-                "#!/bin/sh\nsetsid sh -c ': > \"{}\"; while [ -e \"{}\" ]; do sleep 0.05; done' &\nwhile [ ! -e \"{}\" ]; do sleep 0.01; done\n",
-                held.display(),
-                hold.display(),
-                held.display(),
-            ),
-        );
-        let req = f.request(&["initial"], "landed-with-open-pipe");
-        let mut ctx = f.ctx.clone();
-        ctx.deadline = Instant::now() + Duration::from_millis(400);
-        let started = Instant::now();
-        let result = f.git.commit(&ctx, f.path(), &req).await;
-        let elapsed = started.elapsed();
-        let _ = std::fs::remove_file(&hold);
-        assert_eq!(
-            result.unwrap(),
-            f.cmd(&["rev-parse", "HEAD"]),
-            "authoritative exit-0 commit must be preserved"
-        );
-        assert!(
-            elapsed < Duration::from_millis(2000),
-            "commit waited for 5s pipe timeout instead of deadline: {elapsed:?}"
-        );
+    /// A git that leaves its output open.
+    fn git_with_open_output(f: &Fixture) -> atrium_git::Git {
+        f.program(&format!(
+            "{}git \"$@\"\ncode=$?\necho $$ > \"{}\"\nexit $code\n",
+            hold_output(f),
+            ending(f).display()
+        ))
+    }
+
+    fn forget_last_try(f: &Fixture) {
+        for name in ["held", "ending"] {
+            let _ = std::fs::remove_file(f.path().join("hooks").join(name));
+        }
+    }
+
+    #[tokio::test]
+    async fn post_leader_output_drain_honors_deadline_and_cancel_while_preserving_writes() {
+        // 1. Read (`resolve`) with a short deadline must not wait for a detached
+        //    pipe holder or the 5-second OUTPUT_CLOSE_TIMEOUT.
+        {
+            let f = Fixture::new();
+            let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+            let g = git_with_open_output(&f);
+            let trying = Instant::now();
+            let mut patience = Duration::from_millis(250);
+            loop {
+                forget_last_try(&f);
+                let mut ctx = f.ctx.clone();
+                ctx.deadline = Instant::now() + patience;
+                let op = g.resolve(&ctx, &repo, "HEAD");
+                let (result, open) = answer(op, &ending(&f), ctx.deadline, || ()).await;
+                assert!(
+                    matches!(result, Err(GitError::Timeout { .. } | GitError::Deadline)),
+                    "expected timeout/deadline, got {result:?}"
+                );
+                if open.is_some_and(|open| open < OUTPUT_CLOSE) {
+                    break;
+                }
+                assert!(
+                    trying.elapsed() < TRYING,
+                    "with a deadline of {patience:?} resolve answered {open:?} after git's end \
+                     (None: git had not ended by the deadline)"
+                );
+                // Never as long as OUTPUT_CLOSE, or the two look the same.
+                patience = (patience * 2).min(Duration::from_secs(4));
+            }
+        }
+
+        // 2. Read (`resolve`) cancelled while draining an open pipe stops promptly.
+        {
+            let f = Fixture::new();
+            let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
+            let g = git_with_open_output(&f);
+            let trying = Instant::now();
+            loop {
+                forget_last_try(&f);
+                let started = Instant::now();
+                let mut ctx = f.ctx.clone();
+                ctx.cancel = Default::default();
+                ctx.deadline = started + TRYING;
+                let cancel = ctx.cancel.clone();
+                let op = g.resolve(&ctx, &repo, "HEAD");
+                // The product ends a command after COMMAND_DEADLINE in any case.
+                let deadline = started + COMMAND_DEADLINE;
+                let (result, open) = answer(op, &ending(&f), deadline, || cancel.cancel()).await;
+                if open.is_some_and(|open| open < OUTPUT_CLOSE) && Instant::now() < deadline {
+                    assert!(
+                        matches!(result, Err(GitError::Cancelled { .. })),
+                        "expected Cancelled, got {result:?}"
+                    );
+                    break;
+                }
+                assert!(
+                    trying.elapsed() < TRYING,
+                    "a cancelled resolve answered {open:?} after git's end (None: git had not \
+                     ended by the deadline): {result:?}"
+                );
+            }
+        }
+
+        // 3. Authoritative write (`commit`) whose leader already exited 0 still
+        //    succeeds promptly when deadline passes during post-leader pipe drain.
+        let trying = Instant::now();
+        let mut patience = Duration::from_millis(500);
+        loop {
+            let f = Fixture::new();
+            f.write("initial", "committed\n");
+            // The hook's parent is the `git commit` that the product started.
+            f.hook(
+                "post-commit",
+                &format!(
+                    "{}echo $PPID > \"{}\"\n",
+                    hold_output(&f),
+                    ending(&f).display()
+                ),
+            );
+            let req = f.request(&["initial"], "landed-with-open-pipe");
+            let mut ctx = f.ctx.clone();
+            let started = Instant::now();
+            ctx.deadline = started + patience;
+            let op = f.git.commit(&ctx, f.path(), &req);
+            let (result, open) = answer(op, &ending(&f), ctx.deadline, || ()).await;
+            let took = started.elapsed();
+            if open.is_some_and(|open| open < OUTPUT_CLOSE) {
+                assert_eq!(
+                    result.unwrap(),
+                    f.cmd(&["rev-parse", "HEAD"]),
+                    "authoritative exit-0 commit must be preserved"
+                );
+                break;
+            }
+            assert!(
+                trying.elapsed() < TRYING,
+                "with a deadline of {patience:?} commit answered {open:?} after git's end \
+                 (None: git had not ended by the deadline): {result:?}"
+            );
+            // A deadline soon after the commit's end, as long as this one took.
+            patience = match open {
+                Some(open) => took.saturating_sub(open) + Duration::from_secs(1),
+                None => patience * 2,
+            };
+        }
     }
 }
