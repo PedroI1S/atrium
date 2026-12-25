@@ -313,8 +313,62 @@ pub fn spawn_detached(executable: &Path, args: &[String], log: &Path) -> std::io
     Ok(pid)
 }
 
-/// Starts `executable` detached and waits up to `startup_wait` for either
-/// `ready` (such as the daemon's socket) to appear or the process to exit.
+/// The process that listens on `socket`, if one does.
+///
+/// Tokio connects without blocking: on Linux, a connection to a daemon that
+/// hangs and has a full queue would otherwise wait for as long as it hangs.
+/// It runs in a thread of its own because the caller's may already be in a
+/// runtime.
+fn listener_pid(socket: &Path) -> Option<u32> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("atriumd-ready".into())
+            .spawn_scoped(scope, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()
+                    .ok()?;
+                let stream = runtime
+                    .block_on(tokio::net::UnixStream::connect(socket))
+                    .ok()?;
+                u32::try_from(stream.peer_cred().ok()?.pid()?).ok()
+            })
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
+/// Whether process `pid` listens on `socket`.
+///
+/// The file doesn't tell: an earlier daemon may have left it, or still be
+/// about to remove it. `other` remembers the file on which another process
+/// listens. Asking that one at every poll would use up the places it has for
+/// connections.
+fn listens(pid: u32, socket: &Path, other: &mut Option<(u64, u64, i64, i64)>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(meta) = std::fs::metadata(socket) else {
+        return false;
+    };
+    // With the time of its last change: a new file can get the old one's inode.
+    let file = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    if *other == Some(file) {
+        return false;
+    }
+    match listener_pid(socket) {
+        Some(listener) if listener == pid => true,
+        Some(_) => {
+            *other = Some(file);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Starts `executable` detached and waits up to `startup_wait` for it to
+/// listen on `ready` (the daemon's socket) or to exit. A socket file that
+/// somebody else left or listens on doesn't count.
 ///
 /// If the process exits within `startup_wait`, returns an error with the last
 /// lines it wrote to the log (or stderr). If `log` itself cannot be opened,
@@ -347,8 +401,12 @@ pub fn spawn_detached_wait(
             let mut child = cmd.spawn()?;
             let pid = child.id();
             let deadline = std::time::Instant::now() + startup_wait;
+            let mut other = None;
 
             loop {
+                // Read before the process is looked at: one that exited in
+                // time is then noticed, however late this thread gets to run.
+                let late = std::time::Instant::now() >= deadline;
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         let tail = read_new_log_tail(
@@ -370,7 +428,7 @@ pub fn spawn_detached_wait(
                         return Err(err);
                     }
                 }
-                if ready.exists() || std::time::Instant::now() >= deadline {
+                if late || listens(pid, ready, &mut other) {
                     reap_in_background(child);
                     return Ok(pid);
                 }
@@ -383,6 +441,8 @@ pub fn spawn_detached_wait(
             let deadline = std::time::Instant::now() + startup_wait;
 
             loop {
+                // As above: its own reason counts if it exited in time.
+                let late = std::time::Instant::now() >= deadline;
                 match child.try_wait() {
                     Ok(Some(_status)) => {
                         let tail =
@@ -400,7 +460,7 @@ pub fn spawn_detached_wait(
                         return Err(err);
                     }
                 }
-                if std::time::Instant::now() >= deadline {
+                if late {
                     // Never leave a daemon running without a private log file.
                     let _ = child.kill();
                     let _ = child.wait();
