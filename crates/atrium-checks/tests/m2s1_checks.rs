@@ -315,12 +315,6 @@ async fn descendant_stopped(cancel: bool, ignore_term: bool, timeout_s: u32) -> 
         assert!(h.runner.cancel(&id));
     }
     let row = h.done(1).await;
-    // At least the time from the signal to the end, never less.
-    let grace = if cancel {
-        stopped.elapsed()
-    } else {
-        started.elapsed() - timeout
-    };
     assert_eq!(
         row.results[0].status,
         if cancel {
@@ -336,10 +330,15 @@ async fn descendant_stopped(cancel: bool, ignore_term: bool, timeout_s: u32) -> 
         return Err(format!("the descendant wasn't ready within {timeout:?}"));
     }
     let pid = std::fs::read_to_string(h.temp.0.join("descendant.pid")).unwrap();
-    assert!(matches!(
-        process_state(pid.trim().parse().unwrap()),
-        None | Some(b'Z')
-    ));
+    assert!(!h.still_runs(&pid), "the descendant is still there");
+    // At least the time from the signal to the end, never less.
+    let grace = if cancel {
+        h.recorder.ended().duration_since(stopped)
+    } else {
+        h.recorder
+            .grace_after(timeout)
+            .ok_or("the check's start took too long to tell its grace")?
+    };
     if ignore_term {
         assert!(
             grace >= CHECK_KILL_GRACE,
@@ -614,6 +613,25 @@ struct Recorder {
     /// This folder is replaced by an empty one while `intent` runs.
     replace_folder: Mutex<Option<PathBuf>>,
     cleanup_complete: Arc<std::sync::atomic::AtomicBool>,
+    /// Of the last check: just before its spawn, just after it, and just after
+    /// the end of its processes.
+    intent_at: Mutex<Option<tokio::time::Instant>>,
+    confirm_at: Mutex<Option<tokio::time::Instant>>,
+    ended_at: Mutex<Option<tokio::time::Instant>>,
+}
+impl Recorder {
+    fn ended(&self) -> tokio::time::Instant {
+        self.ended_at.lock().unwrap().expect("a check ended")
+    }
+    /// How long after its `timeout` the last check ended, or a little more: the
+    /// timeout runs from the spawn, and this counts from just before it. `None`
+    /// if the spawn itself took so long that a missing grace could look whole.
+    fn grace_after(&self, timeout: Duration) -> Option<Duration> {
+        let before = self.intent_at.lock().unwrap().expect("a check began");
+        let after = self.confirm_at.lock().unwrap().expect("a check began");
+        (after.duration_since(before) < CHECK_KILL_GRACE / 2)
+            .then(|| self.ended().duration_since(before).saturating_sub(timeout))
+    }
 }
 impl ProcessRecorder for Recorder {
     fn intent(&self, owner: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
@@ -634,6 +652,7 @@ impl ProcessRecorder for Recorder {
             events.push("intent".into());
             self.intent_returned
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.intent_at.lock().unwrap() = Some(tokio::time::Instant::now());
             if *self.fail_intent.lock().unwrap() {
                 Err(if *self.long_errors.lock().unwrap() {
                     "é".repeat(300)
@@ -650,6 +669,7 @@ impl ProcessRecorder for Recorder {
         id: ProcessId,
         identity: &ProcessIdentity,
     ) -> BoxFuture<'_, Result<(), String>> {
+        *self.confirm_at.lock().unwrap() = Some(tokio::time::Instant::now());
         self.identities.lock().unwrap().push(identity.clone());
         self.by_id.lock().unwrap().insert(id.0, identity.clone());
         Box::pin(async {
@@ -672,6 +692,7 @@ impl ProcessRecorder for Recorder {
     }
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            *self.ended_at.lock().unwrap() = Some(tokio::time::Instant::now());
             if let Some(identity) = self.by_id.lock().unwrap().remove(&id.0) {
                 assert_eq!(process_state(identity.pid), None, "child must be reaped");
             }
@@ -682,6 +703,7 @@ impl ProcessRecorder for Recorder {
     }
     fn unverified(&self, _: ProcessId, _: &str) -> BoxFuture<'_, ()> {
         Box::pin(async {
+            *self.ended_at.lock().unwrap() = Some(tokio::time::Instant::now());
             self.events.lock().unwrap().push("unverified".into());
         })
     }
@@ -791,6 +813,21 @@ impl Harness {
         })
         .await
         .unwrap();
+    }
+    /// Whether `pid`, a process of the last check, still runs. The pid may be
+    /// another program's by now, which isn't in the check's group.
+    fn still_runs(&self, pid: &str) -> bool {
+        let pid = pid.trim().parse().unwrap();
+        let group = self
+            .recorder
+            .identities
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .pgid;
+        !matches!(process_state(pid), None | Some(b'Z'))
+            && !matches!(identify(pid), Ok(Some(process)) if process.pgid != group)
     }
     fn slot(&self, n: u32) -> PathBuf {
         let data_dir = std::fs::canonicalize(&self.config.data_dir).unwrap();
@@ -1422,10 +1459,7 @@ async fn cancel_and_shutdown_run_while_confirm_hangs() {
         assert_eq!(row.cleanup, Some(Cleanup::Verified));
         assert_eq!(*h.recorder.events.lock().unwrap(), ["intent", "clear"]);
         let child = std::fs::read_to_string(h.temp.0.join("child")).unwrap();
-        assert!(matches!(
-            process_state(child.parse().unwrap()),
-            None | Some(b'Z')
-        ));
+        assert!(!h.still_runs(&child), "the check's child is still there");
         if how == "cancel" {
             *h.recorder.confirm_delay.lock().unwrap() = false;
             h.runner.enqueue(h.req(2, "true")).unwrap();
@@ -1928,38 +1962,71 @@ async fn detached_continuous_output_has_bounded_final_drain() {
     }
 }
 
-/// How long the detached writers live by themselves (the command's `20s`).
+/// How long a run may take while its detached writers write. They live much
+/// longer by themselves (the command's `60s`), so their own end can't be what
+/// lets the run finish.
 #[cfg(target_os = "linux")]
 const WRITERS: Duration = Duration::from_secs(20);
 
-/// Whether a run finished while its detached writers still had their time. A
-/// run that waits for them never does, and one on a slow machine may not.
+/// The processes of a test's run, which all have the test's own folder as
+/// theirs; no other process has. Kills them when it drops.
+#[cfg(target_os = "linux")]
+struct InFolder(PathBuf);
+#[cfg(target_os = "linux")]
+impl InFolder {
+    fn pids(&self) -> Vec<String> {
+        let ours = |entry: &std::fs::DirEntry| {
+            std::fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd == self.0)
+        };
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(ours)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.parse::<u32>().is_ok())
+            .collect()
+    }
+    /// Again until none is left: one of them may just have started another.
+    fn kill(&self) {
+        let end = std::time::Instant::now() + EVENT_WAIT;
+        loop {
+            let pids = self.pids();
+            if pids.is_empty() || std::time::Instant::now() >= end {
+                return;
+            }
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--"])
+                .args(pids)
+                .status();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for InFolder {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Whether a run finished while its detached writers were still writing. A run
+/// that waits for them never does, and one on a slow machine may not.
 #[cfg(target_os = "linux")]
 async fn finished_before_its_writers() -> bool {
     let h = Harness::new();
-    // Every process of the run has this folder as its own; no other has.
-    let folder = std::fs::canonicalize(&h.temp.0).unwrap();
-    let ours =
-        |pid: &str| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == folder);
+    // Dropped before the folder goes, also when the test fails.
+    let processes = InFolder(std::fs::canonicalize(&h.temp.0).unwrap());
     *h.sink.slow_output.lock().unwrap() = true;
     let started = tokio::time::Instant::now();
     // Each writer leaves the supervised group, deliberately retaining the
-    // output pipe. A test-owned timeout kills it even if an assertion fails.
-    let command = "for n in 1 2 3 4; do setsid timeout -s KILL 20s sh -c 'echo ready > writer-$1; exec cat /dev/zero' sh $n & printf '%s\\n' $! >> writer-pids; done; while [ ! -e writer-1 ] || [ ! -e writer-2 ] || [ ! -e writer-3 ] || [ ! -e writer-4 ]; do sleep 0.01; done; touch writers-ready";
+    // output pipe. Its own timeout ends it if even the test's process is killed.
+    let command = "for n in 1 2 3 4; do setsid timeout -s KILL 60s sh -c 'echo ready > writer-$1; exec cat /dev/zero' sh $n & done; while [ ! -e writer-1 ] || [ ! -e writer-2 ] || [ ! -e writer-3 ] || [ ! -e writer-4 ]; do sleep 0.01; done; touch writers-ready";
     h.runner.enqueue(h.req(1, command)).unwrap();
     wait_until(|| h.temp.0.join("writers-ready").exists()).await;
-    // The writers began after `started`, so all of them live until then.
     let finished = tokio::time::timeout_at(started + WRITERS, h.done(1)).await;
-    // Every PID is recorded before the supervised shell can finish. Wait for
-    // actual termination, including on a failed timing assertion.
-    let pids = std::fs::read_to_string(h.temp.0.join("writer-pids")).unwrap();
-    for pid in pids.lines().filter(|pid| ours(pid)) {
-        // These are the test-owned detached sessions, including their writers.
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", pid.parse::<i32>().unwrap())])
-            .status();
-    }
-    wait_until(|| !pids.lines().any(ours)).await;
+    processes.kill();
+    assert!(processes.pids().is_empty(), "a writer is still there");
     let Ok(row) = finished else {
         tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
             .await
@@ -2201,14 +2268,8 @@ async fn natural_leader_exit_kills_remaining_group_members() {
         .enqueue(h.req(1, "sleep 30 & printf '%s' $!"))
         .unwrap();
     let row = h.done(1).await;
-    let pid = String::from_utf8(h.sink.output.lock().unwrap().clone())
-        .unwrap()
-        .parse::<u32>()
-        .unwrap();
-    assert!(
-        matches!(process_state(pid), None | Some(b'Z')),
-        "descendant still running"
-    );
+    let pid = String::from_utf8(h.sink.output.lock().unwrap().clone()).unwrap();
+    assert!(!h.still_runs(&pid), "descendant still running");
     match row.cleanup.unwrap() {
         Cleanup::Verified => assert_eq!(h.recorder.events.lock().unwrap().last().unwrap(), "clear"),
         Cleanup::Unverified => assert_eq!(
@@ -2311,14 +2372,17 @@ async fn scenario_async(which: &str) {
                 assert_eq!(row.results[0].status, CheckStatus::TimedOut);
                 assert_eq!(row.cleanup, Some(Cleanup::Verified));
                 let output = String::from_utf8(h.sink.output.lock().unwrap().clone()).unwrap();
-                // A slow machine may not have got the shell to its trap: such
-                // a run shows nothing.
-                if output.starts_with("ready") {
-                    let took = row.results[0].duration_ms.unwrap();
-                    let grace_ms = CHECK_KILL_GRACE.as_millis() as u64;
+                let grace = h
+                    .recorder
+                    .grace_after(Duration::from_secs(timeout_s.into()));
+                // A slow machine may not have got the shell to its trap, or
+                // not started it soon enough: such a run shows nothing.
+                if output.starts_with("ready")
+                    && let Some(grace) = grace
+                {
                     assert!(
-                        took >= u64::from(timeout_s) * 1000 + grace_ms - 100,
-                        "killed after {took} ms"
+                        grace >= CHECK_KILL_GRACE,
+                        "killed {grace:?} after its timeout"
                     );
                     assert!(
                         output.contains("term-received"),
@@ -2328,7 +2392,8 @@ async fn scenario_async(which: &str) {
                 }
                 assert!(
                     trying.elapsed() < TRYING,
-                    "no shell was ready within {timeout_s} s"
+                    "no shell was started quickly and ready within {timeout_s} s: {output:?}, \
+                     {grace:?}"
                 );
                 timeout_s = longer(timeout_s);
             }
