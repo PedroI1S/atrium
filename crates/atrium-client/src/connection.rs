@@ -936,10 +936,12 @@ mod tests {
         let (_folder, listener, options) = daemon();
         let patience = Duration::from_millis(100);
         let check = passes();
+        // Far from both, so that a wait of `IO_TIMEOUT` is cut off here.
+        let cut_off = IO_TIMEOUT / 2;
         let started = Instant::now();
         // `join!` keeps the accepted connection open until both are done.
         let (connection, _app) = tokio::join!(
-            tokio::time::timeout(IO_TIMEOUT, connect(&options, &check, None, patience)),
+            tokio::time::timeout(cut_off, connect(&options, &check, None, patience)),
             listener.accept()
         );
         assert!(matches!(

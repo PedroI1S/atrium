@@ -1,6 +1,6 @@
 # issue60-client-hello-wait handoff
 
-The client now waits 8 s for the answer to its `Hello`. A full daemon lets the app wait up to 6 s for a place, so the app no longer gives up just before one frees. If no place frees in that time, the daemon says "too many clients", and the app tries again. All points of the brief and of the second round are written; no test has run yet.
+The client now waits 8 s for the answer to its `Hello`. A full daemon lets the app wait up to 6 s for a place, so the app no longer gives up just before one frees. If no place frees in that time, the daemon says "too many clients". The app tries again if the daemon is of its own version, and stops if it is of another. All points of the brief, the second round and review round 1 are written. What was run is under "Verified".
 
 ## What changed
 **`crates/atrium-client/src/connection.rs`**
@@ -13,7 +13,9 @@ The client now waits 8 s for the answer to its `Hello`. A full daemon lets the a
 
 **`crates/atrium-client/src/delivery.rs`, `app/src/daemon/types.ts`:** the comments about too many clients.
 
-## A full daemon, before and now
+## A full daemon of the app's own version, before and now
+Another version is under "What a user can still notice".
+
 | | Before | Now |
 |---|---|---|
 | A place frees in time | The app could give up at 5 s, just before | It gets in on its first try |
@@ -29,7 +31,12 @@ It talks to a daemon of another version, so the new rule for `run` doesn't reach
 - **Now** it returns `unverified(socket)` in both cases, the same error as after 5 s on `dev`.
 
 ## What a user can still notice
-A daemon that accepts and never answers: each try takes 8 s instead of 5 s. Nothing changes when the daemon answers or isn't there.
+- **A full daemon of another version** (the app was upgraded, and no place of the old daemon frees in 6 s):
+  - **Before,** the app gave up at 5 s and stayed "Connecting". The banner for another version came only once it got a place.
+  - **Now** the app stops at 6 s with that banner, "The background service is from another version of Atrium", and "too many clients" in its text. That is true, but the app doesn't try again by itself.
+  - **"Restart it"** (protocol 3 or later) works once a place is free. While the daemon stays full, it fails after about 6 s with "Atrium couldn't verify its daemon (<socket>)", and the user can press it again. The message doesn't say that the daemon is full; it is the one that `replace_hello` gave after 5 s before.
+- **A daemon that accepts and never answers:** each try takes 8 s instead of 5 s.
+- Nothing changes when the daemon welcomes the app or isn't there.
 
 ## Tests
 **`connection.rs`** (about 0.2 s together)
@@ -58,7 +65,7 @@ A daemon that accepts and never answers: each try takes 8 s instead of 5 s. Noth
 ## To see them fail
 All edits are in `connection.rs`; undo each one before the next.
 - **Old limit:** write `const ANSWER_TIMEOUT: Duration = IO_TIMEOUT;`. The first two tests of `connection.rs` fail, the first with "the app gave up before its place freed". (`HELLO_TIMEOUT` is then unused outside the tests: a warning.)
-- **The limit isn't used:** in `connect`, write `within(codec::read_control(&mut reader))` instead of `within_limit(patience, …)`. `a_daemon_that_never_answers_…` fails after 5 s with "no other limit applies".
+- **The limit isn't used:** in `connect`, write `within(codec::read_control(&mut reader))` instead of `within_limit(patience, …)`. `a_daemon_that_never_answers_…` fails after 2.5 s with "no other limit applies". (On `7492a0df` it still passed: the test's own limit was `IO_TIMEOUT` too. It is now half of that.)
 - **The rule for a full daemon,** the first `Incompatible` arm of the last `match` in `connect`:
   - remove the whole arm: `a_full_daemon_is_tried_again_…` fails after 10 s with "scripted peer timed out";
   - remove one of the three conditions of its guard: `every_other_incompatible_answer_…` fails and names the case (role: `Dev`; version: `App, 4`; message: "unverified client").
@@ -74,7 +81,9 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-60 cargo test -p atrium-client
 ```
 Repeat the first test of `connection.rs`, for example 20 times, also on a busy machine. `types.ts` has only a changed comment.
 
-So far only `cargo fmt --all` and `cargo check -p atrium-client --tests` ran, on macOS, without warnings.
+## Verified
+- **By the orchestrator, on `7492a0df`, macOS:** format and clippy are clean; 72 tests passed, 0 failed, 3 ignored. With seven of the changes above, the tests named there fail. The one for "the limit isn't used" didn't fail; that is fixed since.
+- **After `7492a0df`** only that test and this handoff changed. `cargo fmt --all` and `cargo check -p atrium-client --tests` ran without warnings. Still to run: `a_daemon_that_never_answers_…`, with and without its change.
 
 ## Not covered
 - **That `run` and `replace_hello` pass `ANSWER_TIMEOUT`:** no test would notice another limit there. It would need 6 real seconds or paused time.
