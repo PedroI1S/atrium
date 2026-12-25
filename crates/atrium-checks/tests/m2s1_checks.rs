@@ -597,6 +597,14 @@ fn process_state(pid: u32) -> Option<u8> {
     }
 }
 
+/// Whether the process of `identity` still runs or is a zombie. `identify` is
+/// first because it shows no zombie, and a process that has ended since is one.
+/// Its pid may be another program's by now, which began at another time.
+fn is_unreaped(identity: &ProcessIdentity) -> bool {
+    matches!(identify(identity.pid), Ok(Some(now)) if now.start_time == identity.start_time)
+        || process_state(identity.pid) == Some(b'Z')
+}
+
 #[derive(Default)]
 struct Recorder {
     intent_returned: std::sync::atomic::AtomicUsize,
@@ -694,7 +702,7 @@ impl ProcessRecorder for Recorder {
         Box::pin(async move {
             *self.ended_at.lock().unwrap() = Some(tokio::time::Instant::now());
             if let Some(identity) = self.by_id.lock().unwrap().remove(&id.0) {
-                assert_eq!(process_state(identity.pid), None, "child must be reaped");
+                assert!(!is_unreaped(&identity), "child must be reaped");
             }
             self.events.lock().unwrap().push("clear".into());
             self.cleanup_complete
@@ -814,8 +822,9 @@ impl Harness {
         .await
         .unwrap();
     }
-    /// Whether `pid`, a process of the last check, still runs. The pid may be
-    /// another program's by now, which isn't in the check's group.
+    /// Whether `pid`, a process of the last check, still runs; a zombie doesn't.
+    /// The pid may be another program's by now, which isn't in the check's
+    /// group, or which can't be looked at because it is another user's.
     fn still_runs(&self, pid: &str) -> bool {
         let pid = pid.trim().parse().unwrap();
         let group = self
@@ -826,8 +835,7 @@ impl Harness {
             .last()
             .unwrap()
             .pgid;
-        !matches!(process_state(pid), None | Some(b'Z'))
-            && !matches!(identify(pid), Ok(Some(process)) if process.pgid != group)
+        matches!(identify(pid), Ok(Some(process)) if process.pgid == group)
     }
     fn slot(&self, n: u32) -> PathBuf {
         let data_dir = std::fs::canonicalize(&self.config.data_dir).unwrap();
@@ -1447,6 +1455,9 @@ async fn cancel_and_shutdown_run_while_confirm_hangs() {
         h.runner.enqueue(h.req(1, command)).unwrap();
         wait_until(|| h.temp.0.join("ready").exists()).await;
         assert_eq!(*h.recorder.events.lock().unwrap(), ["intent"]);
+        let child = std::fs::read_to_string(h.temp.0.join("child")).unwrap();
+        // So that `still_runs` is known to see such a process while it lives.
+        wait_until(|| h.still_runs(&child)).await;
         end_run(&h, how).await;
         let row = h.done(1).await;
         assert_eq!(row.results[0].status, CheckStatus::Cancelled, "{how}");
@@ -1458,7 +1469,6 @@ async fn cancel_and_shutdown_run_while_confirm_hangs() {
         );
         assert_eq!(row.cleanup, Some(Cleanup::Verified));
         assert_eq!(*h.recorder.events.lock().unwrap(), ["intent", "clear"]);
-        let child = std::fs::read_to_string(h.temp.0.join("child")).unwrap();
         assert!(!h.still_runs(&child), "the check's child is still there");
         if how == "cancel" {
             *h.recorder.confirm_delay.lock().unwrap() = false;
@@ -2191,7 +2201,7 @@ fn dropped_runtime_terminates_child_and_keeps_recovery_record() {
     });
     drop(runtime);
     for identity in h.recorder.identities.lock().unwrap().iter() {
-        assert!(!Path::new(&format!("/proc/{}", identity.pid)).exists());
+        assert!(!is_unreaped(identity), "child must be reaped");
     }
     assert_eq!(
         *h.recorder.events.lock().unwrap(),
