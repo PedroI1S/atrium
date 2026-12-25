@@ -1797,8 +1797,8 @@ fn fix2_nested_env_split_string_is_linear() {
         eval_line(&cmd, rules, Preset::Home)
     });
     assert!(
-        spent.is_some(),
-        "nested env -S spent over 6 MiB of its budget"
+        spent.is_some_and(|s| s < CHECK_BYTES / 2),
+        "nested env -S spent too much of its budget: {spent:?} bytes (None: over 6 MiB)"
     );
 }
 
