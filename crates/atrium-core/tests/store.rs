@@ -1,7 +1,6 @@
 //! M1-02: store (contract §7).
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1597,7 +1596,20 @@ async fn three_million_token_stream_appends_and_closes() {
         assert_eq!(stored.len() as u64, BATCH);
     }
     let appended = started.elapsed();
+    // Asking what is open costs the open items, not the history: it must not
+    // read a single stored event. While `events` is away, a read of it fails.
+    let history = rusqlite::Connection::open(fx.path()).unwrap();
+    history
+        .busy_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    let rename = |from: &str, to: &str| {
+        history
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("events", "events_away");
     let open = store.open_items(&t, inc).await.unwrap();
+    rename("events_away", "events");
     let m = &open.messages[0];
     assert_eq!((m.deltas, m.chars), (TOTAL, chars));
     let sha: String = hasher
@@ -1649,11 +1661,9 @@ async fn three_million_token_stream_appends_and_closes() {
         peak_fp / 1024,
         rss_kib(pid) / 1024
     );
-    // The closing step is O(open items): the open-items query is instant even now.
-    let t0 = std::time::Instant::now();
-    store.open_items(&t, inc).await.unwrap();
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
-    let _: &Path = fx.dir.path();
+    // The same with nothing open any more.
+    rename("events", "events_away");
+    assert_eq!(store.open_items(&t, inc).await.unwrap(), Default::default());
 }
 
 #[tokio::test]
