@@ -4,6 +4,10 @@
 // one of them through the reducer. The protocol's own types are generated.
 
 import type { ErrorCode, EventId, InboxItem, StoredEvent, ThreadId, ThreadSummary } from "../../../crates/atrium-protocol/bindings/protocol";
+import version from "./protocol-version.json";
+
+/** The protocol version this app speaks. It is in a JSON file, not written here, so that `delivery_shapes.rs` can check it against the Rust constant. */
+export const PROTOCOL_VERSION: number = version.protocol_version;
 
 export type {
   AgentEvent, AgentLaunch, ApprovalDecision, ClassCoverage, ConfigSource, ConfigSourceKind, Coverage, DaemonCommand, EnforcementDescriptor, ErrorCode, EventId, ExportFormat, ListedRule, RuleDecision, RuleDraft, ToolClass, InboxItem, InboxReason, MessageKind, PlanEntry,
@@ -14,7 +18,7 @@ export type {
 export type ConnectionState =
   | { type: "connecting"; attempt: number }
   | { type: "connected"; daemon_version: string; daemon_pid: number }
-  /** The daemon refused this app: another protocol version (contract §10) or an unverified app. A full daemon of this version isn't this: the app stays "connecting". */
+  /** The daemon refused this app: another protocol version (contract §10) or an unverified app. Only `protocol_version` tells which; `message` is for people. A full daemon of this version isn't this: the app stays "connecting". */
   | { type: "incompatible"; protocol_version: number; message: string; daemon_version: string; daemon_pid: number; running_turns: number }
   | { type: "failed"; message: string }
   | { type: "closed" };
