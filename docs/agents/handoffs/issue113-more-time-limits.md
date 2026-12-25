@@ -1,6 +1,20 @@
 # issue113-more-time-limits handoff
 
-Tests only; no product code changed. **The worker ran no test** (D-123), so every "fails" below is expected from reading, not seen. It ran `cargo fmt --all` and `cargo check --locked --tests` for the five crates, on macOS: clean, no warnings.
+Tests only; no product code changed. **The worker ran no test** (D-123), so every "fails" below is expected from reading, not seen. It ran `cargo fmt --all` and `cargo check --locked --tests` for the five crates (in round 2 for the four it changed: core, daemon, host, agents), on macOS: clean, no warnings.
+
+The coordinator ran round 1's state (`3c58bd58`) on macOS: fmt and clippy clean, every test in these files passes. Two failures were in `m2s1_pty.rs`, a product bug (#120). Nobody has run round 2's changes, or any defect check, yet.
+
+## Round 2: the review's findings
+| Finding | What was done |
+|---|---|
+| 1, adapter guards | Right. A guard now holds the process's full identity and signals through `kill_recorded`, so only while that same process runs. The session's guard is dropped as soon as the session has ended. The one in Codex's `start_dropped_...` is gone. In the Claude tests a second guard holds the grandchild's identity (it lives 600 s); the three "start dropped" tests have it too. |
+| 2, saturation | Right. Both saturation tests, `stop_works_while_events_go_unread` and `stop_at_the_edge_...` count events exactly, with a normalizer that sees the adapter's inputs, and wait for 5,120. The edge test, whose smaller floods don't fill the buffers, else waits until the whole flood was read. |
+| 3, installed providers | Right, except that the last case can be prevented without changing the product (see below). |
+| 4, host guards | Right, all five places. After `terminate`, a guard is now disarmed as soon as the leader is reaped, also if `terminate` then fails; same for the other guards of this kind in both files. Descendants have a guard of their own, which signals only a process with the recorded pid and start time. The review also asked for the executable; that is left out because it changes when a shell's child becomes `sleep`, and a later process can't have the earlier start time. |
+| 5, busy script | Right. The time is checked first; the comment is corrected. |
+| Already on dev | All three fixed. The 3 million test's sampler ends when the test does. |
+
+**Finding 3 in full.** `stub-bin`, the only folder in the daemon's `PATH` at the start, holds a stub `codex` and a stub `claude`. The daemon keeps that folder first, so it never gets to an installed one, whether the login shell was too slow, failed, or wasn't asked. A plain stub would have hidden what the shell's `PATH` adds, so the stub `claude` reports it: its version is 9.8.7 if the shell's folder is on the `PATH` that the daemon gave it (before `/opt/homebrew/bin` and `/usr/local/bin`), else 0.0.1. So no mark, no skip, and nothing is left over. What changed in meaning: the tests now show that the folder is on the providers' `PATH`, not that a `claude` inside it is started; the second half is the system's own lookup.
 
 Common cause, unless a table says otherwise: a limit of a few seconds that also had to cover starting processes on a busy machine. Such limits are now 60 s (`SOON`). Where a deadline is itself tested, it stays short and only the test's own limit grew. "Found" marks a test that the issue doesn't name.
 
@@ -24,8 +38,8 @@ Descendants are now a `cat` that reads a pipe the test holds, so they end with t
 | `discover_login_shell_path_handles_noise_failures_and_timeouts` | 60 s for the noisy and the failing shell. The failing one prints a good `PATH` before `exit 1`, so only its exit code can refuse it. The hanging one keeps its 120 ms. |
 | `discover_login_shell_path_kills_process_group_descendants_on_timeout` | 300 ms, doubled until the descendant wrote its pid; then waits until it is gone |
 | `discover_login_shell_path_cleans_up_background_descendant_retaining_stdout` | The call may take 300 s and must return in under 60 s |
-| `discover_login_shell_path_handles_etxtbsy_within_timeout` (found; Linux part) | 60 s for the first case. The case that stays busy has 200 ms, doubled until it tried twice. |
-| `atriumd_merges_login_shell_path_and_skips_under_no_path_extras`, `atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell` (found) | The daemon gives the shell 2 s and `--version` 5 s. A daemon that didn't find the wanted version is replaced by another, for up to a minute. The first test also checks that the shell didn't run under `ATRIUM_NO_PATH_EXTRAS`. |
+| `discover_login_shell_path_handles_etxtbsy_within_timeout` (found; Linux part) | 60 s for the first case. The case that stays busy has 200 ms, doubled until it tried twice, and must end within a minute more. |
+| `atriumd_merges_login_shell_path_and_skips_under_no_path_extras`, `atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell` (found) | The daemon gives the shell 2 s and `--version` 5 s. A daemon that didn't get the wanted version is replaced by another, for up to a minute. Only stub providers can run (round 2, finding 3). The first test also checks that the shell didn't run under `ATRIUM_NO_PATH_EXTRAS`. |
 
 ### `crates/atrium-daemon/tests/protected_service_files.rs` (Linux only)
 | Test | Now |
@@ -53,7 +67,7 @@ Descendants are now a `cat` that reads a pipe the test holds, so they end with t
 | Test | Now |
 |---|---|
 | `wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime` | `shutdown_timeout(60 s)` instead of dropping the runtime. The descendant sleeps 600 s, so with the defect it fails after 60 s. |
-| `s13_leader_exiting_with_children_is_terminated` (found) | 60 s. A guard kills the group if the test fails; before, two `sleep 600` stayed. |
+| `s13_leader_exiting_with_children_is_terminated` (found) | 60 s. Guards kill the group or the children if the test fails; before, two `sleep 600` stayed. |
 | `cancel_token_is_shared_by_clones` (found) | 60 s |
 
 ### `crates/atrium-host/tests/supervise.rs`
@@ -67,12 +81,12 @@ Descendants are now a `cat` that reads a pipe the test holds, so they end with t
 | `terminate_handles_macos_mid_exit_eperm`, `terminate_blocking_handles_macos_mid_exit_eperm` (found) | The product waits 50 ms for a leader that is exiting. If it took longer, the test takes another leader. |
 | `fast_exiting_process_records_identity_and_terminates_cleanly`, `terminate_blocking_after_spawning_runtime_dropped_...`, `kill_recorded_treats_unreaped_zombie_...`, the helpers of the zombie tests, and on Linux `leader_exited::*` and the long shell chain (found) | 1 to 10 s became 60 s; 300 s for the chain of 400 shells |
 
-Guards that killed a group by its number are now disarmed once the leader is reaped.
+Guards that kill a group by its number are disarmed once the leader is reaped (in the gone-leader tests: once the last member is). `kill_recorded_kills_matching_live_orphan_group` and the Linux `leader_exited` test look at what is left right after `kill_recorded`, then end it by identity, then assert.
 
 ### `crates/atrium-agents/tests/claude_adapter.rs`
 | Test | Now |
 |---|---|
-| `saturation_unread_events_still_obey_interrupt_and_shutdown` | Counts the records that the adapter took, until its buffers are full (was: a 1.5 s sleep). 60 s for the interrupt to arrive and 65 s for the shutdown; the grandchild lives 600 s. |
+| `saturation_unread_events_still_obey_interrupt_and_shutdown` | Counts the events that the adapter made, until it can hold no more (was: a 1.5 s sleep). 60 s for the interrupt to arrive and 65 s for the shutdown; the grandchild lives 600 s. |
 | `an_interrupt_the_child_ignores_ends_the_session` | At least `SHUTDOWN_GRACE` (new) and at most 60 s |
 | `gate_failures_deny` | No limit but the 60 s for the answer: a gate that hangs is never answered without the deadline |
 | `shutdown_kills_the_whole_process_group` | 65 s |
@@ -83,7 +97,8 @@ Guards that killed a group by its number are now disarmed once the leader is rea
 ### `crates/atrium-agents/tests/codex_adapter.rs`
 | Test | Why it could fail, or miss its defect | Now |
 |---|---|---|
-| `saturation_unread_events_still_obey_interrupt_and_shutdown` | 5 to 7 s. It also waited only for the event channel, not for the backlog behind it. | Waits until both are full. 60 s for the interrupt, 35 s for the shutdown: the fake's grandchild ends by itself after 60 s. |
+| `saturation_unread_events_still_obey_interrupt_and_shutdown` | 5 to 7 s. It also waited only for the event channel, not for the backlog behind it. | Waits until both are full, by counting events. 60 s for the interrupt, 35 s for the shutdown: the fake's grandchild ends by itself after 60 s. |
+| `stop_works_while_events_go_unread`, `stop_at_the_edge_of_a_full_buffer_loses_nothing` (found) | Went on up to 6 events before the buffers were full | Same count, or the whole flood read |
 | `an_interrupt_the_child_ignores_ends_the_session` | 7 s | As for Claude |
 | `start_dropped_and_leader_exits_kill_process_group` (found) | The start timed out after 400 ms, perhaps before the grandchild's pid was written | The start may take 60 s; the leader's own exit ends it. 30 s for the grandchild's end. |
 | `question_and_queue_limit_round_trip`, second part (found) | The first turn ended after 200 ms, which freed a place in the queue | The first turn never ends |
@@ -92,7 +107,7 @@ Guards that killed a group by its number are now disarmed once the leader is rea
 
 By my count the old condition of the last test but one was never true (it wanted 5,125 records and the adapter stops at 5,124), so it always waited its full 5 s.
 
-In both adapter files the temp folders are now also removed when a test fails, and the tests with a grandchild or a child that ignores everything kill the group if they fail.
+In both adapter files the temp folders are now also removed when a test fails, and the tests with a child that ignores everything, or (Claude) a grandchild that lives long, kill the group if they fail and it is still theirs.
 
 ## Commands for the verification task
 From the worktree; they work in fish and bash.
@@ -128,9 +143,9 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 - (f) Same function: remove `if !status.success() { return None; }`. The noise test fails at the failing shell.
 - (g) `kill_group_and_reap`: remove the `kill_process_group(pgid, KILL)` line. Both descendant tests fail after 60 s.
 - (h) Same function as (e): remove the whole `if leader_exited { ... break; }` at the start of the `!stdout_eof` branch. The background-descendant test fails, after 5 minutes.
-- (i) Linux: `spawn_login_shell` passes `deadline + Duration::from_secs(3600)` to `spawn_login_shell_with_retry`. The busy-script test fails after a minute.
-- (j) `login_shell_path_command`, fish: `"string join : -- $PATH"` (no markers). The fish test fails after a minute.
-- (k) `main.rs`, `extend_provider_path`: remove the check of `NO_PATH_EXTRAS_ENV`. The merge test fails in its second part.
+- (i) Linux: `spawn_login_shell` passes `deadline + Duration::from_secs(3600)` to `spawn_login_shell_with_retry`. The busy-script test fails after a minute: "the retries went on for ...".
+- (j) `login_shell_path_command`, fish: `"string join : -- $PATH"` (no markers). The fish test fails after a minute: "the last daemon found Some("0.0.1")".
+- (k) `main.rs`, `extend_provider_path`: remove the check of `NO_PATH_EXTRAS_ENV`. The merge test fails in its second part: 9.8.7 instead of 0.0.1. Neither (j) nor (k) runs an installed provider.
 - (l) Linux, near line 1176, the `Ok(Err(error))` arm: `unit_discovery_failed = false;` instead of `= !matches!(...)`. The slow and the oversized tests fail at the missing gap.
 
 **daemon**, `src/server.rs`
@@ -174,7 +189,7 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 - (ac) In `monitor`, `request_stop(child).is_ok()` becomes `true`. Nobody tells the filter to stop, every answer takes the 5 s grace, and the deadline part fails after 2 minutes.
 
 **agents**, `src/claude/adapter.rs`
-- (ad) `run`: first thing in the loop, add `while let Some(ev) = self.pending.pop_front() { let _ = self.events_tx.send(ev).await; }`. The saturation test fails after 60 s with "the adapter took N records".
+- (ad) `run`: first thing in the loop, add `while let Some(ev) = self.pending.pop_front() { let _ = self.events_tx.send(ev).await; }`. The saturation test fails after 60 s with "never full: N of 5120 events made".
 - (ae) `on_command`, `Interrupt`: remove `self.interrupt_deadline = Some(...)`: the ignored-interrupt test fails after 60 s. With `Some(TokioInstant::now())` it fails at the lower limit.
 - (af) `finish`: `self.stop_process(Duration::from_secs(3600))`. `shutdown_kills_the_whole_process_group` fails after 65 s.
 - (ag) `spawn_gate`: `timeout(Duration::from_secs(3600), res_rx)`. `gate_failures_deny` fails after 60 s.
@@ -182,8 +197,8 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 - (ai) `finish`: move `self.finishing = true;` above `let code = self.stop_process(grace).await;`. The `f5_...` test fails at the closing events.
 
 **agents**, `src/codex/adapter.rs`
-- (aj) `run`: the same line as (ad). The saturation test fails after 60 s with "the adapter took N deltas"; so does `saturation_declines_...` ("never full").
-- (ak) `run`: `cmd = recv_cmd(&mut self.cmd_rx), if !paused_stdout`. The saturation test fails after 60 s: `interrupted` never came.
+- (aj) `run`: the same line as (ad). The saturation test fails after 60 s with "never full"; so do `saturation_declines_...` and the two full-buffer `stop_...` tests ("the flood never got there").
+- (ak) `run`: `cmd = recv_cmd(&mut self.cmd_rx), if !paused_stdout`. The saturation test fails after 60 s: `interrupted` never came. `stop_works_while_events_go_unread` fails after 60 s too: no `stdin turn/interrupt`. Before round 2 both could miss it.
 - (al) `on_command`: `SessionCommand::Shutdown => {}`. The saturation test fails 35 s after the shutdown (and most other tests fail too).
 - (am) `on_command`, `Interrupt`: as (ae). The ignored-interrupt test fails.
 - (an) `stop_process`: after `let mut child = p.child.take()?;` add `std::mem::forget(child); return None;` (it warns about unreachable code). `start_dropped_...` fails after 30 s: "grandchild must be dead".
@@ -193,11 +208,12 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 
 ## Not covered, or not certain
 - **Linux only, not type-checked** (this Mac can't): the busy-script part of `M1-28-followups.rs`, the three tests of `protected_service_files.rs`, and in `supervise.rs` the module `leader_exited`. Read again by eye. CI on Linux is the first to compile them.
-- The hostile-paths test: that correct code stays under the budget with 3,000 parts is calculated. If it reports "spent the whole budget" on correct code, shorten the path to about 2,700 and check (c) again; below that, (c) may no longer show.
-- `saturation_declines_...` needs the adapter to make exactly 5,120 events (1,024 + 4,096) before it stops reading. Read from the code, not run. If it fails with "never full", the message has the numbers.
+- The hostile-paths test passes with 3,000 parts (coordinator's run), so correct code stays under the budget. That (c) goes over it is calculated.
+- The tests that wait for full buffers need the adapter to make exactly 5,120 events (1,024 + 4,096) before it stops reading. For Codex the coordinator's run of `saturation_declines_...` showed it. For Claude it is read from the code, not run. If one fails with "never full", the message has the numbers.
 - "Within `SHUTDOWN_GRACE`" for the interrupt and the shutdown in the saturation tests is no longer measured. They catch an adapter that never obeys, not one that needs, say, 10 s.
 - The tests that try again hide a defect that shows only now and then. Each says in a comment when it does.
-- `M1-28-followups.rs`: the daemon adds `/opt/homebrew/bin` and `/usr/local/bin` to its `PATH`, so when these tests ask it for the providers, it may run a real, installed `codex --version` or `claude --version`. That was so before; a second try can now repeat it. I left it, since it is what the product does. Whoever runs them should know.
+- **An installed provider did run before round 2**, if there was one: `codex --version` on every run of the two `atriumd_...` tests, and `claude --version` when the login shell was too slow. The Mac used here has `/opt/homebrew/bin/claude`. From round 2 on, only the stubs can run, as long as the daemon keeps its inherited `PATH` first (`provider_path_with_shell`). A defect in that order could reach an installed one.
+- The guards check an identity and then signal, which leaves a moment in between, as in `kill_recorded` itself.
 - A defect that neither kills nor waits for a shell can leave its `sleep 300` for up to 5 minutes, such as (e) to (g). In the Codex tests the grandchild ends after 60 s in any case.
 
 ## Product limits that can still fail a correct program
