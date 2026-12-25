@@ -1271,6 +1271,27 @@ fn classify_search(
     Ok(())
 }
 
+/// How many of a unit's Unread reasons only say that `git`, `sed` or `find`
+/// has an option its table doesn't list. Such a program is a child of the
+/// shell and can't move it, so the reason doesn't stop a `cd` of the line
+/// from being followed (issue 122). `sed` gives one reason for such an
+/// option and for a script it can't clear, a child too: both count.
+/// Constant work for each reason.
+pub(crate) fn unknown_runner_options(effects: &ToolEffects) -> usize {
+    let row = effects.tool_name.and_then(tools::lookup).map(|s| s.kind);
+    let Some(ToolRowKind::ConditionalRunner(row)) = row else {
+        return 0;
+    };
+    let script = |t: &RunnerTrigger| matches!(t, RunnerTrigger::ScriptCommands(_));
+    let sed = row.triggers.iter().any(script);
+    let unknown = |r: &&UnreadReason| match r {
+        UnreadReason::UnknownFlag { .. } => true,
+        UnreadReason::CodeRunnerInlineCode { .. } => sed,
+        _ => false,
+    };
+    effects.unread.iter().filter(unknown).count()
+}
+
 /// What a search may do in a reading that [`classify_search`] doesn't take
 /// for sure, because an option in it is unknown (or, for the `grep` family,
 /// stands after an operand). P2 checks it beside the unit's own effects, for
@@ -1289,34 +1310,44 @@ pub(crate) struct SearchDoubt {
     /// In some reading no word is a tree, so the cwd is the one searched
     /// (`rg --unknown x -g '*.rs' foo`: `x` is a value, `foo` the pattern).
     pub(crate) may_name_no_tree: bool,
+    /// The words that are no path in some reading (an option, a value, the
+    /// pattern), which D-P011 checks when the model reads them so.
+    pub(crate) words: Vec<usize>,
 }
 
 /// The readings of a search's words so far, as a set: bit `n` is there when
-/// some reading left the search in state `n`, a sum of the four flags. An
+/// some reading left the search in state `n`, a sum of the five flags. An
 /// unknown option splits a reading in two, and equal ones join again, so
-/// there are at most 16.
+/// there are at most 32.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Readings(u16);
+struct Readings(u32);
 
 impl Readings {
-    /// A word or an option gave the pattern.
-    const PATTERN: u8 = 1;
-    /// A word named a tree.
-    const TREE: u8 = 2;
+    /// One operand. It is the pattern, unless an option gives one, even
+    /// later (`rg src -e pat`).
+    const OPERAND: u8 = 1;
+    /// A second operand: a tree in any case.
+    const OPERANDS: u8 = 2;
+    /// An option gave the pattern, or none is needed (`--files`).
+    const PATTERN: u8 = 4;
     /// `--` ended the options.
-    const ENDED: u8 = 4;
+    const ENDED: u8 = 8;
     /// The next word is the value of the option before it.
-    const VALUE: u8 = 8;
+    const VALUE: u8 = 16;
 
     const NONE: Self = Self(0);
     const START: Self = Self(1);
 
     /// The readings with `flag`, and those without.
     fn split(self, flag: u8) -> (Self, Self) {
-        let with = (0..16)
-            .filter(|n| n & flag != 0)
-            .fold(0, |bits, n| bits | 1u16 << n);
-        (Self(self.0 & with), Self(self.0 & !with))
+        let with = self.only(|n| n & flag != 0);
+        (with, Self(self.0 & !with.0))
+    }
+
+    /// The readings whose state `is` holds for.
+    fn only(self, is: impl Fn(u8) -> bool) -> Self {
+        let kept = (0..32u8).filter(|&n| self.0 & (1 << n) != 0 && is(n));
+        Self(kept.fold(0, |bits, n| bits | 1 << n))
     }
 
     fn or(self, other: Self) -> Self {
@@ -1325,7 +1356,7 @@ impl Readings {
 
     /// Every reading, moved to the state `to` gives for its own.
     fn map(self, to: impl Fn(u8) -> u8) -> Self {
-        let there = (0..16u8).filter(|n| self.0 & (1 << n) != 0);
+        let there = (0..32u8).filter(|n| self.0 & (1 << n) != 0);
         Self(there.fold(0, |bits, n| bits | 1 << to(n)))
     }
 
@@ -1333,15 +1364,27 @@ impl Readings {
         self.map(|n| n | flag)
     }
 
-    /// After a word that is an operand: the pattern, or else a tree.
+    /// After a word that is an operand.
     fn after_operand(self) -> Self {
         self.map(|n| {
-            n | if n & Self::PATTERN == 0 {
-                Self::PATTERN
+            n | if n & Self::OPERAND == 0 {
+                Self::OPERAND
             } else {
-                Self::TREE
+                Self::OPERANDS
             }
         })
+    }
+
+    /// Whether the next operand is the pattern in some reading, as far as
+    /// the words before it say.
+    fn pattern_missing(self) -> bool {
+        self.only(|n| n & (Self::OPERAND | Self::PATTERN) == 0) != Self::NONE
+    }
+
+    /// Whether some reading, of the whole line, names no tree.
+    fn names_no_tree(self) -> bool {
+        const BOTH: u8 = Readings::OPERAND | Readings::PATTERN;
+        self.only(|n| n & Self::OPERANDS == 0 && n & BOTH != BOTH) != Self::NONE
     }
 }
 
@@ -1368,16 +1411,39 @@ pub(crate) fn read_search_in_doubt(
     match lookup_tool_budgeted(name, budget)?.map(|s| s.kind) {
         Some(ToolRowKind::Search(row)) => search_in_doubt(unit, name, row, budget),
         // `git grep` always reads trees and has no filter: only its words
-        // are in doubt
-        _ => Ok(
-            trees::git_option_unknown(unit, budget)?.then(|| SearchDoubt {
-                filters: [Vec::new(), Vec::new()],
-                recursive: effects.reads_recursively,
-                links: effects.links,
-                may_name_no_tree: false,
-            }),
-        ),
+        // are in doubt, and the cwd is searched when they name no tree
+        _ if trees::git_option_unknown(unit, budget)? => Ok(Some(SearchDoubt {
+            filters: [Vec::new(), Vec::new()],
+            recursive: effects.reads_recursively,
+            links: effects.links,
+            may_name_no_tree: true,
+            words: words_after_options(unit, effects, budget)?,
+        })),
+        _ => Ok(None),
     }
+}
+
+/// The words of a `git grep` in doubt that may be no path: an option, the
+/// word after one, and the first operands, one of which may be the pattern.
+fn words_after_options(
+    unit: &CommandUnit,
+    effects: &ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<Vec<usize>, Exhausted> {
+    budget.charge(unit.argv.len() as u64 + 1)?;
+    let mut words = Vec::new();
+    let (mut after_option, mut maybe_pattern) = (false, true);
+    for (i, word) in unit.argv.iter().enumerate().skip(1) {
+        let option = word.literal_bytes().starts_with(b"-");
+        if effects.roles.get(i) != Some(&OperandRole::Command) {
+            if option || after_option || maybe_pattern {
+                vec_push_budgeted(&mut words, i, budget)?;
+            }
+            maybe_pattern &= option || after_option;
+        }
+        after_option = option;
+    }
+    Ok(words)
 }
 
 /// [`read_search_in_doubt`] for `rg` and the `grep` family.
@@ -1401,11 +1467,12 @@ fn search_in_doubt(
     // each filter's pattern: the word and where it starts in it, and
     // whether it was read in doubt
     let mut found: Vec<(tools::FilterSpec, usize, usize, bool)> = Vec::new();
+    let mut words: Vec<usize> = Vec::new();
 
     for i in 1..argc {
         let bytes = unit.argv[i].literal_bytes();
-        // the word, and a few passes over the 16 readings
-        budget.charge(bytes.len() as u64 + 64)?;
+        // the word, and a few passes over the 32 readings
+        budget.charge(bytes.len() as u64 + 128)?;
         let (value, rest) = readings.split(Readings::VALUE);
         let (ended, open) = rest.split(Readings::ENDED);
         // `live`: the readings in which this word is an option
@@ -1414,6 +1481,9 @@ fn search_in_doubt(
         } else {
             (ended, open)
         };
+        if value != Readings::NONE || live != Readings::NONE || operand.pattern_missing() {
+            vec_push_budgeted(&mut words, i, budget)?;
+        }
         readings = value
             .map(|n| n & !Readings::VALUE)
             .or(operand.after_operand());
@@ -1537,7 +1607,8 @@ fn search_in_doubt(
         filters: [names, patterns],
         recursive,
         links,
-        may_name_no_tree: readings.split(Readings::TREE).1 != Readings::NONE,
+        may_name_no_tree: readings.names_no_tree(),
+        words,
     }))
 }
 

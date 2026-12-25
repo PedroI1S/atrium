@@ -34,7 +34,7 @@ use crate::policy::v4::paths::{
 use crate::policy::v4::rules::{
     AllowRules, evaluate_rules, evaluate_rules_covering, remember_matcher,
 };
-use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
+use crate::policy::v4::tools::{check_git_selection_into, classify_unit, unknown_runner_options};
 use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
 use workspace::{ClearParts, clear_parts, clear_path_parts};
@@ -565,6 +565,8 @@ fn evaluate_command(
     //    code-runner reasons are attached while units are built and `classify_unit`
     //    runs once per unit.
     let mut hook_effects: Vec<(UnitIndex, ToolEffects, bool)> = Vec::new();
+    // how many of the hook's reasons don't stop a `cd` (issue 122)
+    let mut unknown_options = 0usize;
     let parsed = {
         let mut hook = |unit: &CommandUnit,
                         _folded: &str,
@@ -592,6 +594,7 @@ fn evaluate_command(
                         sink.push(r.clone(), budget)?;
                     }
                     pushed_unread = true;
+                    unknown_options += unknown_runner_options(&eff);
                 }
             }
             push_vec_charged(&mut hook_effects, (unit.index, eff, pushed_unread), budget)?;
@@ -671,7 +674,11 @@ fn evaluate_command(
     // calls it a plain command that can't move the cwd (M1-52 round 3,
     // finding 4). Two units per outcome: the kind and the construct's first
     // byte.
+    // `cd_stops`: `p1_unread` without the hook's reasons that only name an
+    // option it doesn't know (`git`, `sed`, `find`): P1 read that line, and
+    // its `cd`s are followed (issue 122).
     let mut p1_unread = false;
+    let mut unread_parts = 0usize;
     let mut p1_parens = false;
     let _ = budget.charge((parsed.outcomes.len() as u64).saturating_mul(2) + 1);
     for pr in &parsed.outcomes {
@@ -679,6 +686,7 @@ fn evaluate_command(
             p1_exhausted = true;
         }
         p1_unread |= matches!(pr.outcome, PartOutcome::Unread(_));
+        unread_parts += usize::from(matches!(pr.outcome, PartOutcome::Unread(_)));
         p1_parens |= matches!(
             &pr.outcome,
             PartOutcome::Unread(UnreadReason::ReservedWordOrConstruct { construct })
@@ -698,6 +706,7 @@ fn evaluate_command(
             p1_rejected_nested.insert(uid);
         }
     }
+    let cd_stops = p1_unread && (p1_exhausted || unread_parts > unknown_options);
     outcome.parts.extend(parsed.outcomes);
 
     // §1 step 1, §8: the structural `MAX_USES` cap on the command's uses
@@ -841,7 +850,7 @@ fn evaluate_command(
         match resolve_command_targets_with_unread(
             &parsed.units,
             &effects,
-            p1_unread,
+            cd_stops,
             p1_parens,
             &effective_start_cwd,
             protected,
@@ -893,6 +902,33 @@ fn evaluate_command(
         )
     {
         record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+    }
+
+    // Issue 122: a unit after a `cd` followed past an option the hook doesn't
+    // know has a second folder it is looked up in, the one `dev` used, so the
+    // values are looked up there too.
+    if p1_unread && !cd_stops && !unit_last_known_cwds.is_empty() && !budget.is_exhausted() {
+        let looked = second_looks(&unit_cwds, &unit_last_known_cwds, budget).and_then(|second| {
+            resolve_kv_hard_deny_aliases(
+                &parsed.units,
+                &effects,
+                &[],
+                &second,
+                (&targets, &last_known_targets),
+                &effective_start_cwd,
+                protected,
+                resolver,
+                fs_caps,
+                budget,
+                &mut outcome.parts,
+                &mut outcome.multiply_linked_file,
+                &mut value_paths,
+                &mut value_targets,
+            )
+        });
+        if let Err(e) = looked {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
     }
 
     // D-218 (rev 4 §2, "A directory change always asks"): a unit that
@@ -1844,6 +1880,29 @@ fn attached_value_role(
 }
 
 use crate::policy::v4::tools::options;
+
+/// The cwds P2 gave a unit beside the one [`resolve_kv_hard_deny_aliases`]
+/// takes for it (its known cwd, else its first last known one): the folder
+/// before a `cd` followed past an unknown option (issue 122). Charged first.
+#[allow(clippy::type_complexity)]
+fn second_looks(
+    unit_cwds: &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    last_known: &[(UnitIndex, Vec<u8>, Vec<u8>)],
+    budget: &mut ComputeBudget,
+) -> Result<Vec<(UnitIndex, Vec<u8>, Vec<u8>)>, Exhausted> {
+    budget.charge((unit_cwds.len() + last_known.len()) as u64 + 1)?;
+    budget.charge_alloc((unit_cwds.len() + last_known.len()) * 24)?;
+    let mut taken: HashSet<UnitIndex> = unit_cwds.iter().map(|(u, ..)| *u).collect();
+    let mut second = Vec::new();
+    for look in last_known {
+        if !taken.insert(look.0) {
+            budget.charge((look.1.len() + look.2.len()) as u64 + 1)?;
+            budget.charge_alloc(look.1.len() + look.2.len())?;
+            push_vec_charged(&mut second, look.clone(), budget)?;
+        }
+    }
+    Ok(second)
+}
 
 /// Resolves the value of each `key=value` / `--flag=value` path operand of
 /// the modeled units at the unit's working directory, as P2 recorded it

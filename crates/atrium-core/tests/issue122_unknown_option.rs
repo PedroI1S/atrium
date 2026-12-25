@@ -414,27 +414,272 @@ fn an_ordinary_search_keeps_its_verdict() {
             ("UUUA", "rg --some-new-flag=x foo . -- -gklink"),
             ("UUUA", "git grep --some-new-flag foo"),
             ("UUUA", "git grep --some-new-flag foo -- '*.rs'"),
+            // `src` is a tree once `-e` gives the pattern, even later
+            ("UUUA", "rg src -e pat --some-new-flag -g klink"),
+            ("UUUA", "grep -r src -e pat --some-new-flag --include=klink"),
+            // no reading takes the glob for the pattern or a value
+            ("UUUA", "rg --some-new-flag=x foo sub/**/*"),
+            ("UUUA", "rg --some-new-flag -n foo sub/**/*"),
+            ("UUUA", "rg --some-new-flag -e pat sub/**/*"),
+            // here one does: `foo` is the option's value, the glob the pattern
+            ("DDDA", "rg --some-new-flag foo -- sub/**/*"),
         ],
     );
 }
 
-/// In a big tree the filter's check runs out of its own budget: the search
-/// keeps its verdict, and a plain name is checked before a wide pattern.
-#[test]
-fn a_big_tree_is_no_new_ask() {
-    let w = World::new();
-    for k in 0..3000 {
-        let dir = w.proj.join(format!("big/d{}", k / 100));
+/// `n` source files in `big` below `dir`, a hundred to a folder.
+fn big_tree(dir: &Path, n: usize) {
+    for k in 0..n {
+        let dir = dir.join(format!("big/d{}", k / 100));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("f{k}.rs")), "x").unwrap();
     }
+}
+
+/// A filter that selects the files of a big tree runs the budget out, and
+/// the call asks, under Full Access too (D-P003): with the option as without
+/// it. What a protected name or a plain name says is known before that.
+#[test]
+fn a_big_tree_asks_as_without_the_option() {
+    let w = World::new();
+    big_tree(&w.proj, 3000);
     symlink(w.t.home.join(".npmrc"), w.proj.join("sub/npmlink")).unwrap();
     w.expect(
         &w.proj,
         &[
             ("XXXX", "rg -g '*.rs' foo ."),
-            ("UUUA", "rg --zz -g '*.rs' foo ."),
+            ("XXXX", "rg --zz -g '*.rs' foo ."),
+            ("XXXX", "grep -r --include='*.rs' foo ."),
+            ("XXXX", "grep -r --exclude-from x --include='*.rs' foo ."),
+            // no filter, or one that selects little: no new ask
+            ("UUUA", "rg --zz foo ."),
+            ("UUUA", "rg --zz -g '*.toml' foo ."),
             ("DDDD", "rg --zz -g '*.rs' -g npmlink foo big ."),
+            // the big tree named first
+            ("XXXX", "rg --hidden -g '*' token big ~"),
+            (
+                "DDDD",
+                "rg --ignore-file=/dev/null --hidden -g '*' token big ~",
+            ),
+            (
+                "DDDD",
+                "rg --ignore-file=/dev/null --hidden -g '*.rs' -g '.npmr?' token big ~",
+            ),
+            (
+                "DDDD",
+                "grep -r --exclude-from=/dev/null --include='*' token big ~",
+            ),
+            ("XXXX", "rg -g '*' token big sub"),
+            ("XXXX", "rg --ignore-file=/dev/null -g '*' token big sub"),
+        ],
+    );
+}
+
+/// The links a cluster in doubt follows are followed in the second tree too,
+/// or the call asks.
+#[test]
+fn a_big_tree_hides_no_link() {
+    let w = World::new();
+    big_tree(&w.proj, 3000);
+    w.expect(
+        &w.proj,
+        &[
+            ("DDDD", "rg -L token big sub"),
+            ("DDDD", "rg -.L token big sub"),
+        ],
+    );
+}
+
+/// A filter selects a protected name before the folder is there: `~/.aws`
+/// and the others are not on disk in this world.
+#[test]
+fn a_protected_folder_that_is_not_there_yet() {
+    let w = World::new();
+    w.expect(
+        &w.proj,
+        &[
+            ("DDDD", "rg -g 'credentia?s' foo ~/.aws"),
+            ("DDDD", "rg --zz -g 'credentia?s' foo ~/.aws"),
+            ("DDDD", "rg --zz -g credentials foo ~/.aws"),
+            (
+                "DDDD",
+                "grep -r --exclude-from x --include=credentials foo ~/.aws",
+            ),
+        ],
+    );
+    let home = w.t.home.clone();
+    let words: String = (0..1000).map(|k| format!("-e w{k} ")).collect();
+    w.expect(
+        &home,
+        &[
+            ("DDDD", "rg -g credentials foo .aws"),
+            ("DDDD", "rg --zz -g credentials foo .aws"),
+            // where the call's own pass runs out before it
+            ("DDDD", &format!("rg --zz {words}-g 'credentia?s' src .aws")),
+        ],
+    );
+}
+
+/// An unknown option of `git` itself may take the word after it, so a later
+/// `grep` may be the subcommand.
+#[test]
+fn a_word_between_git_and_grep() {
+    let w = World::new();
+    std::fs::create_dir_all(w.t.home.join(".local/share/atrium")).unwrap();
+    let data = w.t.home.join(".local/share");
+    w.expect(
+        &data,
+        &[
+            // Atrium's own data, another hard deny than a credential
+            ("!!!!", "git grep --no-index '^' ."),
+            ("!!!!", "git --zz x grep --no-index '^' ."),
+            ("!!!!", "git --zz grep --no-index '^' ."),
+            ("!!!!", "git --zz x grep --no-index '^'"),
+            ("!!!!", "git --zz x --yy y grep --no-index '^' ."),
+            ("!!!!", "git --zz -C . grep --no-index '^' ."),
+            // the word looks like another subcommand
+            ("!!!!", "git --zz log grep --no-index '^' ."),
+            // `grep` is a word of the subcommand here
+            ("UUUA", "git log --zz x grep"),
+        ],
+    );
+    w.expect(
+        &w.proj,
+        &[
+            ("DDDA", "git grep --no-index sub/**/klink empty"),
+            ("DDDA", "git --zz x grep --no-index sub/**/klink empty"),
+            ("UUUA", "git --zz x grep foo"),
+            ("UUUA", "git --zz x status"),
+        ],
+    );
+    std::fs::hard_link(w.t.home.join(".ssh/id_rsa"), w.proj.join("sub/hlink")).unwrap();
+    let home = w.t.home.clone();
+    w.expect(
+        &w.proj,
+        &[
+            ("DDDD", "git grep --no-index '^' ."),
+            ("DDDD", "git --zz x grep --no-index '^' ."),
+        ],
+    );
+    w.expect(
+        &home,
+        &[(
+            "DDDD",
+            "cd proj && git --zz x grep --no-index '^' sub/klink",
+        )],
+    );
+}
+
+/// `git grep` names no tree in some reading, so the cwd is walked, for hard
+/// links too, on a line whose words spend the call's budget.
+#[test]
+fn a_hard_link_and_a_long_git_grep() {
+    let w = World::new();
+    std::fs::hard_link(w.t.home.join(".ssh/id_rsa"), w.proj.join("sub/hlink")).unwrap();
+    let words: String = (0..1000).map(|k| format!("-e w{k} ")).collect();
+    for option in ["", "--zz "] {
+        let line = format!("git grep --no-index {option}{words}");
+        for setting in [Setting::Home, Setting::Full] {
+            let got = w.verdict(&w.proj, setting, &line);
+            assert_eq!(got, 'D', "{setting:?} git grep {option}...");
+        }
+    }
+}
+
+/// A `cd` is followed past an option that `git`, `sed` or `find` doesn't
+/// list, for the whole line: the paths of the other commands, `key=value`
+/// words, joined values and redirects.
+#[test]
+fn a_second_command_after_the_cd() {
+    let w = World::new();
+    symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
+    let home = w.t.home.clone();
+    let mut lost: Vec<String> = Vec::new();
+    for first in [
+        "git grep --no-index --zz '^' README.md",
+        "git --zz x grep foo",
+        "git log --zz-unknown",
+        "git diff --zz-unknown",
+        "git add --zz-unknown",
+        "git archive --zz-unknown HEAD",
+        "sed --zz-unknown p README.md",
+        "find . --zz-unknown",
+    ] {
+        for (want, next) in [
+            ('D', "cat sub/klink"),
+            ('D', "dd if=sub/klink"),
+            ('D', "cat --file=sub/klink"),
+            ('D', "grep -fsub/klink empty"),
+            ('!', "echo x > sub/devlink"),
+            ('!', "dd of=sub/devlink"),
+        ] {
+            for joint in ["; ", " && ", "\n"] {
+                let line = format!("cd proj && {first}{joint}{next}");
+                for setting in SETTINGS {
+                    let got = w.verdict(&home, setting, &line);
+                    if got != want {
+                        lost.push(format!("{setting:?} {got} {line}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    w.expect(
+        &home,
+        &[
+            (
+                "DDDD",
+                "cd proj && git grep --no-index --zz --output=sub/klink '^' README.md",
+            ),
+            ("DDDD", "cd proj && find --zz-unknown sub/klink"),
+            ("DDDD", "cd proj && sed --zz-unknown p sub/klink"),
+            ("UUUU", "cd proj && git log --zz-unknown; cat README.md"),
+        ],
+    );
+}
+
+/// What P1 really can't read still stops a `cd` from being followed, with
+/// or without the option.
+#[test]
+fn a_cd_that_may_not_run() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    for option in ["", "--zz "] {
+        let grep = format!("git grep --no-index {option}foo");
+        let lines = [
+            format!("cd proj & {grep}; cat sub/klink"),
+            format!("if false; then cd proj; fi; {grep}; cat sub/klink"),
+            format!("echo `cd proj`; {grep}; cat sub/klink"),
+            format!("echo \"$X\"; cd proj && {grep} sub/klink"),
+            format!("(cd proj); {grep}; cat sub/klink"),
+        ];
+        w.expect(&home, &lines.each_ref().map(|l| ("UUUU", l.as_str())));
+    }
+}
+
+/// The folder before the `cd` is looked in too, for hard denies: there a
+/// line was denied before its `cd` was followed.
+#[test]
+fn where_the_line_started() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    symlink("/dev/sda", home.join("devlink")).unwrap();
+    std::fs::create_dir_all(home.join("proj/deep")).unwrap();
+    let git = "git --zz-unknown log";
+    w.expect(
+        &home,
+        &[
+            ("DDDD", &format!("cd proj && {git}; cat .npmrc")),
+            ("DDDD", &format!("cd proj && {git}; cat .npmr?")),
+            ("DDDD", &format!("cd proj && {git}; dd if=.npmrc")),
+            ("DDDD", &format!("cd proj && {git}; cat < .npmrc")),
+            ("DDDD", &format!("cd proj && {git}; rg -g .npmrc x")),
+            ("DDDD", &format!("cd proj && {git}; sh -c 'cat .npmrc'")),
+            ("DDDD", &format!("cd proj && cd deep && {git}; cat .npmrc")),
+            ("DDDD", &format!("cd proj; {git}; cd \"$X\"; dd if=.npmrc")),
+            ("!!!!", &format!("cd proj && {git}; echo x > devlink")),
+            ("!!!!", &format!("cd proj && {git}; dd of=devlink")),
         ],
     );
 }
