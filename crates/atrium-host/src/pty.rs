@@ -3651,13 +3651,27 @@ mod tests {
     }
 
     /// Where the lineage has ended, a build next to it never prevents the
-    /// proof, although one of its processes starts or ends before every fourth
-    /// answer.
+    /// proof, although one of its processes is always there, and the next one
+    /// takes its place before every fourth answer or so.
     #[test]
     fn a_build_doesnt_prevent_the_proof() {
         for seed in 0..2_000 {
             let mut noise = noise(seed);
-            let world = World::new(false, u32::MAX, move |_| usize::from(noise(4) == 0));
+            let mut running = false;
+            // The only event there is: one starts, or the one that runs ends.
+            let mut world = World::new(false, u32::MAX, move |_| {
+                let happens = !running || noise(4) == 0;
+                running ^= happens;
+                usize::from(happens)
+            });
+            // Other sessions, so that going through a list takes a while.
+            let builder = world.procs[0];
+            world.procs.extend((10..40).map(|pid| Proc {
+                pid,
+                session: pid,
+                group: pid,
+                ..builder
+            }));
             let look = look_at_world(world, Some(5));
             assert_eq!(look.proof, Proof::Empty, "seed {seed}");
         }
