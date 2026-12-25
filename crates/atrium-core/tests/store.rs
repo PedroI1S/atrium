@@ -1557,19 +1557,19 @@ async fn three_million_token_stream_appends_and_closes() {
     let store = fx.open().await;
     let (t, inc) = started_thread(&store).await;
     let pid = std::process::id();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let (mut rss, mut fp) = (0, 0);
-            while !stop.load(Ordering::Relaxed) {
-                rss = rss.max(rss_kib(pid));
-                fp = fp.max(footprint_kib(pid));
-                std::thread::sleep(std::time::Duration::from_millis(250));
+    // The sampler runs until `sampling` is dropped, also when the test fails.
+    let (sampling, stopped) = std::sync::mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let (mut rss, mut fp) = (0, 0);
+        let pause = std::time::Duration::from_millis(250);
+        loop {
+            rss = rss.max(rss_kib(pid));
+            fp = fp.max(footprint_kib(pid));
+            if stopped.recv_timeout(pause) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return (rss, fp);
             }
-            (rss, fp)
-        })
-    };
+        }
+    });
     let before = rss_kib(pid);
     let started = std::time::Instant::now();
     const TOTAL: u64 = 3_000_000;
@@ -1651,7 +1651,7 @@ async fn three_million_token_stream_appends_and_closes() {
     assert_eq!(store.integrity_errors(), 0);
     assert_eq!(store.open_items(&t, inc).await.unwrap(), Default::default());
     let closed = started.elapsed();
-    stop.store(true, Ordering::Relaxed);
+    drop(sampling);
     let (peak_rss, peak_fp) = sampler.join().unwrap();
     eprintln!(
         "3M-stream: appended in {appended:.1?}, closed at {closed:.1?}; RSS before {} MiB, \
