@@ -824,7 +824,8 @@ impl Harness {
     }
     /// Whether `pid`, a process of the last check, still runs; a zombie doesn't.
     /// The pid may be another program's by now, which isn't in the check's
-    /// group, or which can't be looked at because it is another user's.
+    /// group, or which can't be looked at because it is another user's. Panics
+    /// if no check was confirmed: "no" would then be a guess.
     fn still_runs(&self, pid: &str) -> bool {
         let pid = pid.trim().parse().unwrap();
         let group = self
@@ -833,7 +834,7 @@ impl Harness {
             .lock()
             .unwrap()
             .last()
-            .unwrap()
+            .expect("the recorder has the check's identity")
             .pgid;
         matches!(identify(pid), Ok(Some(process)) if process.pgid == group)
     }
@@ -1457,6 +1458,8 @@ async fn cancel_and_shutdown_run_while_confirm_hangs() {
         assert_eq!(*h.recorder.events.lock().unwrap(), ["intent"]);
         let child = std::fs::read_to_string(h.temp.0.join("child")).unwrap();
         // So that `still_runs` is known to see such a process while it lives.
+        // It needs the check's identity, which comes with `confirm`.
+        h.running(1).await;
         wait_until(|| h.still_runs(&child)).await;
         end_run(&h, how).await;
         let row = h.done(1).await;
