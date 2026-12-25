@@ -6,12 +6,21 @@ An old socket file no longer passes for the new daemon being ready, and a start 
 - **Finding 1 (a question costs a full daemon a place for 6 s): fixed.** Neither side asks a daemon that may be full any more. The host never asks one that was there before the start. The client uses what its attempt just before the start found, and asks only if nobody listened then.
 - **Finding 2 (a listener without a name is asked every 10 ms): fixed.** "Somebody, but unnamed" is now its own answer, and that file is remembered too. The remembered file is forgotten once it is gone.
 
+## Round 2: a test that failed now and then
+Neon approved round 2 with no findings. `another_daemon_that_closes_at_once_is_asked_once` then failed once ("round 10: asked again"). Only tests, comments and this handoff changed.
+
+- **Cause, measured by the orchestrator on macOS:** while a socket is being bound, its file gets a second ctime about 20 µs after the first, with the same inode. After `bind` has returned, nothing changes it. A poll that reads the file inside `bind` remembers the first ctime, and the next poll asks once more. This wasn't caught inside the test itself, but it fits the failure.
+- **In use it is harmless:** a daemon that is just coming up gets one or two questions more, never one at every poll, and it isn't full yet.
+- **The tests now allow 3 questions** (`FEW`): one for each of the two ctimes, and one to spare. With a question at every poll there are well over ten in the 200 ms watched. The test with the listener that closes at once is now called `…_is_not_asked_at_every_poll`. It closes every connection at once, not only the first: one that waits to be accepted has a name, which would hide the defect.
+- **"The one from before was asked" stays strict:** the test's `bind` has returned before the start reads the file, and the file is removed only after the check. `unlink` may change the ctime too, but by then the listener has closed, so a question is refused and nobody counts it. `atriumd` also closes its listener before it removes its file.
+- **Why the file isn't read again after the question:** the new daemon may have bound its own by then, and would be remembered as somebody else.
+
 ## What changed
 **`crates/atrium-host/src/lifecycle.rs`, `spawn_detached_wait`**
 - **Ready means that the new process itself listens on the socket.** The function connects, asks the system which process listens there, and compares its pid with the child's. The child isn't reaped before the function answers, so its pid can't belong to anybody else.
 - So `Ok` never depends on the file: not on its age, its inode, or who removes it and when.
 - **A daemon from before the start is never asked.** A question from the app can hold one of a full daemon's 8 places for refusals for 6 s, because `without_place` doesn't notice that the other side has closed. The file at the path is remembered before the spawn, and isn't asked about. This is safe: `atriumd` removes the old file under its lock and then binds (`InstanceLock::acquire`, `server::bind`), so its own file is always a new one.
-- **Another daemon that comes up during the start is asked once.** It isn't full yet. It may be asked a second time if its `chmod` right after binding falls after the first question. One that closes at once (macOS) or has a full queue (Linux) has no name, and is remembered as well.
+- **Another daemon that comes up during the start is asked once for each state of its file**, not at every poll. It isn't full yet. Usually that is one question. It can be two or three, because the file's ctime changes inside `bind` (macOS) and with the `chmod` right after it. One that closes at once (macOS) or has a full queue (Linux) has no name, and is remembered as well.
 - **The new daemon isn't taken for somebody else:** between `bind` and `listen` the connection is refused, which counts as nobody, and it is asked again. Once it listens, it has a name.
 - The file is remembered by device, inode and time of last change. If a new file ever matched all of these, the answer would come at the deadline: later, not wrong.
 - **An exit before the deadline is always noticed**, also when the waiting thread runs late: the clock is now read before the process is looked at. This holds with and without a log.
@@ -57,8 +66,8 @@ Round 1 changes nothing here, except that an old file now costs no connection at
 |---|---|
 | `an_old_socket_file_is_not_the_new_daemon_being_ready` (host) | The old file stays, or is removed during the start; the new daemon then listens late, or fails. Four cases. |
 | `a_daemon_that_never_listens_is_waited_for_despite_an_old_socket_file` (host) | `Ok`, and not before `startup_wait` is over. |
-| `a_socket_of_another_daemon_is_not_the_new_one_being_ready` (host) | Another process listens: not ready. One from before the start is never asked, one that binds during it is asked once. Then the new daemon takes its place: ready. |
-| `another_daemon_that_closes_at_once_is_asked_once` (host) | 20 listeners in turn, each closing at once: one question each. Then the new daemon is ready. |
+| `a_socket_of_another_daemon_is_not_the_new_one_being_ready` (host) | Another process listens: not ready. One from before the start is never asked, one that binds during it at most 3 times. Then the new daemon takes its place: ready. |
+| `another_daemon_that_closes_at_once_is_not_asked_at_every_poll` (host) | 5 listeners in turn, each closing at once: at most 3 questions each. Then the new daemon is ready. |
 | `a_start_that_fails_for_good_is_shown_despite_an_old_socket_file` (client) | `Failed` with the reason. |
 | `a_start_that_fails_beside_a_running_daemon_is_not_shown` (client) | The same error passes if somebody listened at the attempt, and the next connection is a real attempt, not a question. |
 | `a_start_that_fails_while_another_daemon_comes_up_is_not_shown` (client) | Nobody listened at the attempt; a daemon binds during the start. The error passes. |
@@ -67,9 +76,9 @@ Round 1 changes nothing here, except that an old file now costs no connection at
 
 **The host's daemon** is the test binary itself (`scripted_daemon`). It does what the test tells it over a socket, so "late" and "fails" are events. It exits when the test ends, without a signal. A daemon that fails at once is the "fails" case, where the test chooses the moment: without that, the old code could have passed by luck.
 
-**Fixed waits** only show that something has *not* happened: `WATCHED` (200 ms), and 50 ms in each of the 20 rounds. A slow machine can only hide a defect there, never fail correct code.
+**Fixed waits** only show that something has *not* happened: `WATCHED` (200 ms), also in each of the 5 rounds. A slow machine makes fewer polls in that time, so it can only hide a defect there, never fail correct code.
 
-**Why 20 rounds:** the listener must close before the system is asked for its name, and nothing can force that from outside. In any one round the name may come first, which hides the defect. On Linux the name is always there, so the test shows the unnamed case only on macOS. A small program confirmed what macOS says then: the connection has no error, and the name is refused with `ENOTCONN`.
+**Why 5 rounds:** the listener must close before the system is asked for its name, and nothing can force that from outside. In any one round the name may come first, which hides the defect. That is rare: 7 of 20,000 connections in the orchestrator's measurement. On Linux the name is always there, so the test shows the unnamed case only on macOS. A small program confirmed what macOS says then: the connection has no error, and the name is refused with `ENOTCONN`.
 
 ### To see them fail
 Expected from reading; I tried none of them. Undo each one before the next. Some leave unused code, which is only a warning in `cargo test`.
@@ -83,8 +92,8 @@ In `lifecycle.rs`; the last one stands for `another_daemon_that_closes_at_once_�
 | `if late {` | The first ("an answer", after 60 s), the third ("nobody connected") and the last ("never asked") |
 | `let mut other = None;` before the spawn | The third ("the one from before was asked") |
 | `Listener::Process(_) => true` in `listens`, for any pid | The third |
-| Remove `*other = file;` | The third ("it was asked again") and the last |
-| `Listener::Unnamed => false`, apart from `Process(_)` | The last, on macOS ("asked again") |
+| Remove `*other = file;` | The third and the last ("asked … times", with well over 3) |
+| `Listener::Unnamed => false`, apart from `Process(_)` | The last, on macOS ("asked … times", with well over 3) |
 
 In `connection.rs`:
 
