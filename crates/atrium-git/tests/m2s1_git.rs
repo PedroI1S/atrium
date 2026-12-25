@@ -6,6 +6,33 @@ mod support;
 use atrium_git::GitError;
 use atrium_protocol::{git::*, limits::*};
 use support::Fixture;
+/// Makes a read that has a lot to go through, again while it ends at the
+/// product's own limit for one git command (`COMMAND_DEADLINE`), which a busy
+/// machine can use up. For tests of what is answered, not of how fast: the
+/// fixture's deadline, far longer, still ends it.
+async fn patiently<T, F>(f: &Fixture, mut read: impl FnMut() -> F) -> T
+where
+    F: Future<Output = Result<T, GitError>>,
+{
+    loop {
+        match read().await {
+            Ok(answer) => return answer,
+            Err(GitError::Timeout { .. } | GitError::Deadline)
+                if std::time::Instant::now() < f.ctx.deadline => {}
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+/// The diff of a new file, in full.
+async fn full_diff(f: &Fixture, name: &str) -> FileDiff {
+    let id = Fixture::id(name);
+    let full = DiffContext::Full;
+    patiently(f, || {
+        f.git
+            .file_diff(&f.ctx, f.path(), DiffScope::Uncommitted, None, &id, full)
+    })
+    .await
+}
 fn merge_conflict_fixture() -> Fixture {
     let f = Fixture::new();
     f.cmd(&["checkout", "-b", "worker"]);
@@ -736,33 +763,15 @@ async fn s9_reads_add_no_ext_diff_no_textconv_and_no_optional_locks() {
 async fn s14_file_diff_cut_by_serialized_size() {
     let f = Fixture::new();
     f.write("large", "\u{0001}\t\r\"".repeat(600_000));
-    let d = f
-        .git
-        .file_diff(
-            &f.ctx,
-            f.path(),
-            DiffScope::Uncommitted,
-            None,
-            &Fixture::id("large"),
-            DiffContext::Full,
-        )
-        .await
-        .unwrap();
+    let d = full_diff(&f, "large").await;
     assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES);
-    // Many short lines make JSON overhead, rather than raw text, the limiting factor.
-    f.write("large", "\t\"\r\n".repeat(80_000));
-    let d = f
-        .git
-        .file_diff(
-            &f.ctx,
-            f.path(),
-            DiffScope::Uncommitted,
-            None,
-            &Fixture::id("large"),
-            DiffContext::Full,
-        )
-        .await
-        .unwrap();
+    // Text that JSON writes six times as long takes up three quarters of the
+    // response in few lines. Then come short lines, about 70 bytes of JSON
+    // each: their overhead, not their text, is what goes over the limit. All
+    // of it is far under `MAX_FILE_DIFF_BYTES` as raw text.
+    let escaped = format!("{}\n", "\u{0001}".repeat(2_700)).repeat(188);
+    f.write("large", escaped + &"\t\"\r\n".repeat(24_000));
+    let d = full_diff(&f, "large").await;
     assert!(d.truncated);
     assert!(d.truncated_lines > 0);
     assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES);
@@ -795,7 +804,7 @@ async fn s14_long_line_is_cut() {
 async fn s14_status_overflow() {
     let f = Fixture::new();
     let git=f.program("#!/bin/sh\nfor arg do\n if [ \"$arg\" = status ]; then exec head -c 67108865 /dev/zero; fi\ndone\nexec git \"$@\"\n");
-    let status = git.status(&f.ctx, f.path(), None).await.unwrap();
+    let status = patiently(&f, || git.status(&f.ctx, f.path(), None)).await;
     assert!(status.overflow);
 }
 
@@ -806,11 +815,11 @@ async fn s14_diff_summary_omits_and_counts() {
     for n in 0..MAX_DIFF_FILES + 7 {
         f.write(format!("file{n}"), "x\n");
     }
-    let d = f
-        .git
-        .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
-        .await
-        .unwrap();
+    let d = patiently(&f, || {
+        f.git
+            .diff_summary(&f.ctx, f.path(), DiffScope::Uncommitted, None)
+    })
+    .await;
     assert_eq!(d.files.len(), MAX_DIFF_FILES);
     assert_eq!(d.omitted_files, 7);
     assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_DIFF_SUMMARY_BYTES);
@@ -963,22 +972,14 @@ async fn req3_symlinks_show_target_text() {
 #[tokio::test]
 async fn req3_full_context_is_capped() {
     let f = Fixture::new();
-    f.write("large", "1234567890\n".repeat(MAX_FILE_DIFF_BYTES / 10));
-    let d = f
-        .git
-        .file_diff(
-            &f.ctx,
-            f.path(),
-            DiffScope::Uncommitted,
-            None,
-            &Fixture::id("large"),
-            DiffContext::Full,
-        )
-        .await
-        .unwrap();
+    // Each line is cut to a quarter, so what is answered stays far under the
+    // limit of the response, and only the cap on git's own output is reached.
+    let line = format!("{}\n", "x".repeat(4 * MAX_DIFF_LINE_BYTES));
+    f.write("large", line.repeat(MAX_FILE_DIFF_BYTES / line.len() + 16));
+    let d = full_diff(&f, "large").await;
     assert!(d.truncated);
     assert!(d.truncated_lines > 0);
-    assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES);
+    assert!(serde_json::to_vec(&d).unwrap().len() <= MAX_FILE_DIFF_RESPONSE_BYTES / 2);
 }
 
 /// Requirement 4.
