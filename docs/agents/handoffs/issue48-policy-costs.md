@@ -103,7 +103,7 @@ The 8 are lines that `dev` allows too when its budget reaches: 6 repeat `wget x 
 **A new corpus**, 41,364 lines in five presets, also on round 4's code. No verdict is weaker than on `dev`:
 - **Hidden commands** (`-S '-S "sudo id"'`, `\_sudo`, `s\udo`, `-Ssudo id` and others) behind every `-S` and `-C` form, 0 to 40 times. Under Full Access 2,392 lines go from Allow to an exhausted Ask, and in each preset 365 go from an exhausted Ask to a Deny.
 - **Hidden behind an option's `=`** (`script -Z … --quiet=-csudo f`, and the same with `env`, `nice`, `flock` and `env script`): 277 lines go from Allow to an exhausted Ask under Full Access.
-- **The price:** 8,892 ordinary lines, with 0 to 100 further words, now also with clusters such as `ls -la`, `tar -xzf a.tgz` and `gcc -Wall -O2 a.c`, and `./configure --cflags=-Wall`. **172 newly ask under Full Access.** All 172 begin with `env -Z` (an option the engine doesn't know) and have 22 words or more. None of the lines with `env`, `env -i`, `env -u X`, `env A=1`, `env -S`, `env -v`, `env -P /bin`, `env -0`, `nohup env` or `xargs env` does. Round 3 was measured on fewer kinds of lines, without the clusters: 96 of 3,640. The orchestrator is asking Pedro.
+- **The price:** 8,892 ordinary lines, with 0 to 100 further words, now also with clusters such as `ls -la`, `tar -xzf a.tgz` and `gcc -Wall -O2 a.c`, and `./configure --cflags=-Wall`. **172 newly ask under Full Access.** All 172 begin with `env -Z` (an option the engine doesn't know) and have 25 words or more, `env -Z` included. None of the lines with `env`, `env -i`, `env -u X`, `env A=1`, `env -S`, `env -v`, `env -P /bin`, `env -0`, `nohup env` or `xargs env` does. Round 3 was measured on fewer kinds of lines, without the clusters: 96 of 3,640. The orchestrator is asking Pedro.
 
 ### Two lines that a first run showed as weaker
 In a first run, two lines that `dev` denies were an exhausted Ask in every preset. They are `env -Z A=<120,000 a> --chdir=/d` and `… --chdir /d`, each before a `grep` of a credential file. A third line, `env -Z A=<40,000 a> --chdir /d`, moved from an ordinary Ask to an exhausted one in the same run.
@@ -124,7 +124,7 @@ All three findings were right.
 1. **`MAX_STEPS`: fixed.** `unwrap_steps` now says whether a step was left out, and only then is the note made. Exactly 64 steps no longer count.
    - Only an `env` step counts, since the caller reads no other step any further. The others change nothing when they are left out.
    - The comparison with earlier notes and the growth of their list are charged now.
-   - **Cost:** nothing until the list is full. With 64 steps kept and none left out, each further step has its first word read, and an `env` step is compared with the kept ones. That can't be free: only the comparison tells a repeated step from a new one. On the test's line of 64 steps it is 12 units out of 6,094,569, and no memory.
+   - **Cost:** nothing until the list is full. With 64 steps kept and none left out, each further step has its first word read, and an `env` step is compared with the kept ones. That can't be free: only the comparison tells a repeated step from a new one. On the test's line of 64 steps it is 12 units out of 6,517,398, and no memory.
 2. **A value after `=`: fixed**, as point 4 of the rule above. It holds for long options only: point 3 already covers short ones, and no reading splits any other word there. `x=1`, `--color=no`, `CFLAGS=-O2`, `CFLAGS=-Wall`, `--message=text` and `--env=A=1` don't ask because of it. `--a=--b=…` counts by itself, so the work doesn't grow with the number of `=`.
 3. **Tests: added** (see "Tests").
 
@@ -135,7 +135,7 @@ All three findings were right.
 
 The rule doesn't know which wrapper an option belongs to, so it also asks for long options that no wrapper has.
 
-Lines with exactly 64 steps are no longer noted as left out. No line is known whose verdict changes by that: the test's line is denied as too large to check.
+Lines with exactly 64 steps are no longer noted as left out, so they no longer ask for that alone under Full Access. See "Round 5" for such a line.
 
 **How it was checked.** `cargo check`, and the scratch program again, with `shell.rs` of `e3276bd5` and of `a55e821c` against this one:
 - 300,000 random lines of wrappers: the same units, readings, reasons and notes, and exactly the same charges. None of them reached 64 steps (round 3's code would have charged differently), so they show that ordinary lines didn't change, not that the new code at the limit is right. Only the test's lines of 61 to 65 steps cover that.
@@ -152,13 +152,30 @@ The expected verdict was wrong, not the code. The orchestrator asked the real ga
 - with 4 texts, both allow up to 7 `nohup`, then ask;
 - with 5 texts and 9 or 11 `nohup`, both deny as too large.
 
-The test now checks only what the lexer notes, and that the budget isn't spent. So no test shows what the `MAX_STEPS` note does to a verdict: with 65 steps, "asks because a step was left out" can't be told from "too large".
+After that the test checked only what the lexer notes, and that the budget isn't spent. Round 5 brought the verdicts back with another spelling.
 
-**The corrected test, verified by the orchestrator** at `41346a76` (macOS): `cargo fmt` and clippy are clean, and `atrium-core` has 1,005 tests passed, 0 failed, 1 ignored. Both rounds of the test, 64 and 65 steps, ran.
+**The test of the lexer alone, verified by the orchestrator** at `41346a76` (macOS): `cargo fmt` and clippy are clean, and `atrium-core` has 1,005 tests passed, 0 failed, 1 ignored. Both rounds of the test, 64 and 65 steps, ran.
 
 An earlier run at `36764bdb`, with the same code, ran beside the verdict comparison and failed three older tests on their time limits only: the two of `adversarial_fuzz.rs` (191 s and 256 s) and `pipe_to_shell_fan_out_is_linear_and_denied` (3.3 s). Alone, the whole `adversarial_fuzz` binary takes 57 s and `policy` 9 s.
 
 **Seen on the way, as on round 2's code:** behind `$(which env)`, a text in quotes inside another one is split at its spaces: `$(which env) -S '-S "x y"'` gives a command named `"x`. With nothing left out, no rule sees the name. With 12 wrappers in front, no other reading shows it either. It looks like the `env -S` forms of issue #109; I didn't look further.
+
+## Round 5 (after review round 5)
+Tests and this file only. In `shell.rs`, `Steps` and `MAX_STEPS` became `pub(super)` for a test; nothing it does changed.
+
+1. **A line shows what the `MAX_STEPS` note does to a verdict.** The test of round 4 now writes `--split-string=` for `-S`. The steps are the same, but each such word counts once towards the size limit, not 64 times, so the line isn't too large. The orchestrator asked the real gate:
+
+   | Steps | `dev`, Full Access | This branch, Full Access | Home, both |
+   | --- | --- | --- | --- |
+   | 64 | Allow | Allow | Ask |
+   | 65 | Allow | Ask, a step was left out | Ask |
+   | 66 | Ask | Ask | Ask |
+
+   The test checks the first two rows in every preset, and that an Ask is an Ask, not a Deny. It keeps the check that the lexer's budget isn't spent. The scratch program, with the new spelling, gives no note with 64 steps and one with 65, for 6.5 and 6.8 of the 16.8 million units.
+2. **The number of words** in "The price" was wrong: 25 or more, not 22.
+3. **A repeated `env` step** once the list is full is not left out. No test covered that; `i48_a_repeated_step_is_not_left_out` asks `Steps` directly.
+
+**Not verified:** both tests have been compiled, not run.
 
 ## How it was checked
 This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
@@ -185,7 +202,8 @@ All in `dev/tests.rs`:
 | `--quiet=--command=sudo` | fails without the check of a second `=` |
 | `--quiet=--c=sudo` | fails only without both, since `--c` also starts `--chdir` |
 | 12 `nohup` before `$(which env) -S…` | fail when `lex_depth_uncached` drops the note again (`unwrap_readings`) |
-| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, the lexer only) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
+| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, verdicts from round 5) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
+| `i48_a_repeated_step_is_not_left_out` (round 5) | fails when `Steps::takes` sets `left_out` for every `env` step once the list is full, without `holds_words`; also when it doesn't ask for `env`, or never sets it |
 | `i48_a_line_with_nothing_left_out_costs_what_it_did` (round 3) | passes: guards the cost |
 | `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
 | `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
