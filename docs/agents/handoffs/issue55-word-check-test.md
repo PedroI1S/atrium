@@ -1,6 +1,6 @@
 # issue55-word-check-test handoff
 
-Branch `agent/opus/issue55-word-check-test`, issue 55. Two tests in the file no longer depend on their folder. No policy change, no contract change. Everything is verified except round 3's new "stair" check (below).
+Branch `agent/opus/issue55-word-check-test`, issue 55. Two tests in the file no longer depend on their folder. No policy change, no contract change.
 
 ## The cause
 Each call has 8,388,608 bytes of memory budget, and an eighth of it is set aside for Deny rules. Before a line is read, the gate lists every folder above home (D-145), so a longer path and more entries beside it leave less for the line. The test compared a line with and without a search, and asked for the same hard deny in both. The one with the search needs a little more, so a line whose budget ended between the two failed.
@@ -49,31 +49,18 @@ A long path has 4,000 characters. **The same line can be blocked in one home and
 - D-P011 already accepts that the check runs out past about 75 matches and asks. New here: the number falls as home's path grows, and past a point the hit itself is lost.
 
 ## Verified (orchestrator, macOS)
-- On `444f8f64`: format and clippy are clean, and `atrium-core` has 993 tests passed, none failed. The whole test file took 19.8 s.
+- On `0054cc47`: format and clippy are clean, and `atrium-core` has 993 tests passed, none failed. The whole test file took 24.0 s.
 - In round 1 the share test passed on roots of 40, 95, 140 and 220 characters, with and without 200 siblings.
-- **It catches the bug.** Without the two `/ 8` caps in `check_search_word`, both tests fail.
-- **Round 2's stair check caught nothing:** it still passed without the shared budget. Round 3 replaces it.
+- **The caps:** without the two `/ 8` in `check_search_word`, both tests fail.
+- **The one budget for all search words:** with the two caps made `ctx.budget.remaining_units() / 8` and `ctx.budget.remaining_alloc_bytes() / 8`, without `ctx.search_left`, the share test fails with six lines that start with `stair [`, three for each root, each an Ask (Exhausted). Round 2's version of this check caught nothing, as `dev`'s doesn't.
 
-## Round 3: the stair check, to verify
-I haven't run it. `cargo fmt --all` and `cargo check -p atrium-core --tests` are clean.
+The stair check gives 2,583,990 bytes on the root of 40 and 2,733,787 on the one of 140 with 200 siblings. Without the shared budget the line needs 3.5 to 3.75 MiB and 4.75 to 5 MiB (measured in steps of 256 KiB).
 
-What I expect. The first and last columns are the orchestrator's measurements of the same line, in steps of 256 KiB; the middle one is worked out from the first:
+To run it (in fish, from the worktree):
 
-| Root | Least budget, as it is | What the test gives | Least budget without the shared budget |
-|---|---|---|---|
-| 40, 0 siblings | 2 to 2.25 MiB | 2.1 to 2.7 MiB | 3.5 to 3.75 MiB |
-| 140, 200 siblings | 2.25 to 2.5 MiB | 2.3 to 3 MiB | 4.75 to 5 MiB |
-
-The first two ranges overlap, but the test can't give less than the line needs: it adds the whole eighth the words may take, and 64 KiB. It prints what it gave ("stair on … bytes"). The check adds about 12 verdicts for each root.
-
-1. **It passes** (in fish, from the worktree):
-
-   ```
-   env CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo test -p atrium-core --test m1_gate_r3_tools -- --nocapture
-   env CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo clippy -p atrium-core --tests -- -D warnings
-   ```
-
-2. **It catches the missing rule.** In `check_search_word` (`crates/atrium-core/src/policy/v4/paths/command.rs`), in a scratch copy, make the two caps `ctx.budget.remaining_units() / 8` and `ctx.budget.remaining_alloc_bytes() / 8`, without `ctx.search_left`. Then `m2s1_06_the_word_check_keeps_its_hits_and_its_share` must fail with six lines that start with `stair [`, three for each root, each an Ask (Exhausted).
+```
+env CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo test -p atrium-core --test m1_gate_r3_tools -- --nocapture
+```
 
 ## Not covered
 - macOS only; nothing was run on Linux.
