@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use atrium_agents::{
@@ -16,8 +16,8 @@ use atrium_core::{
     ApprovalLedger, LedgerError, NewThread, RequestKey, Signal, StorageStatus, Store,
 };
 use atrium_host::lifecycle;
-use atrium_protocol::agent::SessionCommand;
-use atrium_protocol::limits::REPLAY_PAGE_EVENTS;
+use atrium_protocol::agent::{Provider, SessionCommand};
+use atrium_protocol::limits::{COMMAND_DEADLINE, REPLAY_PAGE_EVENTS};
 use atrium_protocol::policy::{
     ListedRule, Preset, RememberScope, Rule, RuleDraft, RuleId, RuleOrigin, RuleScope,
 };
@@ -63,15 +63,36 @@ const PROBE_PATIENCE: Duration = Duration::from_secs(15);
 pub(crate) fn is_slow(command: &DaemonCommand) -> bool {
     matches!(
         command,
-        DaemonCommand::ExportThread { .. } | DaemonCommand::ProbeProviders { .. }
-    )
+        DaemonCommand::ExportThread { .. }
+            | DaemonCommand::ResumeThread { .. }
+            | DaemonCommand::ProbeProviders { .. }
+            | DaemonCommand::AddWorkspace { .. }
+            | DaemonCommand::UpdateWorkspace { .. }
+            | DaemonCommand::AddRoot { .. }
+            | DaemonCommand::RemoveRoot { .. }
+            | DaemonCommand::RemoveWorkspace { .. }
+            | DaemonCommand::GetConfig { .. }
+            | DaemonCommand::TrustConfig { .. }
+            | DaemonCommand::AcknowledgeBlock { .. }
+            | DaemonCommand::RefreshWorktree { .. }
+            | DaemonCommand::CreateWorktree { .. }
+            | DaemonCommand::RemoveWorktree { .. }
+            | DaemonCommand::GetDiff { .. }
+            | DaemonCommand::GetFileDiff { .. }
+            | DaemonCommand::GetCommitInfo { .. }
+            | DaemonCommand::PreparePush { .. }
+            | DaemonCommand::PrepareMerge { .. }
+            | DaemonCommand::SetWorktreeBase { .. }
+            | DaemonCommand::RunChecks { .. }
+            | DaemonCommand::ListCheckRuns { .. }
+    ) || matches!(command, DaemonCommand::StartThread { location, .. } if !location.is_home())
 }
 
 fn value<T: serde::Serialize>(of: &T) -> Result<Value, Failure> {
     serde_json::to_value(of).map_err(|error| failure(ErrorCode::Internal, error.to_string()))
 }
 
-fn unknown_thread() -> Failure {
+pub(crate) fn unknown_thread() -> Failure {
     failure(ErrorCode::UnknownThread, "unknown thread")
 }
 
@@ -192,6 +213,100 @@ impl Inner {
     }
 }
 
+/// Whether a command still acts. It is decided once, by whoever comes first:
+/// the command right before the one thing that can't be taken back, or its
+/// deadline. So `DeadlineExceeded` means that nothing was started, and that
+/// nothing starts later.
+pub(crate) struct Decision {
+    pub(crate) until: std::time::Instant,
+    made: Arc<OnceLock<Made>>,
+}
+
+enum Made {
+    /// The deadline came first.
+    Late,
+    /// The command acts, and its answer is still to come.
+    Acts,
+    /// The command goes on by itself, and this is its answer.
+    Accepted {
+        answer: Value,
+        // The first write failed before the answer (Some), or the deadline
+        // sent the answer while the write was pending (None).
+        failure: OnceLock<Option<Failure>>,
+    },
+}
+
+impl Decision {
+    #[cfg(test)]
+    pub(crate) fn new(until: std::time::Instant) -> Self {
+        let made = Arc::default();
+        Self { until, made }
+    }
+
+    /// Ask it after the last wait. After `Ok` the client gets the command's
+    /// own answer, even a moment late.
+    pub(crate) fn act(&self, inner: &Inner) -> Result<(), Failure> {
+        self.make(inner, Made::Acts)
+    }
+
+    /// Decide under Edit, immediately before the first durable intent.
+    pub(crate) fn accept(&self, inner: &Inner, answer: Value) -> Result<(), Failure> {
+        self.make(
+            inner,
+            Made::Accepted {
+                answer,
+                failure: OnceLock::new(),
+            },
+        )
+    }
+
+    /// Race a store error against the deadline response. Only a client
+    /// already promised a running operation needs a separate outcome.
+    pub(crate) fn needs_outcome(&self, error: &Failure) -> bool {
+        matches!(self.made.get(), Some(Made::Accepted { failure, .. })
+            if failure.get_or_init(|| Some(error.clone())).is_none())
+    }
+
+    fn make(&self, inner: &Inner, acts: Made) -> Result<(), Failure> {
+        crate::workspaces::available(inner, self.until)?;
+        match self.made.get_or_init(|| acts) {
+            Made::Late => Err(crate::workspaces::deadline()),
+            Made::Acts | Made::Accepted { .. } => Ok(()),
+        }
+    }
+}
+
+/// `workspaces::run_command` for a command that starts something.
+pub(crate) async fn run_decided<F>(
+    inner: &Arc<Inner>,
+    run: impl FnOnce(Arc<Inner>, Decision) -> F + Send + 'static,
+) -> Result<Value, Failure>
+where
+    F: Future<Output = Result<Value, Failure>> + Send + 'static,
+{
+    let made = Arc::new(OnceLock::new());
+    let (done, result) = tokio::sync::oneshot::channel();
+    let decision = made.clone();
+    let answer = crate::workspaces::run_command(inner, move |inner, until| async move {
+        let made = decision;
+        let result = run(inner, Decision { until, made }).await;
+        let _ = done.send(result.clone());
+        result
+    })
+    .await;
+    if !matches!(answer, Err((ErrorCode::DeadlineExceeded, _))) {
+        return answer;
+    }
+    match made.get_or_init(|| Made::Late) {
+        Made::Late => answer,
+        Made::Acts => result.await.unwrap_or(answer),
+        Made::Accepted { answer, failure } => match failure.get_or_init(|| None) {
+            Some(error) => Err(error.clone()),
+            None => Ok(answer.clone()),
+        },
+    }
+}
+
 pub(crate) async fn run(
     inner: &Arc<Inner>,
     conn: &Arc<Conn>,
@@ -203,19 +318,21 @@ pub(crate) async fn run(
             message,
             location,
         } => {
+            if matches!(agent, AgentLaunch::Native { .. }) {
+                crate::blocks::can_spawn(inner)?;
+            }
             if location.is_home() {
-                start_thread(inner, agent, message).await
+                let start = prepare(inner, agent, true)?;
+                start_thread(inner, start, message, Location::Home, None).await
             } else {
-                // M2S1-07a: the worktree, then `start_thread` there.
-                let _ = (agent, message);
-                crate::workspaces::start_in(inner, location).await
+                crate::sessions::start_in(inner, agent, message, location).await
             }
         }
-        DaemonCommand::ListThreads => {
-            let threads = inner.store.threads().await.map_err(store_failure)?;
-            value(&threads)
+        DaemonCommand::ListThreads => value(&list_threads(inner).await?),
+        DaemonCommand::ProbeProviders { preset } => {
+            crate::blocks::can_spawn(inner)?;
+            probe(inner, preset).await
         }
-        DaemonCommand::ProbeProviders { preset } => probe(inner, preset).await,
         DaemonCommand::RenameThread { thread_id, title } => {
             inner.listed(&thread_id)?;
             let title = title_from(&title)
@@ -234,6 +351,7 @@ pub(crate) async fn run(
                 .thread(&thread_id)
                 .await
                 .map_err(store_failure)?
+                .filter(|thread| !crate::sessions::pending_start(thread))
                 .ok_or_else(unknown_thread)?;
             value(&summary)
         }
@@ -351,22 +469,7 @@ pub(crate) async fn run(
             Ok(Value::Null)
         }
         DaemonCommand::ResumeThread { thread_id } => resume_thread(inner, &thread_id).await,
-        DaemonCommand::ArchiveThread { thread_id } => {
-            inner.listed(&thread_id)?;
-            // Its session, if any, ends on its own time; the thread leaves
-            // the list now.
-            if let Ok(live) = inner.session_of(&thread_id, None) {
-                let _ = inner.store.signal(&thread_id, Signal::Stopped).await;
-                live.stop();
-            }
-            inner
-                .store
-                .archive(&thread_id)
-                .await
-                .map_err(store_failure)?;
-            inner.thread_removed(&thread_id).await;
-            Ok(Value::Null)
-        }
+        DaemonCommand::ArchiveThread { thread_id } => archive_thread(inner, &thread_id).await,
         DaemonCommand::MarkRead { thread_id } => {
             inner.listed(&thread_id)?;
             inner
@@ -423,7 +526,7 @@ pub(crate) async fn run(
                 if turns > 0 {
                     return Err(failure(
                         ErrorCode::TurnsRunning,
-                        format!("{turns} turns are running"),
+                        format!("{turns} turns or git operations are running"),
                     ));
                 }
             }
@@ -460,7 +563,7 @@ pub(crate) async fn run(
         | DaemonCommand::CancelCheckRun { .. }
         | DaemonCommand::ListCheckRuns { .. }) => crate::checks::command(inner, command).await,
         command @ DaemonCommand::AcknowledgeBlock { .. } => {
-            crate::blocks::command(inner, command).await
+            crate::workspaces::command(inner, command).await
         }
         command @ (DaemonCommand::OpenCheckOutput { .. }
         | DaemonCommand::AttachTerminal { .. }
@@ -473,14 +576,28 @@ pub(crate) async fn run(
     }
 }
 
-async fn start_thread(
-    inner: &Arc<Inner>,
-    agent: AgentLaunch,
-    message: Option<String>,
-) -> Result<Value, Failure> {
+/// What a `StartThread` starts, checked before anything is created.
+pub(crate) struct Start {
+    agent: Agent,
+    provider: Provider,
+    model: Option<String>,
+    effort: Option<String>,
+    preset: Preset,
+}
+
+pub(crate) fn prepare(inner: &Inner, agent: AgentLaunch, home: bool) -> Result<Start, Failure> {
     inner.can_start_turns()?;
-    let message = message.filter(|text| !text.trim().is_empty());
     let (agent, provider, model, effort, preset) = match agent {
+        AgentLaunch::Native {
+            preset: Preset::Home,
+            ..
+        } if !home => {
+            // m2-stage1 S1.
+            return Err(failure(
+                ErrorCode::Invalid,
+                "a workspace thread can't use the Home preset",
+            ));
+        }
         AgentLaunch::Native {
             provider,
             model,
@@ -514,8 +631,45 @@ async fn start_thread(
             fake::PROVIDER,
             None,
             None,
-            Preset::Home,
+            if home { Preset::Home } else { Preset::Normal },
         ),
+    };
+    Ok(Start {
+        agent,
+        provider,
+        model,
+        effort,
+        preset,
+    })
+}
+
+pub(crate) async fn start_thread(
+    inner: &Arc<Inner>,
+    start: Start,
+    message: Option<String>,
+    location: Location,
+    workspace: Option<(Decision, Option<crate::worktrees::Creation>)>,
+) -> Result<Value, Failure> {
+    let (decision, creation) = workspace.map_or((None, None), |(d, c)| (Some(d), c));
+    let Start {
+        agent,
+        provider,
+        model,
+        effort,
+        preset,
+    } = start;
+    let message = message.filter(|text| !text.trim().is_empty());
+    let home = location == Location::Home;
+    let title = message
+        .as_deref()
+        .and_then(title_from)
+        .unwrap_or_else(|| UNTITLED.to_owned());
+    let (title, pending_title) = if home {
+        (title, None)
+    } else {
+        // An empty title is impossible through either Start or Rename.
+        // It identifies an unpublished start across restarts.
+        (String::new(), Some(title))
     };
     let created = inner
         .store
@@ -524,30 +678,32 @@ async fn start_thread(
             model: model.clone(),
             effort: effort.clone(),
             preset,
-            location: Location::Home,
-            title: message
-                .as_deref()
-                .and_then(title_from)
-                .unwrap_or_else(|| UNTITLED.to_owned()),
+            location: location.clone(),
+            title,
         })
         .await
         .map_err(store_failure)?;
     let thread = created.thread_id.clone();
-    inner.thread_added(created).await;
+    if home {
+        inner.thread_added(created).await;
+    }
     let launch = Launch {
         agent,
         provider,
         model,
         effort,
         preset,
+        location,
+        decision,
+        pending_title,
         resume: None,
         message,
     };
-    match inner.launch(&thread, launch).await {
+    match inner.launch_in(&thread, launch, creation).await {
         Ok(summary) => value(&summary),
         Err(error) => {
             // Nothing ever ran in it: it doesn't stay in the list.
-            if inner.store.archive(&thread).await.is_ok() {
+            if home && inner.store.archive(&thread).await.is_ok() {
                 inner.thread_removed(&thread).await;
             }
             Err(error)
@@ -555,7 +711,65 @@ async fn start_thread(
     }
 }
 
-async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, Failure> {
+/// A workspace thread is stored before it can start, and isn't there for
+/// anybody until it does (`Launch::pending_title`).
+pub(crate) async fn list_threads(inner: &Inner) -> Result<Vec<ThreadSummary>, Failure> {
+    let mut threads = inner.store.threads().await.map_err(store_failure)?;
+    let hub = inner.hub();
+    threads.retain(|thread| {
+        thread.location == Location::Home
+            || (!crate::sessions::pending_start(thread) && hub.thread(&thread.thread_id).is_some())
+    });
+    Ok(threads)
+}
+
+pub(crate) async fn archive_thread(
+    inner: &Arc<Inner>,
+    thread: &ThreadId,
+) -> Result<Value, Failure> {
+    inner.listed(thread)?;
+    // Its session, if any, ends on its own time; the thread leaves the list
+    // now.
+    let stopped = inner.session_of(thread, None).ok();
+    if let Some(live) = &stopped {
+        let _ = inner.store.signal(thread, Signal::Stopped).await;
+        live.stop();
+    }
+    inner.store.archive(thread).await.map_err(store_failure)?;
+    inner.thread_removed(thread).await;
+    // A resume that took its place meanwhile, before the thread left the
+    // list. One that comes later sees that it did (`launch`).
+    if let Ok(live) = inner.session_of(thread, None)
+        && stopped.is_none_or(|stopped| !Arc::ptr_eq(&stopped, &live))
+    {
+        live.stop();
+    }
+    Ok(Value::Null)
+}
+
+pub(crate) async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, Failure> {
+    if inner.listed(thread)?.location == Location::Home {
+        // The slow-command waiter can be dropped on disconnect. Home
+        // already ran to completion in the reader, including its writes.
+        let (inner, thread) = (inner.clone(), thread.clone());
+        return tokio::spawn(async move { resume(&inner, &thread, None).await })
+            .await
+            .map_err(crate::workspaces::internal)?;
+    }
+    // S14: a workspace thread's command answers within its deadline, however
+    // long the session before takes to end.
+    let thread = thread.clone();
+    run_decided(inner, move |inner, decision| async move {
+        resume(&inner, &thread, Some(decision)).await
+    })
+    .await
+}
+
+async fn resume(
+    inner: &Arc<Inner>,
+    thread: &ThreadId,
+    decision: Option<Decision>,
+) -> Result<Value, Failure> {
     let summary = inner.listed(thread)?;
     inner.can_start_turns()?;
     let resume = inner
@@ -593,7 +807,7 @@ async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, F
         })?;
     // Wait for any already-ending session on this thread to complete its final
     // teardown before checking/closing open items or launching the next one.
-    inner.wait_if_ending(thread).await?;
+    inner.wait_if_ending(thread, decision.as_ref()).await?;
     // The incarnation before is closed first. It is, unless storing its
     // closing events failed when its session ended: that is tried again
     // here, and the thread isn't resumed until it succeeds, or the open
@@ -616,6 +830,9 @@ async fn resume_thread(inner: &Arc<Inner>, thread: &ThreadId) -> Result<Value, F
         model: stored.model,
         effort: stored.effort,
         preset: stored.preset,
+        location: stored.location,
+        decision,
+        pending_title: None,
         resume: Some(resume),
         message: None,
     };
@@ -709,8 +926,10 @@ async fn probe(inner: &Arc<Inner>, preset: Preset) -> Result<Value, Failure> {
 }
 
 async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Failure> {
-    if let RuleScope::Workspace { workspace_id } = &draft.scope {
-        let workspaces = inner.store.workspaces().workspaces().await;
+    let _edit = if let RuleScope::Workspace { workspace_id } = &draft.scope {
+        let until = std::time::Instant::now() + COMMAND_DEADLINE;
+        let edit = inner.ws.edit_until(inner, until).await?;
+        let workspaces = inner.ws.store.workspaces().await;
         if !workspaces
             .map_err(store_failure)?
             .iter()
@@ -721,7 +940,10 @@ async fn create_rule(inner: &Arc<Inner>, draft: RuleDraft) -> Result<Value, Fail
                 "the rule's workspace doesn't exist",
             ));
         }
-    }
+        Some(edit)
+    } else {
+        None
+    };
     if let RuleScope::Thread { thread_id } = &draft.scope
         && thread_id.0.is_empty()
     {
@@ -999,7 +1221,6 @@ async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atrium_protocol::agent::Provider;
     use atrium_protocol::thread::ThreadState;
     use atrium_protocol::workspace::{WorkspaceId, WorktreeId};
 
@@ -1052,6 +1273,76 @@ mod tests {
             get(RememberScope::Workspace, &thread),
             Ok(RuleScope::Workspace { workspace_id: ws })
         );
+    }
+
+    /// An export that was started is finished before the process ends, though
+    /// its connection is gone: dropping the runtime waits for it.
+    #[test]
+    fn shutdown_drains_export() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("thread.jsonl");
+        let shown = path.display().to_string();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let isolated = crate::checks::tests::isolated("commands::tests::shutdown_drains_export");
+        if !runtime.block_on(isolated) {
+            return;
+        }
+        let held = runtime.block_on(async move {
+            let bench = crate::checks::tests::Bench::new("").await;
+            let inner = bench.inner().clone();
+            let new = NewThread {
+                provider: Provider::Claude,
+                model: None,
+                effort: None,
+                preset: Preset::Home,
+                location: Location::Home,
+                title: "kept".into(),
+            };
+            let thread = inner.store.create_thread(new).await.unwrap().thread_id;
+            let incarnation = inner.store.begin_incarnation(&thread).await.unwrap();
+            let ended = atrium_protocol::agent::AgentEventEnvelope {
+                incarnation,
+                seq: 0,
+                at_ms: 1,
+                event: atrium_protocol::agent::AgentEvent::SessionEnded {
+                    exit_code: Some(0),
+                    reason: Some("the last line".into()),
+                },
+            };
+            let stored = inner.store.append(&thread, incarnation, vec![ended]);
+            stored.await.unwrap();
+            // The store has read: a runtime that ends starts no other read,
+            // and a longer export then takes its file back, as it always did.
+            let held = bench.gates.after("events_after");
+            let exported =
+                tokio::spawn(
+                    async move { export(&inner, thread, ExportFormat::Jsonl, shown).await },
+                );
+            held.reached().await;
+            bench.daemon.stop(true);
+            // What the end of its connection does to it.
+            exported.abort();
+            assert!(exported.await.unwrap_err().is_cancelled());
+            bench.daemon.stopped().await;
+            held
+        });
+        // As at the end of `main`. If it doesn't wait, it ends before the
+        // export may go on.
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            ended.send(()).unwrap();
+        });
+        let early = end.recv_timeout(Duration::from_millis(200));
+        drop(held);
+        assert!(early.is_err(), "the export was still under way");
+        end.recv_timeout(PROBE_PATIENCE).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("the last line"), "{written}");
     }
 
     #[test]
