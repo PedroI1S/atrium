@@ -303,8 +303,8 @@ fn an_unknown_variable_that_may_be_the_command_asks() {
             "env -S '-S${X} make'",
             r#"env -S '-S "A=${X} make"'"#,
             "env -S 'nohup ${X} id'",
-            // the variable may be an option that takes `make`
-            "env -S 'timeout ${T} make 5 sudo id'",
+            // the variable may be an option that takes `kill`
+            "env -S 'timeout ${T} kill 5 sudo id'",
             "SHELL=sudo env -S '${SHELL} id'",
             r#"export HO""ME='-Ssudo id '; env -S '${HOME}/x'"#,
             // (also ordinary lines: named in the handoff)
@@ -444,12 +444,13 @@ fn a_known_folder_is_known_only_where_a_path_starts() {
         (r"export $'H\x4fME'=sudo; env -S '${HOME}/x id'", ASK),
         ("A=HO; export ${A}ME='-Sx '; env -S '${HOME}/x'", ASK),
         ("export HO{ME,}=x; env -S '${HOME}/x'", ASK),
-        ("env -u $N env -S '${HOME}/x'", ASK),
+        ("read $N; env -S '${HOME}/x'", ASK),
     ]);
     full_access_allows([
         "env -S '${HOME}/bin/tool README_HOME.md'",
         "env -S '${HOME}/bin/tool ${OLDPWD}'",
         "PWD=/x env -S '${HOME}/bin/tool x'",
+        "env -S '-u ${NAME} ${HOME}/bin/tool x'",
         "export A=$B; env -S '${HOME}/bin/tool --x=$C'",
     ]);
 }
@@ -468,14 +469,18 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
             PRIV,
         ),
         ("env -S 'timeout ${T} 5 ${CMD}'", ASK),
-        ("env -S 'timeout ${T} make 5 g${X}it push -f'", ASK),
+        // (`-s` in the variable takes the signal's name)
+        ("env -S 'timeout ${T} kill 5 g${X}it push -f'", ASK),
     ]);
     // without its number the wrapper stops, so nothing moves
     full_access_allows([
         "env -S 'timeout ${T} make'",
         "env -S 'timeout ${T} ./run.sh'",
         "env -S 'timeout ${T} git status'",
+        "env -S 'timeout ${T} git commit -m ${MSG}'",
+        "env -S 'timeout ${T} ${HOME}/bin/tool x'",
         "env -S 'timeout ${T} node ${X}'",
+        "env -S 'timeout ${T} 5 make ${X}'",
         "env -S 'nice -n ${N} git status'",
     ]);
 }

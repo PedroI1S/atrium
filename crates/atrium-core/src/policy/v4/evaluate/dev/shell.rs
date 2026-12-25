@@ -3529,7 +3529,8 @@ const FOLDERS: [&str; 2] = ["HOME", "PWD"];
 /// Which of [`FOLDERS`] keep their value in `line`, quotes and backslashes
 /// aside. One does not when its name stands there other than as `$NAME` or
 /// `${NAME}`. None does when a command that gives a variable a value builds
-/// its name (`export ${A}ME=…`, `read $N`).
+/// its name (`export ${A}ME=…`, `read $N`). `env -u $N` only takes one away:
+/// `${HOME}/bin/x` then runs `/bin/x`, a program of the same name.
 fn known_folders(line: &str, m: &mut ComputeBudget) -> Folders {
     const NONE: Folders = [false; 2];
     if spent(m, line.len().saturating_mul(8)) || spent_alloc(m, line.len().saturating_mul(3)) {
@@ -3546,10 +3547,7 @@ fn known_folders(line: &str, m: &mut ComputeBudget) -> Folders {
             let sets = match w.split_once('=') {
                 // (`https://$H/?a=b` names no variable)
                 Some((name, _)) => built(name) && !name.contains('/'),
-                None => {
-                    (names || matches!(last, "-v" | "-u" | "--unset") || w.starts_with("-u"))
-                        && built(w)
-                }
+                None => (names || last == "-v") && built(w),
             };
             if sets {
                 return NONE;
@@ -3971,24 +3969,20 @@ fn read_env_argv(
         .filter(|&k| out[k].starts_with(VAR) || (is_option(&out[k]) && !out[k].contains('=')));
     if let Some(first) = moves.next() {
         // A wrapper's number, and what follows is none: without the variable
-        // the wrapper stops at it (`timeout ${T} make`, `nice -n ${N} make`)
-        let number = |w: Option<&String>| {
-            w.is_some_and(|w| {
-                let w = w.trim_start_matches([' ', '\t', '+']).to_ascii_lowercase();
-                w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | '$'))
-                    || w.starts_with("inf")
-                    || w.starts_with("nan")
-            })
-        };
+        // the wrapper stops at it (`timeout ${T} make`, `nice -n ${N} make`).
+        // `timeout ${T} KILL 5 x` runs `x` when the variable is `-s`.
+        let number = |k: usize| out.get(k).is_some_and(|w| may_be_number(w));
         let fixed = moves.next().is_none()
             && numbers.contains(&first)
-            && !number(words.get(first + 1))
-            && !number(words.get(first + 2));
+            && !number(first + 1)
+            && !(number(first + 2) && out.get(first + 1).is_some_and(|w| names_a_signal(w)));
         if !fixed {
             // a number is no program: the words have moved, and the variable
             // behind it is the command
-            opaque |= number(words.get(command))
-                && out[command..].iter().any(|w| unknown_command_asks(w));
+            opaque |= number(command)
+                && out
+                    .get(command + 1)
+                    .is_some_and(|w| unknown_command_asks(w));
             let mut entry = vec!["env".to_string()];
             for (k, w) in words.iter().enumerate().skip(from) {
                 if k < command && out[k].contains(VARS) {
@@ -4013,6 +4007,35 @@ fn read_env_argv(
         note_left_out(left_out, vec!["env".into(), "${}".into()], piped, m);
     }
     Some(words)
+}
+
+/// Whether a wrapper may take `w` for its number (`timeout 5s x`, `nice -n
+/// 5 x`), or for an option that comes before it.
+fn may_be_number(w: &str) -> bool {
+    let w = w.trim_start_matches([' ', '\t', '+']);
+    let starts = |name: &str| w.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(name));
+    w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | VAR | VAR_AGAIN))
+        || starts("inf")
+        || starts("nan")
+}
+
+/// Whether `timeout -s` takes `w` (in any case, with or without `SIG`).
+fn names_a_signal(w: &str) -> bool {
+    const SIGNALS: [&str; 38] = [
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV",
+        "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CLD", "CONT", "STOP", "TSTP", "TTIN",
+        "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "POLL", "PWR", "SYS",
+        "EMT", "INFO", "EXIT", "LOST",
+    ];
+    let name = match w.get(..3) {
+        Some(sig) if sig.eq_ignore_ascii_case("SIG") => &w[3..],
+        _ => w,
+    };
+    // (`RTMIN+1`)
+    let real_time = name
+        .get(..5)
+        .is_some_and(|n| ["RTMIN", "RTMAX"].iter().any(|r| n.eq_ignore_ascii_case(r)));
+    real_time || w.contains(VARS) || SIGNALS.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
 /// Moves the options and operands of the wrapper `b` from `todo` to `out`,
