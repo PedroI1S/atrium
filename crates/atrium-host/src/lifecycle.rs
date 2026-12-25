@@ -1514,34 +1514,70 @@ mod unit_tests {
         path
     }
 
-    /// `run_unit_paths_command`, retried while a script just written is
-    /// "text file busy" (another test thread forked holding its write fd).
-    fn run_retry(
-        program: &OsStr,
-        args: &[&str],
-        timeout: std::time::Duration,
-    ) -> std::io::Result<Vec<u8>> {
-        for _ in 0..50 {
-            match run_unit_paths_command(program, args, timeout) {
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+    /// How long a test waits for what a busy machine may take long to do.
+    /// The scripts' `sleep 300` outlasts it, so a process that is gone by
+    /// then was killed, and a call that has returned didn't wait for it.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// `run`, again while a script just written is "text file busy" (another
+    /// test thread forked holding its write fd).
+    fn retry_busy(mut run: impl FnMut() -> std::io::Result<Vec<u8>>) -> std::io::Result<Vec<u8>> {
+        let started = std::time::Instant::now();
+        loop {
+            match run() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && started.elapsed() < PATIENCE =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 other => return other,
             }
         }
-        run_unit_paths_command(program, args, timeout)
     }
 
-    fn gone(pid: &str) -> bool {
-        // A killed child may linger as a zombie of another parent for a
-        // moment; poll briefly.
-        for _ in 0..50 {
-            if !Path::new("/proc").join(pid.trim()).exists() {
+    fn run_retry(program: &Path, timeout: std::time::Duration) -> std::io::Result<Vec<u8>> {
+        retry_busy(|| run_unit_paths_command(program.as_os_str(), &[], timeout))
+    }
+
+    /// Waits until no process runs as `pid` (a zombie doesn't count: a killed
+    /// descendant may wait for its new parent to reap it).
+    fn gone(pid: u32) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < PATIENCE {
+            if matches!(crate::supervise::identify(pid), Ok(None)) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         false
+    }
+
+    /// The pid a script wrote to `file`, if it got to write the whole line.
+    fn written_pid(file: &Path) -> Option<u32> {
+        let line = std::fs::read_to_string(file).ok()?;
+        line.strip_suffix('\n')?.parse().ok()
+    }
+
+    /// Runs `program`, which never lets the call end by itself, with a short
+    /// timeout: the call must time out, without waiting for the program.
+    /// Returns the pid the program wrote to `pid_file`. On a busy machine it
+    /// may be killed before it gets that far, which shows nothing about what
+    /// it leaves behind, so it then gets twice the time.
+    fn times_out(program: &Path, pid_file: &Path, mut timeout: std::time::Duration) -> u32 {
+        while timeout < PATIENCE {
+            let _ = std::fs::remove_file(pid_file);
+            let started = std::time::Instant::now();
+            let error = run_retry(program, timeout).expect_err("a timeout");
+            let took = started.elapsed();
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+            assert!(took < timeout + PATIENCE, "{took:?} for {timeout:?}");
+            if let Some(pid) = written_pid(pid_file) {
+                return pid;
+            }
+            timeout *= 2;
+        }
+        panic!("{} never wrote its pid", program.display());
     }
 
     /// A command that outlasts the timeout is killed and reported as timed
@@ -1553,16 +1589,10 @@ mod unit_tests {
         let slow = script(
             &dir,
             "slow.sh",
-            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+            &format!("echo $$ > '{}'\nexec sleep 300", pid_file.display()),
         );
-        let started = std::time::Instant::now();
-        let result = run_retry(slow.as_os_str(), &[], std::time::Duration::from_millis(300));
-        let took = started.elapsed();
-        let error = result.expect_err("a timeout");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        assert!(gone(&pid), "the child {pid} is still running");
+        let pid = times_out(&slow, &pid_file, std::time::Duration::from_millis(300));
+        assert!(gone(pid), "the child {pid} is still running");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1573,23 +1603,21 @@ mod unit_tests {
     fn a_descendant_holding_stdout_does_not_hold_the_query_up() {
         let dir = temp_dir("descendant");
         let pid_file = dir.join("pid");
+        // The descendant reads the end of `gate` once the parent, its only
+        // writer, has exited, and writes its pid after that. So a pid in the
+        // file says that the parent was gone while stdout was still held.
         let parent = script(
             &dir,
             "parent.sh",
-            &format!("sleep 30 &\necho $! > '{}'\nexit 0", pid_file.display()),
+            &format!(
+                "cd '{}' || exit 9\nrm -f gate\nmkfifo gate || exit 9\n\
+                 sh -c 'read x < gate; echo $$ > pid; exec sleep 300' &\n\
+                 exec 3> gate\nexit 0",
+                dir.display()
+            ),
         );
-        let started = std::time::Instant::now();
-        let result = run_retry(
-            parent.as_os_str(),
-            &[],
-            std::time::Duration::from_millis(400),
-        );
-        let took = started.elapsed();
-        let error = result.expect_err("a timeout");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        assert!(gone(&pid), "the descendant {pid} is still running");
+        let pid = times_out(&parent, &pid_file, std::time::Duration::from_millis(400));
+        assert!(gone(pid), "the descendant {pid} is still running");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1604,14 +1632,14 @@ mod unit_tests {
             &dir,
             "parent.sh",
             &format!(
-                "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\necho /a",
+                "sleep 300 >/dev/null 2>&1 &\necho $! > '{}'\necho /a",
                 pid_file.display()
             ),
         );
-        let out = run_retry(parent.as_os_str(), &[], std::time::Duration::from_secs(5)).unwrap();
+        let out = run_retry(&parent, PATIENCE).unwrap();
         assert_eq!(out, b"/a\n");
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        assert!(gone(&pid), "the descendant {pid} is still running");
+        let pid = written_pid(&pid_file).expect("written before the output");
+        assert!(gone(pid), "the descendant {pid} is still running");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1619,16 +1647,25 @@ mod unit_tests {
     /// non-zero or prints too much is an error.
     #[test]
     fn a_unit_paths_command_returns_its_output_or_an_error() {
+        use std::io::ErrorKind;
         let dir = temp_dir("output");
-        let timeout = std::time::Duration::from_secs(5);
         let ok = script(&dir, "ok.sh", "echo /a /b");
-        assert_eq!(run_retry(ok.as_os_str(), &[], timeout).unwrap(), b"/a /b\n");
+        assert_eq!(run_retry(&ok, PATIENCE).unwrap(), b"/a /b\n");
         let bad = script(&dir, "bad.sh", "echo /a\nexit 3");
-        assert!(run_retry(bad.as_os_str(), &[], timeout).is_err());
-        let big = script(&dir, "big.sh", "yes /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        let started = std::time::Instant::now();
-        assert!(run_retry(big.as_os_str(), &[], timeout).is_err());
-        assert!(started.elapsed() < timeout);
+        let error = run_retry(&bad, PATIENCE).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotConnected, "{error}");
+        // Over the limit, and then neither more output nor an end: the call
+        // stops at the limit, or it would time out.
+        let big = script(
+            &dir,
+            "big.sh",
+            &format!(
+                "head -c {} /dev/zero\nexec sleep 300",
+                2 * UNIT_PATHS_MAX_OUTPUT
+            ),
+        );
+        let error = run_retry(&big, PATIENCE).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Other, "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1643,7 +1680,7 @@ mod unit_tests {
         use std::io::ErrorKind;
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout = PATIENCE;
         let root = temp_dir("endpoint");
         // No runtime folder: no manager, whatever is passed.
         let absent = query_user_manager(&root, uid, None, timeout).unwrap_err();
@@ -1775,10 +1812,18 @@ mod unit_tests {
     /// An empty answer (no manager) is an error, so the daemon logs it.
     #[test]
     fn an_empty_manager_answer_is_an_error() {
+        use std::os::unix::fs::MetadataExt;
         let dir = temp_dir("empty");
         let quiet = script(&dir, "quiet.sh", "echo");
-        let out = run_retry(quiet.as_os_str(), &[], std::time::Duration::from_secs(5)).unwrap();
+        let out = run_retry(&quiet, PATIENCE).unwrap();
         assert!(out.iter().all(u8::is_ascii_whitespace));
+        // The same answer from a manager that is there.
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        std::fs::create_dir_all(dir.join(uid.to_string()).join("systemd")).unwrap();
+        assert!(user_manager_present(&dir, uid));
+        let error = retry_busy(|| query_user_manager(&dir, uid, Some(&quiet), PATIENCE))
+            .expect_err("nothing was reported");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
