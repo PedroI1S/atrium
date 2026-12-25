@@ -1705,14 +1705,7 @@ mod unit_tests {
             "systemctl",
             "echo \"[$XDG_RUNTIME_DIR][$DBUS_SESSION_BUS_ADDRESS][$LANG][$HOME][$USER]\"",
         );
-        let output = loop {
-            match query_user_manager(&root, uid, Some(&fake), timeout) {
-                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                other => break other.unwrap(),
-            }
-        };
+        let output = retry_busy(|| query_user_manager(&root, uid, Some(&fake), timeout)).unwrap();
         let runtime = root.join(uid.to_string());
         assert_eq!(
             String::from_utf8_lossy(&output).trim(),
@@ -1720,17 +1713,11 @@ mod unit_tests {
         );
         // Present, the command fails: a failure, not "no manager".
         let bad = script(&root, "bad", "exit 1");
-        let failed = loop {
-            match query_user_manager(&root, uid, Some(&bad), timeout) {
-                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                other => break other.unwrap_err(),
-            }
-        };
+        let failed =
+            retry_busy(|| query_user_manager(&root, uid, Some(&bad), timeout)).unwrap_err();
         assert!(!matches!(
             failed.kind(),
-            ErrorKind::NotFound | ErrorKind::NotConnected
+            ErrorKind::NotFound | ErrorKind::NotConnected | ErrorKind::ExecutableFileBusy
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
