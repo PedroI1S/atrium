@@ -62,7 +62,14 @@ Some lines go from Allow (or Ask) to **hard deny in every preset, Full Access in
 3. `i28_context_spellings_keep_their_verdicts` passes on `dev` too. Not applied: if `flag_long` accepts unique prefixes, the `--contex` and `--cont` lines should become Allow; if `--context` is unknown, `grep --context 3 foo README.md` should ask in Home and with an Any rule.
 
 ## What was run
-On macOS, by the writer: the three `i28_*` tests (pass), `cargo fmt --all` and `cargo check --locked --tests -p atrium-core` (clean). **Not run after this round's change: the rest of the suite, clippy, Linux.**
+On macOS, by the writer: the three `i28_*` tests (pass), `cargo fmt --all` and `cargo check --locked --tests -p atrium-core` (clean).
+
+By the coordinator, on macOS, at `c2b177b4`: all of `atrium-core` (1,010 passed, 0 failed, 1 ignored), fmt and clippy, all clean. The defects above that say "Not applied" were then applied, each alone, and caught:
+- round 1's reading, and `C` removed from `GREP_VAL_S`: the first test;
+- `context` removed from `GREP_FLAGS` (its long name changed, `-C` kept): all three tests;
+- unique prefixes accepted in `flag_long`: the first and the third.
+
+Linux: CI only.
 
 ```
 env CARGO_TARGET_DIR=/Users/pedro/.t-28 cargo test --locked -p atrium-core --test m1_gate_r3_tools i28_
