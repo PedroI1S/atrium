@@ -1271,6 +1271,233 @@ fn classify_search(
     Ok(())
 }
 
+/// What a search may do in a reading that [`classify_search`] doesn't take
+/// for sure, because an option in it is unknown (or, for the `grep` family,
+/// stands after an operand). P2 checks it beside the unit's own effects, for
+/// hard denies only, so it never replaces or narrows them (issue 122).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchDoubt {
+    /// The filters the effects leave out. Each is checked alone: any of them
+    /// may be the unknown option's value, and so may the word before it.
+    pub(crate) filters: Vec<SearchFilter>,
+    /// The search reads trees in some reading (`grep -kr`).
+    pub(crate) recursive: bool,
+    /// The links followed in some reading (`rg -kL`).
+    pub(crate) links: LinkPolicy,
+    /// In some reading no word is a tree, so the cwd is the one searched
+    /// (`rg --unknown x -g '*.rs' foo`: `x` is a value, `foo` the pattern).
+    pub(crate) may_name_no_tree: bool,
+}
+
+/// Whether a word is the value of the option before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsValue {
+    No,
+    Yes,
+    /// The option before it is unknown, or may be an unknown one's value.
+    Maybe,
+}
+
+/// Reads a search again when `effects` hold a doubt about its words:
+/// `None` when every option is known and in its place, or for another tool.
+///
+/// It is one pass over the words, linear in the line, that covers every
+/// reading at once: an unknown option takes no value, the rest of its word,
+/// or the next word. So a word after one is read both as a value and on its
+/// own, and what any reading does is kept: a filter, recursion, followed
+/// links.
+pub(crate) fn read_search_in_doubt(
+    unit: &CommandUnit,
+    effects: &ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<Option<SearchDoubt>, Exhausted> {
+    // an unknown or misplaced option always leaves a reason
+    let (true, false, Some(name)) = (
+        effects.search_words,
+        effects.unread.is_empty(),
+        effects.tool_name,
+    ) else {
+        return Ok(None);
+    };
+    match lookup_tool_budgeted(name, budget)?.map(|s| s.kind) {
+        Some(ToolRowKind::Search(row)) => search_in_doubt(unit, name, row, budget),
+        // `git grep` always reads trees and has no filter: only its words
+        // are in doubt
+        _ => Ok(
+            trees::git_option_unknown(unit, budget)?.then(|| SearchDoubt {
+                filters: Vec::new(),
+                recursive: effects.reads_recursively,
+                links: effects.links,
+                may_name_no_tree: false,
+            }),
+        ),
+    }
+}
+
+/// [`read_search_in_doubt`] for `rg` and the `grep` family.
+fn search_in_doubt(
+    unit: &CommandUnit,
+    tool_name: &'static str,
+    row: SearchRow,
+    budget: &mut ComputeBudget,
+) -> Result<Option<SearchDoubt>, Exhausted> {
+    let argc = unit.argv.len();
+    let mut recursive = matches!(row.recursive, SearchRecursion::Always);
+    let mut links = row.links;
+    let mut fold_case = false;
+    // a case toggle in doubt: the filters are matched both ways, since a
+    // class like `[!k]` matches less when it ignores the case
+    let mut case_in_doubt = false;
+    // an option was unknown, or stood after an operand
+    let mut doubt = false;
+    // a reading is left in which no word gave the pattern yet
+    let mut no_pattern_yet = true;
+    let mut names_tree = false;
+    let mut operand_seen = false;
+    let mut options_ended = false;
+    let mut is_value = IsValue::No;
+    // each filter's pattern: the word and where it starts in it, and
+    // whether it was read in doubt
+    let mut found: Vec<(tools::FilterSpec, usize, usize, bool)> = Vec::new();
+
+    for i in 1..argc {
+        let was_value = std::mem::replace(&mut is_value, IsValue::No);
+        if was_value == IsValue::Yes {
+            continue;
+        }
+        let bytes = unit.argv[i].literal_bytes();
+        budget.charge(bytes.len() as u64 + 1)?;
+        if options_ended || !bytes.starts_with(b"-") || bytes == b"-" {
+            operand_seen = true;
+            if no_pattern_yet {
+                no_pattern_yet = was_value == IsValue::Maybe;
+            } else if was_value == IsValue::No {
+                names_tree = true;
+            }
+            continue;
+        }
+        // `classify_search`'s late flag, read here as GNU does
+        doubt |= operand_seen && tool_name != "rg";
+        if bytes == b"--" {
+            options_ended = !doubt;
+            continue;
+        }
+        let Some(tok) = word_as_str_budgeted(&unit.argv[i], budget)? else {
+            doubt = true;
+            is_value = IsValue::Maybe;
+            continue;
+        };
+        // the known options of this word, one after the other: a long one,
+        // or each letter of a cluster up to one that takes a value
+        let long = tok.strip_prefix("--");
+        let mut letters = if long.is_some() { "" } else { &tok[1..] }.char_indices();
+        loop {
+            let (flag, value_at) = if let Some(rest) = long {
+                let eq = rest.find('=');
+                let flag =
+                    flag_long_budgeted(row.flags, &rest[..eq.unwrap_or(rest.len())], budget)?;
+                (flag, eq.map_or(tok.len(), |eq| 2 + eq + 1))
+            } else if let Some((at, letter)) = letters.next() {
+                let flag = flag_short_budgeted(row.flags, letter, budget)?;
+                (flag, 1 + at + letter.len_utf8())
+            } else {
+                break;
+            };
+            let attached = long.map_or(value_at < tok.len(), |l| l.contains('='));
+            let Some(flag) = flag else {
+                doubt = true;
+                if !attached {
+                    is_value = IsValue::Maybe;
+                }
+                if long.is_some() {
+                    break;
+                }
+                // the letters after it may be its value, or options
+                continue;
+            };
+            let eff = flag.effects();
+            recursive = toggle_after(eff.recursive, recursive, doubt);
+            links.at_root = toggle_after(eff.follows_links_at_root, links.at_root, doubt);
+            links.below_root = toggle_after(eff.follows_links_below_root, links.below_root, doubt);
+            fold_case = toggle_after(eff.filter_case_insensitive, fold_case, doubt);
+            case_in_doubt |= doubt && eff.filter_case_insensitive != tools::FlagToggle::Unchanged;
+            if eff.provides_pattern {
+                no_pattern_yet &= was_value == IsValue::Maybe;
+            }
+            if let FlagKind::Value(_) = flag.kind {
+                let value = if attached {
+                    Some((i, value_at))
+                } else if i + 1 < argc {
+                    is_value = if doubt { IsValue::Maybe } else { IsValue::Yes };
+                    Some((i + 1, 0))
+                } else {
+                    doubt = true;
+                    None
+                };
+                if let (Some(spec), Some((word, from))) = (eff.filter, value) {
+                    vec_push_budgeted(&mut found, (spec, word, from, doubt), budget)?;
+                }
+                break;
+            }
+            if long.is_some() {
+                // a value on an option that takes none
+                doubt |= attached && flag.kind == FlagKind::Bool;
+                break;
+            }
+        }
+    }
+    if !doubt {
+        return Ok(None);
+    }
+
+    // the plain names first: they cost less to check than a pattern, so one
+    // that selects a whole tree can't spend the budget before them
+    let (mut plain, mut wide) = (Vec::new(), Vec::new());
+    for filter in found {
+        // one read before the doubt is among the effects, as it was read
+        if !filter.3 && !case_in_doubt {
+            continue;
+        }
+        let pattern = &unit.argv[filter.1].literal_bytes()[filter.2..];
+        budget.charge(pattern.len() as u64 + 1)?;
+        let list = if pattern.iter().any(|b| b"*?[{!\\".contains(b)) {
+            &mut wide
+        } else {
+            &mut plain
+        };
+        vec_push_budgeted(list, filter, budget)?;
+    }
+    let mut filters: Vec<SearchFilter> = Vec::new();
+    for (spec, word, from, _) in plain.into_iter().chain(wide) {
+        let cases: &[bool] = match spec.case {
+            FilterCase::AlwaysSensitive => &[false],
+            FilterCase::AlwaysInsensitive => &[true],
+            FilterCase::FollowGlobalToggle if case_in_doubt => &[false, true],
+            FilterCase::FollowGlobalToggle if fold_case => &[true],
+            FilterCase::FollowGlobalToggle => &[false],
+        };
+        for &case_insensitive in cases {
+            let pattern = slice_word_budgeted(&unit.argv[word], from, budget)?;
+            vec_push_budgeted(
+                &mut filters,
+                SearchFilter {
+                    dialect: spec.dialect,
+                    pattern,
+                    case_insensitive,
+                    argv_index: Some(word),
+                },
+                budget,
+            )?;
+        }
+    }
+    Ok(Some(SearchDoubt {
+        filters,
+        recursive,
+        links,
+        may_name_no_tree: !names_tree,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Kind 3b: NestedShell (`sh`, `bash`, `dash`; §4, §6)
 // ---------------------------------------------------------------------------

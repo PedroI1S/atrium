@@ -376,6 +376,72 @@ fn check_tree_root_steps(
     Ok(result)
 }
 
+/// Checks each of `filters` alone on `root`, beside the checks of the tree
+/// itself: the filters of a search in doubt, any of which may be no filter,
+/// so none narrows the tree and several are not Unread (issue 122). Nothing
+/// is checked when `root` is no folder: a filter narrows a walk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_filters_alone(
+    root: &Target,
+    filters: &[SearchFilter],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    let TargetResolution::Resolved { canonical, .. } = &root.resolution else {
+        return Ok(());
+    };
+    match resolver.stat(canonical, caps, budget) {
+        Ok(md) if md.file_type != FileType::Dir => return Ok(()),
+        Err(ResolveError::NotFound | ResolveError::Io(FsIoError::NotADirectory)) => return Ok(()),
+        Err(ResolveError::Exhausted(e)) => return Err(e),
+        // a folder that can't be read still has its probe names
+        Ok(_) | Err(_) => {}
+    }
+    let shared = SharedSensitive::for_protected_budgeted(protected, budget)?;
+    budget.charge(canonical.len() as u64 + 1)?;
+    budget.charge_alloc(canonical.len() + 1)?;
+    let folded = fold_path_listed(canonical, protected.folds, budget)?;
+    let spellings = other_spellings(
+        root.written.as_deref(),
+        canonical,
+        &folded,
+        protected,
+        resolver,
+        caps,
+        budget,
+        aliases,
+    )?;
+    let part = filter_part_id(&root.origin);
+    // the caller keeps hard denies only: neither counts here
+    let (mut linked, mut targets) = (false, Vec::new());
+    for filter in filters {
+        check_filter_on_root(
+            canonical,
+            &folded,
+            root.written.as_deref(),
+            &spellings,
+            filter,
+            true,
+            &part,
+            protected,
+            &shared,
+            resolver,
+            caps,
+            budget,
+            outcomes,
+            &mut linked,
+            aliases,
+            &mut targets,
+        )?;
+        targets.clear();
+    }
+    Ok(())
+}
+
 fn filter_part_id(origin: &TargetOrigin) -> PartId {
     match origin {
         TargetOrigin::Operand { unit, .. } | TargetOrigin::ImplicitCwd { unit: Some(unit) } => {

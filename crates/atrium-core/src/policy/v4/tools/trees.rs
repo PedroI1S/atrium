@@ -643,6 +643,16 @@ fn git_grep(
     Ok(())
 }
 
+/// Whether `git`'s table lacks an option of `unit`, so that [`git_grep`]
+/// read the words after it as paths (issue 122).
+pub(super) fn git_option_unknown(
+    unit: &CommandUnit,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let read = options::read_unit(&unit.argv[..], options::Lists::Git, budget)?;
+    Ok(read.unknown.is_some())
+}
+
 /// D-233: `find`'s closed list of leading options and primaries
 /// (`tools::FIND_PRIMARIES`). A word that starts with `-` (or is `!`, `(`,
 /// `)`, `,`) and is not on it is `Unread(UnknownFlag)`; `-H`, `-L` and
