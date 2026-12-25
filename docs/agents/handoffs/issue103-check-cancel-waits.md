@@ -1,6 +1,6 @@
 # issue103-check-cancel-waits handoff
 
-A cancel or a stop now ends the wait for `confirm` and for both fingerprints, and a run that is paused during its opening fingerprint isn't reported as running. The code compiles (`cargo check`, macOS). **No test has been run**, and none has been tried without its fix.
+A cancel or a stop now ends the wait for `confirm` and for both fingerprints, and a run that is paused during its opening fingerprint isn't reported as running. Verified by the orchestrator on `77ea399d` (macOS): format and clippy clean, all 75 tests of `atrium-checks` pass, `cargo check -p atrium-daemon` is clean, and each new test fails without its fix (see Tests). Linux: only in CI.
 
 ## What changed
 All in `crates/atrium-checks/src/runner.rs`. The public API is the same.
@@ -42,6 +42,8 @@ In `tests/m2s1_checks.rs`. They wait for events; no fixed sleep decides a result
 | `cancel_and_shutdown_run_while_confirm_hangs` | 1 | In `check`, delete the line `_ = token.cancelled() => Err(CheckStatus::Cancelled),` | After about 30 s: "event did not arrive" from the fake, then "run finished" |
 | `cancel_and_shutdown_end_a_hanging_fingerprint` | 2 | Replace the whole `select!` in `Inner::fingerprint` with `self.sink.fingerprint(&req.worktree_id, &req.worktree_path).await.ok()` | The same |
 | `pause_during_the_opening_fingerprint_keeps_the_run_queued` | 3 | In `execute`, delete the block `if permit.pauses != Some(s.pauses) { … }` after the opening fingerprint | At once: "start: reported while paused" |
+
+All three changes were tried and fail as the table says (for the second, only the line `_ = token.cancelled() => None,` was taken out). The second also fails `closing_fingerprint_needs_a_started_check`, the third `pause_before_or_between_checks_asks_again`.
 
 Each test stops at its first failing case. To see the later ones (`shutdown`, the closing fingerprint, `reject`, `hold`, `cancel`), take the earlier ones out of its list. All three should also fail with the old file: `git checkout c241bfef -- crates/atrium-checks/src/runner.rs`, and afterwards `git checkout HEAD -- crates/atrium-checks/src/runner.rs`.
 
