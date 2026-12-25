@@ -50,7 +50,20 @@ In compute units. A call has 16,777,216.
    - The review's example, `tar -cf/dev/sda`, is blocked through P2's reading of the value, which the reserve has too. What the reserve doesn't read is a path in a short-option word, such as `grep -f.npmrc x`. The test covers both.
 3. **Finding 3 (low): fixed.** The test of point 2 now also runs the same units with a raw line that holds them.
 
-**Verdict comparison: written, not run by the writer.** A temporary test (not in the repository) writes the gate's verdicts for a generated corpus in all five presets, and a script compares two trees. Its result belongs here.
+**Verdict comparison (orchestrator, macOS, `e3276bd5` against `dev` at `643f8a4e`).** A temporary test, not in the repository, wrote the real gate's verdicts for 127,224 generated lines in all five presets: every `-S` and `-C` form 0 to 40 times before 57 tails, lines around the end of the budget, repeated commands, and 24,000 random lines.
+
+| Of 636,120 verdicts | |
+|---|---|
+| The same | 634,735 |
+| An exhausted Ask on `dev` that is now the verdict `dev` gives on 256 times the budget | 1,035 |
+| Stricter: an exhausted Ask that is now a Deny | 275 |
+| Different in another way (below) | 75 |
+
+**None became weaker.** The 75 are two cases:
+- **35 (7 random lines): a Deny with a rule's name is now a Deny "too large to check".** The branch reads further before its budget ends and meets a size limit. `dev` says the same of all 7 on 256 times the budget. The same happens to 5 lines that `dev` asked about.
+- **40 (8 lines, `env -S-S…` 40 times before `ls`, `nohup`, `time` or `nice`): Ask (Exhausted) is now Ask (Unread), and Allow under Full Access.** `dev`'s cost doubles with each `-S`, so no budget settles them there. `dev` allows the same lines with 1 to 12 `-S`. On this branch, every length that was tried from 8 to 100 is allowed under Full Access once the budget is large enough. With `sudo id`, `x sudo id`, `rm -rf /` or a private key behind the `-S`s, no length that was tried from 8 to 100 is allowed, on either budget.
+
+On a call's own budget the lengths 20 to 31, and 60 and more, still run out and ask, while 32 to 40 don't: from 32 on, the list of readings is full and the expansion ends early.
 
 ## How it was checked
 This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
@@ -75,9 +88,12 @@ All in `dev/tests.rs`:
 | `i48_ssh_names_beside_patterns_are_still_counted` | passes: guards the verdicts |
 | `i48_a_name_settles_a_pipe_only_when_no_argument_matters` | passes: guards the verdicts |
 
-"Fails" is worked out from the costs measured above, not from running the tests on `dev`. The rows marked round 2 are worked out from the code alone: those two tests, and the new part of point 2's, have not run yet. They also don't compile there as they are: `expand_unknown_env_cmd`, `LexCache`, `raw_hit_outside` and `raw_pipe_to_shell` became `pub(super)`, and the first lost its `rec_depth` argument.
+"Fails" is worked out from the costs measured above, not from running the tests on `dev`. They also don't compile there as they are: `expand_unknown_env_cmd`, `LexCache`, `raw_hit_outside` and `raw_pipe_to_shell` became `pub(super)`, and the first lost its `rec_depth` argument.
 
 The verdict tests hold the old raw-text loops as a reference, and compare every text of four tokens with them.
+
+## Verified (orchestrator, macOS, commit `e3276bd5`)
+Format and clippy are clean. `atrium-core`: 1,002 tests passed, none failed, the new ones of round 2 among them.
 
 ## Verified (macOS, commit `f3b324d3`, before round 2)
 - `cargo fmt --all --check` and `cargo clippy -p atrium-core --all-targets -- -D warnings`: clean.
