@@ -1291,23 +1291,67 @@ pub(crate) struct SearchDoubt {
     pub(crate) may_name_no_tree: bool,
 }
 
-/// Whether a word is the value of the option before it.
+/// The readings of a search's words so far, as a set: bit `n` is there when
+/// some reading left the search in state `n`, a sum of the four flags. An
+/// unknown option splits a reading in two, and equal ones join again, so
+/// there are at most 16.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IsValue {
-    No,
-    Yes,
-    /// The option before it is unknown, or may be an unknown one's value.
-    Maybe,
+struct Readings(u16);
+
+impl Readings {
+    /// A word or an option gave the pattern.
+    const PATTERN: u8 = 1;
+    /// A word named a tree.
+    const TREE: u8 = 2;
+    /// `--` ended the options.
+    const ENDED: u8 = 4;
+    /// The next word is the value of the option before it.
+    const VALUE: u8 = 8;
+
+    const NONE: Self = Self(0);
+    const START: Self = Self(1);
+
+    /// The readings with `flag`, and those without.
+    fn split(self, flag: u8) -> (Self, Self) {
+        let with = (0..16)
+            .filter(|n| n & flag != 0)
+            .fold(0, |bits, n| bits | 1u16 << n);
+        (Self(self.0 & with), Self(self.0 & !with))
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Every reading, moved to the state `to` gives for its own.
+    fn map(self, to: impl Fn(u8) -> u8) -> Self {
+        let there = (0..16u8).filter(|n| self.0 & (1 << n) != 0);
+        Self(there.fold(0, |bits, n| bits | 1 << to(n)))
+    }
+
+    fn with(self, flag: u8) -> Self {
+        self.map(|n| n | flag)
+    }
+
+    /// After a word that is an operand: the pattern, or else a tree.
+    fn after_operand(self) -> Self {
+        self.map(|n| {
+            n | if n & Self::PATTERN == 0 {
+                Self::PATTERN
+            } else {
+                Self::TREE
+            }
+        })
+    }
 }
 
 /// Reads a search again when `effects` hold a doubt about its words:
 /// `None` when every option is known and in its place, or for another tool.
 ///
-/// It is one pass over the words, linear in the line, that covers every
-/// reading at once: an unknown option takes no value, the rest of its word,
-/// or the next word. So a word after one is read both as a value and on its
-/// own, and what any reading does is kept: a filter, recursion, followed
-/// links.
+/// It is one pass over the words, linear in the line, that follows every
+/// reading at once ([`Readings`]): an unknown option takes no value, the
+/// rest of its word, or the next word. What any reading does is kept: a
+/// filter, recursion, followed links.
 pub(crate) fn read_search_in_doubt(
     unit: &CommandUnit,
     effects: &ToolEffects,
@@ -1352,41 +1396,40 @@ fn search_in_doubt(
     let mut case_in_doubt = false;
     // an option was unknown, or stood after an operand
     let mut doubt = false;
-    // a reading is left in which no word gave the pattern yet
-    let mut no_pattern_yet = true;
-    let mut names_tree = false;
     let mut operand_seen = false;
-    let mut options_ended = false;
-    let mut is_value = IsValue::No;
+    let mut readings = Readings::START;
     // each filter's pattern: the word and where it starts in it, and
     // whether it was read in doubt
     let mut found: Vec<(tools::FilterSpec, usize, usize, bool)> = Vec::new();
 
     for i in 1..argc {
-        let was_value = std::mem::replace(&mut is_value, IsValue::No);
-        if was_value == IsValue::Yes {
-            continue;
-        }
         let bytes = unit.argv[i].literal_bytes();
-        budget.charge(bytes.len() as u64 + 1)?;
-        if options_ended || !bytes.starts_with(b"-") || bytes == b"-" {
-            operand_seen = true;
-            if no_pattern_yet {
-                no_pattern_yet = was_value == IsValue::Maybe;
-            } else if was_value == IsValue::No {
-                names_tree = true;
-            }
+        // the word, and a few passes over the 16 readings
+        budget.charge(bytes.len() as u64 + 64)?;
+        let (value, rest) = readings.split(Readings::VALUE);
+        let (ended, open) = rest.split(Readings::ENDED);
+        // `live`: the readings in which this word is an option
+        let (operand, mut live) = if !bytes.starts_with(b"-") || bytes == b"-" {
+            (rest, Readings::NONE)
+        } else {
+            (ended, open)
+        };
+        readings = value
+            .map(|n| n & !Readings::VALUE)
+            .or(operand.after_operand());
+        operand_seen |= operand != Readings::NONE;
+        if live == Readings::NONE {
             continue;
         }
         // `classify_search`'s late flag, read here as GNU does
         doubt |= operand_seen && tool_name != "rg";
         if bytes == b"--" {
-            options_ended = !doubt;
+            readings = readings.or(live.with(Readings::ENDED));
             continue;
         }
         let Some(tok) = word_as_str_budgeted(&unit.argv[i], budget)? else {
             doubt = true;
-            is_value = IsValue::Maybe;
+            readings = readings.or(live).or(live.with(Readings::VALUE));
             continue;
         };
         // the known options of this word, one after the other: a long one,
@@ -1408,13 +1451,15 @@ fn search_in_doubt(
             let attached = long.map_or(value_at < tok.len(), |l| l.contains('='));
             let Some(flag) = flag else {
                 doubt = true;
+                // no value, or the rest of the word
+                readings = readings.or(live);
                 if !attached {
-                    is_value = IsValue::Maybe;
+                    readings = readings.or(live.with(Readings::VALUE));
                 }
                 if long.is_some() {
                     break;
                 }
-                // the letters after it may be its value, or options
+                // the letters after it may be options too
                 continue;
             };
             let eff = flag.effects();
@@ -1424,13 +1469,13 @@ fn search_in_doubt(
             fold_case = toggle_after(eff.filter_case_insensitive, fold_case, doubt);
             case_in_doubt |= doubt && eff.filter_case_insensitive != tools::FlagToggle::Unchanged;
             if eff.provides_pattern {
-                no_pattern_yet &= was_value == IsValue::Maybe;
+                live = live.with(Readings::PATTERN);
             }
             if let FlagKind::Value(_) = flag.kind {
                 let value = if attached {
                     Some((i, value_at))
                 } else if i + 1 < argc {
-                    is_value = if doubt { IsValue::Maybe } else { IsValue::Yes };
+                    live = live.with(Readings::VALUE);
                     Some((i + 1, 0))
                 } else {
                     doubt = true;
@@ -1447,6 +1492,8 @@ fn search_in_doubt(
                 break;
             }
         }
+        // an unknown long option or last letter is in already
+        readings = readings.or(live);
     }
     if !doubt {
         return Ok(None);
@@ -1490,7 +1537,7 @@ fn search_in_doubt(
         filters: [names, patterns],
         recursive,
         links,
-        may_name_no_tree: !names_tree,
+        may_name_no_tree: readings.split(Readings::TREE).1 != Readings::NONE,
     }))
 }
 

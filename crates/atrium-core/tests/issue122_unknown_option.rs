@@ -403,6 +403,15 @@ fn an_ordinary_search_keeps_its_verdict() {
             ("UUUA", "grep --some-new-flag -r foo ~"),
             ("UUUA", "grep -r --some-new-flag --include='*.rs' foo ."),
             ("UUUA", "grep --some-new-flag foo README.md"),
+            // the filter's file is in the project, but every reading of the
+            // line searches `src` or `empty` only
+            ("UUUA", "rg --some-new-flag -e foo -g klink src"),
+            (
+                "UUUA",
+                "grep -r --some-new-flag -e foo --include=klink empty",
+            ),
+            // after `--` it is a file's name
+            ("UUUA", "rg --some-new-flag=x foo . -- -gklink"),
             ("UUUA", "git grep --some-new-flag foo"),
             ("UUUA", "git grep --some-new-flag foo -- '*.rs'"),
         ],
