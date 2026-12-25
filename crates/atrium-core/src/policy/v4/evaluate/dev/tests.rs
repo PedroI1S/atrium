@@ -3,8 +3,10 @@
 //! the pass as a whole.
 
 use atrium_protocol::agent::ToolKind;
+use atrium_protocol::policy::Preset;
 
 use super::*;
+use crate::PolicyVerdict;
 use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet, UnitOrigin};
 
 /// The exact model's facts for the unit of the top-level `line` whose first
@@ -1648,39 +1650,33 @@ fn i48_the_list_of_p1s_units_is_charged_as_it_grows() {
     assert!(covered < fourth, "a covered unit was checked again");
 }
 
-/// Issue 48 (review round 1): the empty reading of a wrapper with no command
-/// (`nohup`, `exec`) takes none of the `MAX_UNKNOWN_EMIT` places and isn't
-/// noted as left out, as before. The line then asks everywhere from the first
-/// reading that is left out, not one sooner.
-#[test]
-fn i48_an_empty_reading_takes_no_place_at_the_limit() {
-    use crate::{PolicyEngine as _, PolicyInput, PolicyVerdict};
-    use atrium_protocol::agent::Provider;
-    use atrium_protocol::policy::{Preset, ToolSubject};
+/// The whole policy's verdict on `line`, on a virtual home, in every preset.
+fn i48_verdicts(line: &str) -> Vec<(Preset, PolicyVerdict)> {
+    use crate::PolicyEngine as _;
+    use atrium_protocol::policy::ToolSubject;
     use std::path::Path;
 
-    let (home, cwd) = (Path::new("/h/u"), Path::new("/h/u/proj"));
+    let check = atrium_agents::ToolCheck {
+        call_id: None,
+        kind: ToolKind::Execute,
+        name: "Bash".into(),
+        title: None,
+        input: serde_json::json!({ "command": line }),
+        subject: ToolSubject::Command {
+            line: line.into(),
+            cwd: None,
+        },
+        turn: 1,
+    };
     let thread = atrium_protocol::thread::ThreadId("t1".into());
-    let verdict = |line: &str, preset: Preset| {
-        let check = atrium_agents::ToolCheck {
-            call_id: None,
-            kind: ToolKind::Execute,
-            name: "Bash".into(),
-            title: None,
-            input: serde_json::json!({ "command": line }),
-            subject: ToolSubject::Command {
-                line: line.into(),
-                cwd: None,
-            },
-            turn: 1,
-        };
-        let input = PolicyInput {
+    let verdict = |preset| {
+        let input = crate::PolicyInput {
             check: &check,
             thread: &thread,
-            provider: Provider::Claude,
+            provider: atrium_protocol::agent::Provider::Claude,
             preset,
-            cwd,
-            home,
+            cwd: Path::new("/h/u/proj"),
+            home: Path::new("/h/u"),
             atrium_data_paths: &[],
             atrium_protected_paths: &[],
             resolved_paths: &[],
@@ -1690,6 +1686,121 @@ fn i48_an_empty_reading_takes_no_place_at_the_limit() {
         };
         crate::policy::DefaultPolicy::new().evaluate(&input, &[])
     };
+    [
+        Preset::Home,
+        Preset::Careful,
+        Preset::Normal,
+        Preset::Trusted,
+        Preset::FullAccess,
+    ]
+    .into_iter()
+    .map(|p| (p, verdict(p)))
+    .collect()
+}
+
+/// Issue 48 (review round 2): a command behind many `-S` is never allowed
+/// and never an ordinary Ask, whatever hides its name, when the reading that
+/// shows it was left out: it is a hard deny, or it asks as a call that
+/// couldn't be read (`Exhausted`, which asks in every setting and can't be
+/// remembered). The first four lines were allowed under Full Access.
+#[test]
+fn i48_a_command_in_a_reading_left_out_never_passes() {
+    let mut wrong = vec![];
+    let mut check = |line: &str| {
+        let mut m = budget();
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &Hooks::default(),
+            &mut m,
+            &mut out,
+        );
+        let noted = r.is_err()
+            || out.iter().any(|p| {
+                matches!(
+                    p.outcome,
+                    PartOutcome::Exhausted(_) | PartOutcome::HardDenyHit(_)
+                )
+            });
+        if !noted {
+            wrong.push(format!("an ordinary Ask: {line}"));
+        }
+        for (preset, v) in i48_verdicts(line) {
+            if !matches!(v, PolicyVerdict::Ask | PolicyVerdict::HardDeny { .. }) {
+                wrong.push(format!("{v:?} [{preset:?}]: {line}"));
+            }
+        }
+    };
+    // the lines of the review
+    for tail in [
+        r#"-S '-S "sudo id"'"#,
+        r#"'-S "sudo id"'"#,
+        r#"-S '"sudo" id'"#,
+        r"-S 's\udo id'",
+        r#"-S '-S "git push -f"'"#,
+    ] {
+        for n in [16, 17, 29, 32, 40] {
+            check(&format!("env {} {tail}", "-S".repeat(n)));
+        }
+    }
+    // other ways to hide a name, where the splices and the lists run out
+    for tail in [
+        // quotes inside a name, the other kind too
+        r#"-S 's"ud"o id'"#,
+        r#"-S "s'ud'o id""#,
+        // the escapes of `env -S`: a space, a tab, the end of the text, a
+        // variable that is empty, a comment
+        r"-S '\_sudo id'",
+        r"-S 'sudo\_id'",
+        r"-S '\tsudo\tid'",
+        r"-S 'sudo id\c'",
+        "-S 's${NOPE}udo id'",
+        "-S 'sudo id #'",
+        // an option in front of the name, with no quote at all
+        "-S '-Ssudo id'",
+        "-S '--split-string=sudo id'",
+        "-S '--spl=-Ssudo id'",
+        // another command that takes a text
+        "script f -c 'sudo id'",
+        "-S 'script -csudo f'",
+        "-S 'script -c (sudo) f'",
+        // commands that `dev`'s names don't list, seen only as a whole unit
+        "-S 'grep -f../.npmrc x'",
+        "-S 'tar -cf/dev/sda x'",
+        "-S 'launchctl bootout gui/501/x'",
+    ] {
+        for n in [17, 32] {
+            check(&format!("env {} {tail}", "-S".repeat(n)));
+        }
+    }
+    // readings left out for the number of words, not of `-S`
+    let many = (0..25)
+        .map(|k| format!("w{k}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for tail in ["'sudo id'", "'x;sudo id'", "-psudo", "-S x", "--foo=sudo"] {
+        check(&format!("env -Z {many} {tail}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // plain words hide nothing: many of them still run under Full Access
+    let line = format!("env -Z {many} -n 5 -j8 --color=no ./a/b.txt x=1 make");
+    for (preset, v) in i48_verdicts(&line) {
+        let allowed = matches!(v, PolicyVerdict::Allow { .. });
+        assert_eq!(allowed, preset == Preset::FullAccess, "{v:?} [{preset:?}]");
+    }
+}
+
+/// Issue 48 (review round 1): the empty reading of a wrapper with no command
+/// (`nohup`, `exec`) takes none of the `MAX_UNKNOWN_EMIT` places and isn't
+/// noted as left out, as before. The line then asks everywhere from the first
+/// reading that is left out, not one sooner.
+#[test]
+fn i48_an_empty_reading_takes_no_place_at_the_limit() {
     for wrapper in ["nohup", "exec"] {
         // `s` readings from the `S`s and one of the wrapper alone: 31, 32
         // and 33 of them
@@ -1702,14 +1813,7 @@ fn i48_an_empty_reading_takes_no_place_at_the_limit() {
             assert_eq!((readings.len(), r_out), ((s + 1).min(32), left_out));
             assert!(readings.iter().all(|r| !r.is_empty()), "{line}");
             assert_eq!((payloads.len(), p_out), (s, false), "{line}");
-            for preset in [
-                Preset::Home,
-                Preset::Careful,
-                Preset::Normal,
-                Preset::Trusted,
-                Preset::FullAccess,
-            ] {
-                let v = verdict(&line, preset);
+            for (preset, v) in i48_verdicts(&line) {
                 let ok = if preset == Preset::FullAccess && !left_out {
                     matches!(v, PolicyVerdict::Allow { .. })
                 } else {

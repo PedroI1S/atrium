@@ -59,11 +59,30 @@ In compute units. A call has 16,777,216.
 | Stricter: an exhausted Ask that is now a Deny | 275 |
 | Different in another way (below) | 75 |
 
-**None became weaker.** The 75 are two cases:
-- **35 (7 random lines): a Deny with a rule's name is now a Deny "too large to check".** The branch reads further before its budget ends and meets a size limit. `dev` says the same of all 7 on 256 times the budget. The same happens to 5 lines that `dev` asked about.
-- **40 (8 lines, `env -S-S…` 40 times before `ls`, `nohup`, `time` or `nice`): Ask (Exhausted) is now Ask (Unread), and Allow under Full Access.** `dev`'s cost doubles with each `-S`, so no budget settles them there. `dev` allows the same lines with 1 to 12 `-S`. On this branch, every length that was tried from 8 to 100 is allowed under Full Access once the budget is large enough. With `sudo id`, `x sudo id`, `rm -rf /` or a private key behind the `-S`s, no length that was tried from 8 to 100 is allowed, on either budget.
+**No verdict in this corpus became weaker, apart from the 40 below. That did not hold for all lines:** review round 2 found lines that `dev` stops and `e3276bd5` allowed. The corpus had plain commands behind the `-S`s and single `-S` values, but no command in quotes, or with a backslash, behind nested `-S`s. Round 3 fixes this. These numbers are from before that fix; the orchestrator adds the new tails and runs the comparison again.
 
-On a call's own budget the lengths 20 to 31, and 60 and more, still run out and ask, while 32 to 40 don't: from 32 on, the list of readings is full and the expansion ends early.
+The 75 are two cases:
+- **35 (7 random lines): a Deny with a rule's name is now a Deny "too large to check".** The branch reads further before its budget ends and meets a size limit. `dev` says the same of all 7 on 256 times the budget. The same happens to 5 lines that `dev` asked about.
+- **40 (8 lines, `env -S-S…` 40 times before `ls`, `nohup`, `time` or `nice`): Ask (Exhausted) is now Ask (Unread), and Allow under Full Access.** `dev`'s cost doubles with each `-S`, so no budget settles them there. `dev` allows the same lines with 1 to 12 `-S`. On this branch, every length that was tried from 8 to 100 is allowed under Full Access once the budget is large enough. With `sudo id`, `x sudo id`, `rm -rf /` or a private key behind the `-S`s, no length that was tried from 8 to 100 is allowed, on either budget. **By the rule of round 3 these 40 should be an exhausted Ask again** (not yet measured).
+
+On a call's own budget the lengths 20 to 31, and 60 and more, still ran out and asked, while 32 to 40 didn't: from 32 on, the list of readings is full and the expansion ends early.
+
+## Round 3 (after review round 2)
+**The finding was right.** Behind enough `-S`s, the reading that holds `"sudo id"` is left out. `dev` reaches it or runs out of budget first; the cheaper expansion finishes, and the check of the words that are left (`unknown_words_could_be_dangerous`) didn't see `sudo` behind the quote. The orchestrator measured Allow under Full Access at 16, 17 and 29 to 32 `-S`s, depending on the tail.
+
+**The rule** (`could_hide_a_command`, `dev/deny.rs`): when a reading was left out, the call asks everywhere (Exhausted) if any word after the first
+1. has a character other than a letter, a digit or one of `-_./:,=+@%`;
+2. is an option that `env` reads again: a short cluster with `S` or `C`, or a prefix of `--split-string` or `--chdir`;
+3. is a short option with more than digits behind its first letter (`-csudo`, `-f.npmrc`);
+4. or is dangerous by `dev`'s own list, also after its first `=`. This part is unchanged.
+
+**Why nothing else can hide a name.** A reading can only make a new word by splitting, unquoting or expanding a text, or by taking a value out of an option. The first needs a character that point 1 stops: a space, a quote, `\` (so `\_`, `\t` and `\c`), `$`, `#`, an operator. The second is points 2 and 3, and the `=` in point 4. Without any of them, each word is what every reading sees, and `dev`'s list judges it as before. Removing the quotes, as the review proposed, is not enough: `-S '-Ssudo id'` and `\_sudo` hide the name without one.
+
+What it does not do: a plain word that `dev`'s list doesn't know (`launchctl` as a word of its own in a line of more than 24 words) is still judged by that list, as on `dev`.
+
+**The same pattern elsewhere.** `settled!` and the early ends in the expansion only skip work after "left out" is noted, so the rule always runs after them. `script` and `flock` payloads go through the same note. The raw-text functions and point 2's list leave nothing out by a limit. Two places in `dev/shell.rs` dropped the note, on `dev` too, and now keep it: the readings of a command word built by a substitution (`$(which env) …`), and the list of at most 64 intermediate commands (`MAX_STEPS`).
+
+**For Pedro to confirm: this is stricter than `dev` under Full Access for some harmless lines.** D-133 keeps `dev`'s Allow for a long `env` line that can't be read, and leaves changing that to Pedro (D-013). Its line (`env -A0 v0 … make`) is still allowed. But a line with more than 24 words behind an unknown option now asks when a word has a space or a quote, for example a commit message. It changes only lines where a reading was left out.
 
 ## How it was checked
 This is round 1; the program has not been run on round 2's code. A scratch program (not in the repository) holds `shell.rs` whole and the raw-text functions of `deny.rs`, from `dev` and from this branch, on a stub budget:
@@ -82,6 +101,7 @@ All in `dev/tests.rs`:
 | `i48_the_list_of_p1s_units_is_charged_as_it_grows` | fails (checked with `dev`'s `mod.rs`) |
 | `i48_repeated_ssh_names_are_read_once` | fails (its cost part) |
 | `i48_repeated_downloads_are_read_once` | fails (its cost part) |
+| `i48_a_command_in_a_reading_left_out_never_passes` (round 3) | fails on round 2's code, by the orchestrator's measurements; never run |
 | `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
 | `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
 | `i48_the_readings_of_an_env_word_are_unchanged` | passes: guards the verdicts |
@@ -92,7 +112,10 @@ All in `dev/tests.rs`:
 
 The verdict tests hold the old raw-text loops as a reference, and compare every text of four tokens with them.
 
-## Verified (orchestrator, macOS, commit `e3276bd5`)
+## Round 3: not verified yet
+The writer ran only `cargo fmt` and `cargo check`. No test, clippy or comparison has run on round 3's code.
+
+## Verified (orchestrator, macOS, commit `e3276bd5`, before round 3)
 Format and clippy are clean. `atrium-core`: 1,002 tests passed, none failed, the new ones of round 2 among them.
 
 ## Verified (macOS, commit `f3b324d3`, before round 2)

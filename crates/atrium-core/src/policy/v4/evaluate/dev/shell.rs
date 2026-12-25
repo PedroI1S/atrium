@@ -1647,7 +1647,10 @@ fn lex_depth_uncached(
             let mut e = own_vec(&eff, m);
             if !e.is_empty() {
                 e[0] = name;
-                for r in unwrap_readings(&e, depth, cache, m) {
+                // (what is left out here is noted too: issue 48, review
+                // round 2)
+                let left_out = &mut out.unbounded_unknown_words;
+                for r in unwrap_readings_bounded(&e, depth, cache, piped, left_out, m) {
                     if !r.is_empty()
                         && !spent(m, strings_bytes(&r))
                         && r != eff
@@ -2664,7 +2667,19 @@ fn code_texts_bounded(
     }
     let p = env_payloads_bounded(argv, depth, cache, piped, unbounded_words, m);
     add(p, &mut payloads, m);
-    for step in unwrap_steps(argv, depth, cache, m) {
+    let steps = unwrap_steps(argv, depth, cache, m);
+    if steps.len() >= MAX_STEPS {
+        // one more may have been left out, and with it an `env` of its own
+        // (issue 48, review round 2)
+        let entry = UnboundedUnknown {
+            words: own_vec(argv, m),
+            piped,
+        };
+        if !unbounded_words.contains(&entry) {
+            unbounded_words.push(entry);
+        }
+    }
+    for step in steps {
         if step.first().is_some_and(|f| base(f, m) == "env") {
             let p = env_payloads_bounded(&step, depth, cache, piped, unbounded_words, m);
             add(p, &mut payloads, m);
@@ -2795,6 +2810,8 @@ pub(super) fn shell_c_codes(eff: &[String], m: &mut ComputeBudget) -> Vec<String
 /// round 8 blocker 4); `depth` bounds the substitutions read.
 const MAX_UNKNOWN_STARTS: usize = 24;
 const MAX_UNKNOWN_EMIT: usize = 32;
+/// The intermediate commands [`unwrap_steps`] keeps.
+const MAX_STEPS: usize = 64;
 
 fn unwrap_readings(
     argv: &[String],
@@ -3027,7 +3044,7 @@ fn unwrap_steps(
         );
     }
     for r in extra_readings {
-        if steps.len() < 64 && !contains_vec(&steps, &r, m) {
+        if steps.len() < MAX_STEPS && !contains_vec(&steps, &r, m) {
             steps.push(r);
         }
     }
@@ -3098,7 +3115,7 @@ fn unwrap_reading_steps(
             continue;
         }
         if let Some(st) = steps.as_deref_mut()
-            && st.len() < 64
+            && st.len() < MAX_STEPS
             && !contains_vec(st, &a, m)
         {
             st.push(own_vec(&a, m));

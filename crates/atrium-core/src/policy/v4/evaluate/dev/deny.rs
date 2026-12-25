@@ -886,6 +886,12 @@ fn unknown_tok_dangerous(
 /// and whose words may be dangerous. `dev` asked everywhere for it; §2 keeps
 /// that ("Exhausted asks everywhere, as on `dev` for … K9"), so the
 /// best-effort pass records it as an Exhausted part (P5 round 4).
+///
+/// A reading was left out, so its words are judged here as they are written,
+/// and a word that a reading could turn into another one is dangerous
+/// whatever it spells (issue 48, review round 2: `"sudo id"` behind many
+/// `-S`; `could_hide_a_command`). `dev`'s names are then looked for in words
+/// that every reading sees whole.
 fn unknown_words_could_be_dangerous(
     invocations: &[shell::UnboundedUnknown],
     cwd: &Path,
@@ -894,57 +900,45 @@ fn unknown_words_could_be_dangerous(
     m: &mut ComputeBudget,
 ) -> bool {
     invocations.iter().any(|inv| {
-        let words = &inv.words;
-        let is_script_or_flock = words
-            .first()
-            .is_some_and(|w| matches!(&*base(w, m), "script" | "flock"));
-        (1..words.len()).any(|i| {
-            let w = &words[i];
-            if unknown_tok_dangerous(w, cwd, home, s, inv.piped, m) {
-                return true;
-            }
-            if let Some((_, val)) = w.split_once('=')
-                && val
-                    .split_whitespace()
-                    .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
-            {
-                return true;
-            }
-            if w.starts_with('-') && !w.starts_with("--") {
-                for flag in ['C', 'S'] {
-                    // `w` starts with the one-byte `-`, and `pos` is the
-                    // byte index of a one-byte flag letter
-                    if let Some(pos) = w[1..].find(flag) {
-                        let after = &w[1 + pos + 1..];
-                        if after
-                            .split_whitespace()
-                            .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-            // Separate argument word after -S/--split-string, -C/--chdir, or script/flock -c/--command.
-            let takes_split_arg = (w.starts_with("--")
-                && !w.contains('=')
-                && w.len() >= 3
-                && ("--split-string".starts_with(w.as_str())
-                    || "--chdir".starts_with(w.as_str())
-                    || (is_script_or_flock && "--command".starts_with(w.as_str()))))
-                || (w.starts_with('-')
-                    && !w.starts_with("--")
-                    && (w.ends_with(['S', 'C']) || (is_script_or_flock && w.ends_with('c'))));
-            if takes_split_arg
-                && let Some(next) = words.get(i + 1)
-                && next
-                    .split_whitespace()
-                    .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
-            {
-                return true;
-            }
-            false
+        inv.words.iter().skip(1).any(|w| {
+            // (a spent budget asks anyway)
+            !spent(m, w.len())
+                && (could_hide_a_command(w)
+                    || unknown_tok_dangerous(w, cwd, home, s, inv.piped, m)
+                    || w.split_once('=').is_some_and(|(_, val)| {
+                        unknown_tok_dangerous(val, cwd, home, s, inv.piped, m)
+                    }))
         })
+    })
+}
+
+/// Whether a reading of a wrapper's words could make another word of `w`, so
+/// that `w` as written doesn't show the command (issue 48, review round 2).
+/// A reading splits, unquotes or expands a text (`env -S`, `script -c`), or
+/// takes a value out of an option:
+/// - anything but letters, digits and the punctuation of plain names and
+///   paths may do something to a shell or to `env -S`: spaces, quotes, `\`
+///   (`\_`, `\t` and `\c` too), `$`, `#`, operators, globs;
+/// - `env` reads what `-S` and `-C` give it again, once for each of them, so
+///   those options count by themselves, in any cluster and by any prefix of
+///   their long names;
+/// - so does a short option with more than digits behind its letter: that may
+///   be its value (`-csudo`, `-f.npmrc`).
+///
+/// What follows a `=` is the one part of a word left to look at.
+fn could_hide_a_command(w: &str) -> bool {
+    if w.contains(|c: char| !(c.is_alphanumeric() || "-_./:,=+@%".contains(c))) {
+        return true;
+    }
+    if let Some(long) = w.strip_prefix("--") {
+        let name = long.split_once('=').map_or(long, |(n, _)| n);
+        return !name.is_empty()
+            && ["split-string", "chdir"]
+                .iter()
+                .any(|n| n.starts_with(name));
+    }
+    w.strip_prefix('-').is_some_and(|flags| {
+        flags.contains(['S', 'C']) || flags.chars().skip(1).any(|c| !c.is_ascii_digit())
     })
 }
 
