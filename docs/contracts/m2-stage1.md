@@ -290,8 +290,9 @@ ResizeTerminal { terminal_id, cols, rows } / DetachStream { stream_id: u32 } / C
 // atrium_host::supervise (new items; M1's spawn_group / terminate / kill_recorded keep their signatures)
 /// What the kernel gives to one process only, and what that process keeps when it runs another program (#117; the rule is in `m1.md` §10).
 /// `ProcessIdentity` gains `#[serde(default, skip_serializing_if = "Option::is_none")] pub kernel_id: Option<KernelId>`. Only `spawn_group`,
-/// `spawn_recorded` and `Pty::spawn` fill it, while the child is unreaped. `identify` leaves it `None`, so whoever writes a newer `identify`
-/// over a record keeps the record's `kernel_id`. `None` also in an older record, and where the system has no such number.
+/// `spawn_recorded` and `Pty::spawn` fill it, while the child is unreaped; if the number can't be read, it is `None` and the spawn still succeeds.
+/// `None` also in an older record, and where the system has no such number. `identify` always leaves it `None`: whoever writes a newer `identify`
+/// over a record must copy the record's `kernel_id` into it, or the write erases it; whoever compares the two must leave the field out.
 pub struct KernelId { pub boot: String /* Linux `boot_id`, macOS `kern.bootsessionuuid` */, pub number: u64 /* macOS `p_uniqueid`; Linux 6.9 or later, 64-bit: the inode of a pidfd */ }
 pub struct ProcessId(pub i64);
 #[derive(Clone, Default)] pub struct CancelToken(/* Arc<tokio::sync::watch::Sender<bool>> */);
@@ -802,7 +803,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   5. `clear` after a verified-empty group or session.
 
   A failing `confirm` kills the group, and the operation fails with `Record` (a push with `Unknown`, S4; a commit or merge that landed all the same is the success that S5 or S6 can prove).
-- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`). A process that has run another program since it was recorded is still the recorded one if its `KernelId` matches (`m1.md` §10).
+- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`). A process that has run another program since it was recorded is still the recorded one if its pid, group, start time and `KernelId` match (`m1.md` §10).
 - **Disposition:** a process row exists only while its cleanup is pending. Once retired unverified, the uncertainty lives only in its blocks, one per affected resource, each acknowledged on its own. A restart never recreates a block that was acknowledged, and never claims a verified cleanup that didn't happen.
 - **What an unverified cleanup blocks** (persisted `CleanupUnverified` blocks):
   - for a check: its worktree, its root and its slot;
