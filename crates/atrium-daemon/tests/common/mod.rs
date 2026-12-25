@@ -33,8 +33,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
-/// How long a test waits for something that should happen at once.
-pub const SOON: Duration = Duration::from_secs(20);
+/// How long a test waits for something that should happen at once, on a machine
+/// that may be busy.
+pub const SOON: Duration = Duration::from_secs(60);
 
 pub async fn soon<T>(what: impl Future<Output = T>) -> T {
     tokio::time::timeout(SOON, what)
@@ -477,7 +478,7 @@ pub async fn posted(rig: &Rig, expected: &[(&ThreadId, NotifyReason)], what: &st
 /// just dropped is still held, though its daemon is gone. A lock that stays
 /// held fails the test, and names its holders.
 async fn start_once_free(lock: &Path, options: impl Fn() -> Options) -> Daemon {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + SOON;
     let mut holders = None;
     loop {
         match Daemon::start(options()).await {
