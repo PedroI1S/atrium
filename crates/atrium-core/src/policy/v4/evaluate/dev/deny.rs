@@ -2686,6 +2686,7 @@ const GREP_VAL_L: &[&str] = &[
     "max-count",
     "after-context",
     "before-context",
+    // only GNU `grep`'s takes the next word ([`grep_recursive`])
     "context",
     "directories",
     "devices",
@@ -2702,8 +2703,23 @@ const GREP_VAL_L: &[&str] = &[
 /// `-`, or `-R`/`--dereference-recursive` (which `dev` returned as `None`
 /// too). The caller (`recursive_reader`) bounds the work: `args` were
 /// charged by size.
+///
+/// macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (issue 28), so
+/// a line with a bare one is read as GNU reads it, as `dev` did, and then as
+/// macOS does: it searches recursively if either reading does. Two readings
+/// at most, each linear in the size charged.
 fn grep_recursive(args: &[String]) -> Option<bool> {
+    match grep_recursive_as(args, true)? {
+        (false, true) => grep_recursive_as(args, false).map(|(recursive, _)| recursive),
+        (recursive, _) => Some(recursive),
+    }
+}
+
+/// [`grep_recursive`] in one build's reading: whether a bare `--context`
+/// takes the next word. The second answer is whether one was read.
+fn grep_recursive_as(args: &[String], context_takes_next: bool) -> Option<(bool, bool)> {
     let mut recursive = false;
+    let mut bare_context = false;
     let mut i = 0;
     let mut dd = false;
     while i < args.len() {
@@ -2736,7 +2752,9 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
                 recursive = true;
             }
             if GREP_VAL_L.contains(&name) {
-                if !has_val {
+                let bare = !has_val && name == "context";
+                bare_context |= bare;
+                if !has_val && (!bare || context_takes_next) {
                     i += 1;
                 }
             } else if !GREP_BOOL_L.contains(&name) {
@@ -2764,7 +2782,7 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
             }
         }
     }
-    Some(recursive)
+    Some((recursive, bare_context))
 }
 
 /// `dev`'s gate `tree_walker`: commands that copy or archive whole trees.
