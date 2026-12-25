@@ -1763,6 +1763,8 @@ async fn stop_without_full_grace(confirm: bool) -> Duration {
     *h.recorder.fail_confirm.lock().unwrap() = confirm;
     *h.recorder.confirm_delay.lock().unwrap() = confirm;
     *h.recorder.confirm_ready.lock().unwrap() = Some(h.temp.0.join("ready"));
+    // The last moment that is known to be before the stop.
+    let mut stopped = tokio::time::Instant::now();
     h.runner
         .enqueue(h.req(
             1,
@@ -1770,7 +1772,6 @@ async fn stop_without_full_grace(confirm: bool) -> Duration {
         ))
         .unwrap();
     h.running(1).await;
-    let mut stopped;
     if !confirm {
         wait_until(|| h.temp.0.join("ready").exists()).await;
         stopped = tokio::time::Instant::now();
@@ -1778,9 +1779,7 @@ async fn stop_without_full_grace(confirm: bool) -> Duration {
         wait_until(|| h.temp.0.join("stopping").exists()).await;
     } else {
         // The stop comes with the confirm callback, after the readiness
-        // handshake: so child startup isn't timed. This is the last moment
-        // before the callback was seen.
-        stopped = tokio::time::Instant::now();
+        // handshake: so child startup isn't timed.
         wait_until(|| {
             let now = tokio::time::Instant::now();
             let events = h.recorder.events.lock().unwrap();
@@ -1793,17 +1792,16 @@ async fn stop_without_full_grace(confirm: bool) -> Duration {
         .await;
         h.done(1).await;
     }
-    let confirm_took = stopped.elapsed();
+    let mut took = stopped.elapsed();
     tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
         .await
         .expect("shutdown must finish");
-    assert!(h.recorder.by_id.lock().unwrap().is_empty());
-    if confirm {
-        confirm_took
-    } else {
+    if !confirm {
         // Here the shutdown is what cuts the grace short.
-        stopped.elapsed()
+        took = stopped.elapsed();
     }
+    assert!(h.recorder.by_id.lock().unwrap().is_empty());
+    took
 }
 
 #[tokio::test]
