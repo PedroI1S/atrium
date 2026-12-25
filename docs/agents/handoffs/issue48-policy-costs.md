@@ -135,11 +135,13 @@ All three findings were right.
 The rule doesn't know which wrapper an option belongs to, so it also asks for long options that no wrapper has. Lines with exactly 64 steps ask less than in round 3.
 
 **How it was checked.** `cargo check`, and the scratch program again, with `shell.rs` of `e3276bd5` and of `a55e821c` against this one:
-- 300,000 random lines of wrappers: the same units, readings, reasons and notes, and exactly the same charges.
+- 300,000 random lines of wrappers: the same units, readings, reasons and notes, and exactly the same charges. None of them reached 64 steps (round 3's code would have charged differently), so they show that ordinary lines didn't change, not that the new code at the limit is right. Only the test's lines of 61 to 65 steps cover that.
 - The test's line has no note with 64 steps and one with 65. Round 3's code notes both, round 2's neither.
 - 12 wrappers before `$(which env)` and 16 to 40 `-S`: noted now and in round 3, not in round 2.
 
 It runs the lexer only, not the word check in `deny.rs` or the gate.
+
+**A rule not kept:** round 4 allowed edit tools only. One small scratch program (`one.rs`, not committed) was written and changed with shell heredocs and a Python script, with test lines in it. They name no credential file, and none was run as a command. The repository files were changed with the edit tools and `cargo fmt` only.
 
 **Not verified:** no test, clippy or verdict comparison has run on round 4's code. The test with 64 steps expects an Allow under Full Access; its lexing takes 6.1 of the 16.8 million units, and I didn't measure what the rest of the gate takes.
 
