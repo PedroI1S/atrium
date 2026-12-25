@@ -745,6 +745,8 @@ async fn newer_connection_stays(script: &str, asked: &str, answer: &str) {
         }
     );
     assert_eq!(replaced, Ok(()));
+    // At once: a wait that only ends at its next look is too much.
+    assert!(!b.awaits_exit());
     fs::write(old.dir.path().join("finish"), b"").unwrap();
     assert!(old.status().await.success());
     let quiet = tokio::time::timeout(Duration::from_millis(200), states.changed()).await;

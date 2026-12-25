@@ -295,12 +295,23 @@ struct Leaving {
     limit: Duration,
 }
 
+impl Leaving {
+    /// Whether `client` is still at its refusal. After any change of the
+    /// connection, nobody waits for it any more.
+    fn is_current(&self, client: &Client) -> bool {
+        client.connection_now().1 == self.refusal
+    }
+}
+
 /// The wait for an older daemon to exit. At most one, and only the newest
 /// [`Upgrade::replace`] has it: its own, or an earlier call's that it took
 /// over.
 #[derive(Default)]
 struct Wait {
     turn: u64,
+    /// The turn that [`Upgrade::cancel`] took last. The calls before it were
+    /// cancelled, not just overtaken.
+    cancelled: u64,
     task: Option<AbortHandle>,
     /// What `task` waits for. The task owns it.
     leaving: Weak<Leaving>,
@@ -311,12 +322,15 @@ impl Wait {
         self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
 
-    /// Ends the wait, if any, and gives the turn to a new caller.
-    fn next_turn(&mut self) -> u64 {
+    fn end(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.leaving = Weak::new();
+    }
+
+    /// Ends the wait, if any, and gives the turn to a new caller.
+    fn next_turn(&mut self) -> u64 {
+        self.end();
         self.turn += 1;
         self.turn
     }
@@ -548,8 +562,9 @@ impl Upgrade {
         let leaving = leaving(lock);
         let stopped = self.stop(&old, mode).await;
         if self.superseded(&call) {
+            self.end_stale_wait(client);
             if stopped.is_ok() {
-                self.hand_over(client, leaving);
+                self.hand_over(&call, leaving);
             }
             return Ok(());
         }
@@ -565,9 +580,11 @@ impl Upgrade {
         }
         let finishing = mode == StopMode::WhenIdle && old.running_turns > 0;
         let Some(mut wait) = self.wait_for_exit(&call, leaving.clone()) else {
-            self.hand_over(client, leaving);
+            self.hand_over(&call, leaving);
             return Ok(());
         };
+        // Only the wait may keep the lock file and the pin open.
+        drop((old, leaving));
         match tokio::time::timeout(limit, &mut wait).await {
             Ok(Ok(exited)) => exited,
             Ok(Err(error)) if error.is_cancelled() => Ok(()),
@@ -614,31 +631,44 @@ impl Upgrade {
         self.wait.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ends the wait, if any. Returns the turn of the caller, who alone may
-    /// start the next one.
+    /// Ends the wait, if any, and every call: none of them starts another.
+    /// Returns the turn of the caller, who alone may start the next one.
     pub fn cancel(&self) -> u64 {
-        self.waiting().next_turn()
+        let mut wait = self.waiting();
+        wait.cancelled = wait.next_turn();
+        wait.cancelled
     }
 
-    /// Gives a new call the turn, and with it the wait of the call before,
-    /// which goes on until the new one has its own. That call itself ends.
+    /// Gives a new call the turn, and with it the wait of the call before, if
+    /// it still runs and `client` is still at its refusal. It goes on until
+    /// the new call has its own. The call before ends.
     fn take_turn(self: &Arc<Self>, client: &Client) -> u64 {
         let mut wait = self.waiting();
-        let earlier = wait.leaving.upgrade();
+        let running = wait.runs().then(|| wait.leaving.upgrade()).flatten();
         let turn = wait.next_turn();
-        if let Some(leaving) = earlier {
+        if let Some(leaving) = running.filter(|leaving| leaving.is_current(client)) {
             self.start_wait(&mut wait, client, leaving, std::future::ready(()));
         }
         turn
     }
 
-    /// For a call that lost its turn while it asked `leaving` to stop: the
+    /// For a `call` that lost its turn while it asked `leaving` to stop: the
     /// newer call waits for it, unless it waits already. It may have failed
-    /// by now, and then nobody else would.
-    fn hand_over(self: &Arc<Self>, client: &Client, leaving: Arc<Leaving>) {
+    /// by now, and then nobody else would. A call that was cancelled, or
+    /// whose refusal has passed, leaves nothing to wait for.
+    fn hand_over(self: &Arc<Self>, call: &Call, leaving: Arc<Leaving>) {
         let mut wait = self.waiting();
-        if !wait.runs() {
-            self.start_wait(&mut wait, client, leaving, std::future::ready(()));
+        if call.turn >= wait.cancelled && !wait.runs() && leaving.is_current(&call.client) {
+            self.start_wait(&mut wait, &call.client, leaving, std::future::ready(()));
+        }
+    }
+
+    /// Ends a wait whose refusal has passed now, not at its next look.
+    fn end_stale_wait(&self, client: &Client) {
+        let mut wait = self.waiting();
+        let leaving = wait.leaving.upgrade();
+        if leaving.is_some_and(|leaving| !leaving.is_current(client)) {
+            wait.end();
         }
     }
 
@@ -1153,6 +1183,29 @@ mod tests {
         async fn connects(&self) {
             assert_eq!(hello(&self.listener).await.1, None);
         }
+
+        /// Somebody reconnects, and the older daemon refuses the app again.
+        async fn refused_again(&self) {
+            let before = self.client.connection_now().1;
+            self.client.reconnect();
+            let (mut stream, asked) = hello(&self.listener).await;
+            assert_eq!(asked, None);
+            refuse(&mut stream, std::process::id()).await;
+            until(|| self.client.connection_now().1 != before && is_refused(&self.client)).await;
+        }
+
+        async fn closes(&self) {
+            self.client.shutdown();
+            until(|| self.client.connection_now().0 == ConnectionState::Closed).await;
+        }
+
+        /// The lock names this process, so `replace` asks it to stop. Only
+        /// under the interim rule, where a daemon isn't checked.
+        #[cfg(target_os = "macos")]
+        fn can_be_asked(&self) {
+            let lock = self.dir.join("daemon.lock");
+            std::fs::write(lock, serde_json::to_vec(&identity()).unwrap()).unwrap();
+        }
     }
 
     /// The daemon was asked by the first call. It exits after the second
@@ -1197,29 +1250,80 @@ mod tests {
             let _first = app.first_waits();
             app.replace_fails().await;
             assert!(app.upgrade.is_waiting());
+            let stale = call(0, &app.client);
             if reconnects {
-                let stale = call(0, &app.client);
-                app.client.reconnect();
-                let (mut stream, _) = hello(&app.listener).await;
-                refuse(&mut stream, std::process::id()).await;
-                let refused_again =
-                    || app.client.connection_now().1 != stale.refusal && is_refused(&app.client);
-                until(refused_again).await;
-                until(|| !app.upgrade.is_waiting()).await;
-                // The same for a wait that hasn't looked since, when another
-                // call fails: that one answers the newer refusal.
-                let turn = app.upgrade.cancel();
-                let stale = Call { turn, ..stale };
-                app.upgrade
-                    .wait_for_exit(&stale, leaving(&stale, app.lock()))
-                    .unwrap();
-                app.replace_fails().await;
+                app.refused_again().await;
             } else {
-                app.client.shutdown();
+                app.closes().await;
             }
             until(|| !app.upgrade.is_waiting()).await;
+            // A wait that hasn't looked since: the next call doesn't take it
+            // over, not even until that look.
+            let turn = app.upgrade.cancel();
+            let stale = Call { turn, ..stale };
+            app.upgrade
+                .wait_for_exit(&stale, leaving(&stale, app.lock()))
+                .unwrap();
+            assert!(app.upgrade.is_waiting());
+            assert!(app.replace().await.is_err());
+            assert!(!app.upgrade.is_waiting());
             app.client.shutdown();
         }
+    }
+
+    /// The daemon agreed to stop, but the call that asked had lost its turn.
+    #[tokio::test]
+    async fn only_a_call_that_was_overtaken_hands_its_wait_over() {
+        let app = App::new(false).await;
+        let asked = call(app.upgrade.take_turn(&app.client), &app.client);
+        let hand_over = || {
+            app.upgrade.hand_over(&asked, leaving(&asked, app.lock()));
+            app.upgrade.is_waiting()
+        };
+        app.replace_fails().await;
+        assert!(hand_over());
+
+        app.upgrade.cancel();
+        assert!(!hand_over(), "it was cancelled");
+        app.replace_fails().await;
+        assert!(!hand_over(), "a newer call doesn't undo that");
+        app.client.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_refusal_has_passed_hands_nothing_over() {
+        for reconnects in [true, false] {
+            let app = App::new(false).await;
+            let asked = call(app.upgrade.take_turn(&app.client), &app.client);
+            if reconnects {
+                app.refused_again().await;
+            } else {
+                app.closes().await;
+            }
+            app.upgrade.hand_over(&asked, leaving(&asked, app.lock()));
+            assert!(!app.upgrade.is_waiting());
+            app.client.shutdown();
+        }
+    }
+
+    /// Something else still holds what the wait was for.
+    #[tokio::test]
+    async fn a_wait_that_ended_by_itself_is_not_taken_over() {
+        let app = App::new(false).await;
+        let first = call(app.upgrade.cancel(), &app.client);
+        let broken = leaving(&first, no_lock());
+        let ended = {
+            let mut wait = app.upgrade.waiting();
+            let ready = std::future::ready(());
+            app.upgrade
+                .start_wait(&mut wait, &app.client, broken.clone(), ready)
+        };
+        let ended = tokio::time::timeout(LIMIT, ended).await;
+        assert!(ended.unwrap().unwrap().is_err());
+        app.replace_fails().await;
+        assert!(!app.upgrade.is_waiting());
+        drop(broken);
+        app.client.shutdown();
     }
 
     /// A lock that can't even be looked at.
@@ -1267,8 +1371,7 @@ mod tests {
     #[tokio::test]
     async fn interim_a_request_that_fails_leaves_the_wait_before_it() {
         let app = App::new(false).await;
-        let lock = app.dir.join("daemon.lock");
-        std::fs::write(&lock, serde_json::to_vec(&identity()).unwrap()).unwrap();
+        app.can_be_asked();
         let _first = app.first_waits();
         let (failed, asked) = tokio::join!(app.replace(), async {
             // Hangs up without an answer.
@@ -1288,12 +1391,11 @@ mod tests {
     #[tokio::test]
     async fn interim_a_request_that_a_failed_call_overtook_is_waited_for() {
         let app = App::new(false).await;
-        let lock = app.dir.join("daemon.lock");
-        std::fs::write(&lock, serde_json::to_vec(&identity()).unwrap()).unwrap();
+        app.can_be_asked();
         let (first, ()) = tokio::join!(app.replace(), async {
             let (mut stream, asked) = hello(&app.listener).await;
             assert_eq!(asked, Some(StopMode::Now));
-            std::fs::write(&lock, b"{").unwrap();
+            std::fs::write(app.dir.join("daemon.lock"), b"{").unwrap();
             app.replace_fails().await;
             assert!(!app.upgrade.is_waiting());
             refuse(&mut stream, std::process::id()).await;
@@ -1301,6 +1403,63 @@ mod tests {
         assert_eq!(first, Ok(()));
         assert!(app.upgrade.is_waiting());
         app.held.unlock().unwrap();
+        app.connects().await;
+        app.client.shutdown();
+    }
+
+    /// The daemon agrees to stop after the call was cancelled, or after
+    /// somebody reconnected. Nobody waits, not even until the next look.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn interim_a_request_that_nobody_needs_any_more_leaves_no_wait() {
+        for cancelled in [true, false] {
+            let app = App::new(false).await;
+            app.can_be_asked();
+            // The second call takes this wait over. It looks rarely, so it
+            // won't have noticed by itself that the connection changed.
+            let first = call(app.upgrade.cancel(), &app.client);
+            let rarely = Arc::new(Leaving {
+                refusal: first.refusal,
+                old: old(),
+                lock: app.lock(),
+                limit: Duration::ZERO,
+            });
+            app.upgrade.wait_for_exit(&first, rarely).unwrap();
+            let (second, ()) = tokio::join!(app.replace(), async {
+                let (mut stream, asked) = hello(&app.listener).await;
+                assert_eq!(asked, Some(StopMode::Now));
+                assert!(app.upgrade.is_waiting());
+                if cancelled {
+                    app.upgrade.cancel();
+                } else {
+                    app.refused_again().await;
+                }
+                refuse(&mut stream, std::process::id()).await;
+            });
+            assert_eq!(second, Ok(()));
+            assert!(!app.upgrade.is_waiting(), "cancelled: {cancelled}");
+            app.client.shutdown();
+        }
+    }
+
+    /// While `replace` waits for its answer, it holds nothing that the wait
+    /// needs: the lock file and the pin close with the wait.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn interim_only_the_wait_keeps_the_lock_file_and_the_pin() {
+        let app = App::new(false).await;
+        app.can_be_asked();
+        let (answer, ()) = tokio::join!(app.replace(), async {
+            let (mut stream, _) = hello(&app.listener).await;
+            refuse(&mut stream, std::process::id()).await;
+            until(|| app.upgrade.is_waiting()).await;
+            let leaving = app.upgrade.waiting().leaving.clone();
+            assert_eq!(leaving.strong_count(), 1);
+            let old = Arc::downgrade(&leaving.upgrade().unwrap().old);
+            assert_eq!(old.strong_count(), 1);
+            app.held.unlock().unwrap();
+        });
+        assert_eq!(answer, Ok(()));
         app.connects().await;
         app.client.shutdown();
     }
