@@ -2452,9 +2452,12 @@ fn i109_the_cost_grows_with_the_line() {
 /// only exhausted now.
 #[test]
 fn i109_the_new_reading_never_takes_the_budget_of_a_hit() {
-    let text = "\"a\" ".repeat(2_000);
-    let line = format!("env -S '-S \"x\" {text}'; cat ~/.ssh/id_rsa; sudo id");
-    let lines = [line];
+    // (one word to `dev`, and two readings of many words now)
+    let text = "a ".repeat(2_000);
+    let lines = [
+        format!("env -S '-S \"x ${{X}} {text}\"'"),
+        "cat ~/.ssh/id_rsa; sudo id".to_string(),
+    ];
     let protected = protected();
     let hooks = Hooks::default();
     let ids = |out: &[PartResult]| -> Vec<&'static str> {
