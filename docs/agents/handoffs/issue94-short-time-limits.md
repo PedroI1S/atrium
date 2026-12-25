@@ -4,7 +4,7 @@ Round 2: the six findings of the review, the guards and endless loops it lists a
 
 Tests only; no product code changed. **The worker ran no test** (D-123). It ran `cargo fmt --all` and `cargo check --tests` for the four crates, on macOS: clean, no warnings.
 
-**Verified by the coordinator at `58f898d2`:** 1,528 tests pass, 0 fail, 88 are ignored; `cargo fmt` and clippy are clean. The core defects (a), (b), (c), (d) and (z) are caught as described below. The first version of (e) was not caught; the new one hasn't been run yet. The host, git and daemon defects were still being checked when this was written. What those and the new (e) do is predicted from reading the code, unless it says "measured".
+**Verified by the coordinator at `58f898d2`:** 1,528 tests pass, 0 fail, 88 are ignored; `cargo fmt` and clippy are clean. Every defect below was applied, and each time the tests it names failed (the values and lines in the text are partly predicted). The first version of (e) was not caught; the one below is.
 
 ## What changed, test by test
 
@@ -116,9 +116,9 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
      let ssh_linked_dirs = c.walk_ssh(home, &mut shared_caps, budget)?;
      ```
 
-  Hard-link test: `cat Documents/k1` asks instead of `Deny`. The profile's 2,100 files use up the cap, so `~/.ssh` can't be listed and the key's identity is unknown. Without the big tree the link would still be denied.
+  Measured: the hard-link test fails at its last check. `cat Documents/x.txt`, an ordinary file, asks instead of `Allow`, because `~/.ssh` couldn't be listed. Both links are still denied: `push_ssh_members` reads `~/.ssh` a second time, with a cap of its own. With that walk off as well (`return Ok(())` at its start), the test fails at its first check: `cat Documents/k1` asks instead of `Deny`. With only that walk off, it passes. So two walks deny the links, and each is enough.
 
-  The earlier (e), `meta.nlink > 2` in `walk_members_with`, changes nothing here. That walk never covers `~/.ssh`: `walk_ssh` does, and it records every private member whatever its link count. It is the only code that denies these links; `dev`'s pass (`evaluate/dev/`) compares names, not identities.
+  The earlier (e), `meta.nlink > 2` in `walk_members_with`, changes nothing here: that walk never covers `~/.ssh`.
 - For the garbage test I have no small defect to offer. It fails for a panic, an `Allow`, or a check of over 60 s.
 - (z) No natural defect reaches the 60 s in the two fuzz tests, (d) included: their lines are too short. To see the limit work, add this as the first line of `analyze_line_kept` in `evaluate/dev/deny.rs`. Both tests must fail and name a line with `timeout 5` in it.
   ```rust
