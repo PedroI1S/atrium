@@ -13,7 +13,8 @@ The three policy tests pass, 0.1 s together. What they spend of the 7 MiB that a
 
 The limit of the first stays at half of the budget and no lower, because #109 changes how nested `env -S` values are read.
 
-The full run of core, agents, daemon, git and checks at `c89a7159`, before the rework below: 1,853 passed, 0 failed, 77 ignored. 
+The full run of core, agents, daemon, git and checks at `c89a7159`, before the rework below: 1,853 passed, 0 failed, 77 ignored.
+
 ## Rework after review round 1
 All five findings were right, and all are fixed. So are the three points marked "Already on dev".
 
