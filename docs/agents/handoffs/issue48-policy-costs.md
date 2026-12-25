@@ -85,8 +85,8 @@ What it does not do: a plain word that `dev`'s list doesn't know (`launchctl` as
 
 **For Pedro to confirm: this is stricter than `dev` under Full Access for some harmless lines.** D-133 keeps `dev`'s Allow for a long `env` line that can't be read, and leaves changing that to Pedro (D-013). Its line (`env -A0 v0 … make`) is still allowed. But a line with more than 24 words behind an unknown option now asks when a word has a space or a quote, for example a commit message. It changes only lines where a reading was left out.
 
-### Verdict comparison (orchestrator, macOS, `a55e821c` against `dev`)
-**The same corpus as in round 2**, 636,120 verdicts. Both programs ran at the same time, with one fake home in a folder of its own:
+### Verdict comparison (orchestrator, macOS, round 4 against `dev`)
+**The same corpus as in round 2**, 636,120 verdicts, on round 4's code (`e417d31e`). Round 3's code (`a55e821c`) gave the same verdict on every line. Both programs ran at the same time, with one fake home in a folder of its own:
 
 | Change from `dev` | |
 |---|---|
@@ -100,9 +100,10 @@ What it does not do: a plain word that `dev`'s list doesn't know (`launchctl` as
 
 The 8 are lines that `dev` allows too when its budget reaches: 6 repeat `wget x || ` (allowed on a larger budget), and 2 repeat `$HOME/.ssh/x.pub`, a public key, 400 times (`dev` allows the same lines with 1 to 200).
 
-**A new corpus**, 34,636 lines in five presets:
-- 18 hidden commands (`-S '-S "sudo id"'`, `\_sudo`, `s\udo`, `-Ssudo id` and others) behind every `-S` and `-C` form, 0 to 40 times: no verdict is weaker than on `dev`. 361 lines in each preset go from an exhausted Ask to a Deny.
-- **The price:** 3,640 ordinary lines (`make`, `cargo test`, `git commit -m '…'`, `node -e` and others; 14 heads, 0 to 100 further words). 96 newly ask under Full Access. All 96 have `env -Z` (an option the engine doesn't know), more than 24 words, and a word with a quote or a space. None of the lines with `env`, `env -i`, `env -u X`, `env A=1`, `env -S`, `nohup env` or `xargs env` does. The orchestrator is asking Pedro.
+**A new corpus**, 41,364 lines in five presets, also on round 4's code. No verdict is weaker than on `dev`:
+- **Hidden commands** (`-S '-S "sudo id"'`, `\_sudo`, `s\udo`, `-Ssudo id` and others) behind every `-S` and `-C` form, 0 to 40 times. Under Full Access 2,392 lines go from Allow to an exhausted Ask, and in each preset 365 go from an exhausted Ask to a Deny.
+- **Hidden behind an option's `=`** (`script -Z … --quiet=-csudo f`, and the same with `env`, `nice`, `flock` and `env script`): 277 lines go from Allow to an exhausted Ask under Full Access.
+- **The price:** 8,892 ordinary lines, with 0 to 100 further words, now also with clusters such as `ls -la`, `tar -xzf a.tgz` and `gcc -Wall -O2 a.c`, and `./configure --cflags=-Wall`. **172 newly ask under Full Access.** All 172 begin with `env -Z` (an option the engine doesn't know) and have 22 words or more. None of the lines with `env`, `env -i`, `env -u X`, `env A=1`, `env -S`, `env -v`, `env -P /bin`, `env -0`, `nohup env` or `xargs env` does. Round 3 was measured on fewer kinds of lines, without the clusters: 96 of 3,640. The orchestrator is asking Pedro.
 
 ### Two lines that a first run showed as weaker
 In a first run, two lines that `dev` denies were an exhausted Ask in every preset. They are `env -Z A=<120,000 a> --chdir=/d` and `… --chdir /d`, each before a `grep` of a credential file. A third line, `env -Z A=<40,000 a> --chdir /d`, moved from an ordinary Ask to an exhausted one in the same run.
