@@ -97,10 +97,10 @@ const START_SOONER: [u32; 3] = [5, 7, 11];
 ///
 /// Once isn't enough. A daemon that is ending stops listening first and gives
 /// up its lock last, and a daemon started in between ends because of that
-/// lock. The hook's answer doesn't tell: the old daemon's socket file is still
-/// there, which looks like the new one being ready. So it runs again whatever
-/// it answered, and ever later: a daemon that holds the lock and never listens
-/// isn't met with one start after another.
+/// lock. The hook's answer doesn't always tell: it stops waiting for a daemon
+/// that is slow to reach the lock. So it runs again whatever it answered, and
+/// ever later: a daemon that holds the lock and never listens isn't met with
+/// one start after another.
 fn starts(attempt: u32) -> bool {
     attempt % START_EVERY == 1 || START_SOONER.contains(&attempt)
 }
@@ -130,10 +130,13 @@ enum Ended {
     Refused(ConnectionState),
 }
 
+/// Whether a failed start may pass, because another daemon is there: it holds
+/// the lock that the new one needed, or it listens. The socket's file alone
+/// says nothing, since a daemon that crashed leaves it behind.
+///
 /// `InvalidInput` is the hook refusing to start anything (the app's
-/// `ATRIUM_DAEMON`): trying again gives the same answer, whatever an earlier
-/// daemon left at the socket's path.
-fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
+/// `ATRIUM_DAEMON`): trying again gives the same answer, whoever listens.
+async fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
     if error.kind() == io::ErrorKind::InvalidInput {
         return false;
     }
@@ -141,7 +144,15 @@ fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
         || error
             .to_string()
             .contains("another daemon is already running")
-        || socket.exists()
+        || is_listened_on(socket).await
+}
+
+/// Linux answers `WouldBlock` for a daemon whose queue of connections is full.
+async fn is_listened_on(socket: &Path) -> bool {
+    match within(UnixStream::connect(socket)).await {
+        Ok(_) => true,
+        Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+    }
 }
 
 /// Reduces a potentially multi-line start-up error (e.g. a log or stderr tail)
@@ -266,7 +277,7 @@ pub(crate) async fn run(
                     let failure = match tokio::task::spawn_blocking(move || start()).await {
                         Ok(Ok(())) => None,
                         Ok(Err(error)) => {
-                            if is_transient_start_error(&error, &options.socket) {
+                            if is_transient_start_error(&error, &options.socket).await {
                                 None
                             } else {
                                 Some(one_line_failure(&error))
