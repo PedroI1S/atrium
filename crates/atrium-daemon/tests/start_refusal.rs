@@ -70,9 +70,36 @@ fn run_atriumd(home: &Path) -> std::process::Output {
     child.wait_with_output().expect("atriumd's output")
 }
 
+/// Whether `process` is the daemon of `paths`, a home that only one test has:
+/// it wrote its own identity into the lock file, or it listens on the socket.
+fn is_daemon_of(paths: &Paths, process: &ProcessIdentity) -> bool {
+    let holds_lock = std::fs::read(&paths.lock)
+        .ok()
+        .and_then(|lock| serde_json::from_slice::<ProcessIdentity>(&lock).ok())
+        .is_some_and(|holder| holder == *process);
+    // The socket names only a pid, so look again whose it is.
+    holds_lock
+        || (listener(&paths.socket).is_ok_and(|pid| pid == Some(process.pid))
+            && matches!(identify(process.pid), Ok(Some(now)) if now == *process))
+}
+
+/// The pid of the process that listens on `socket`. Not for a thread that runs
+/// async code.
+fn listener(socket: &Path) -> std::io::Result<Option<u32>> {
+    let peer = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?
+        .block_on(tokio::net::UnixStream::connect(socket))?
+        .peer_cred()?;
+    Ok(peer.pid().and_then(|pid| u32::try_from(pid).ok()))
+}
+
 /// The daemons that a test's start hook starts. All of them should refuse; one
 /// that didn't is killed when this drops, which first waits for a hook that is
 /// still running. So drop it before the lock that the daemons must meet.
+///
+/// Only a process that is shown to be the daemon of the test's own home is
+/// killed. A pid alone shows nothing: it may be another program's by now.
 #[derive(Default)]
 struct Daemons(Arc<Mutex<Started>>);
 
@@ -88,19 +115,27 @@ impl Daemons {
     fn hook(&self, program: &'static str, args: Vec<String>, paths: &Paths) -> StartDaemon {
         let started = self.0.clone();
         let log = paths.logs_dir.join("atriumd.log");
-        let socket = paths.socket.clone();
+        let paths = paths.clone();
         Arc::new(move || {
             let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
             if started.over {
                 return Err(std::io::Error::other("the test is over"));
             }
-            let pid = spawn_detached_wait(Path::new(program), &args, &log, &socket, SOON)?;
-            // It didn't refuse. The pid may be another program's by now.
-            let atriumd = std::fs::canonicalize(env!("CARGO_BIN_EXE_atriumd"))?;
-            if let Ok(Some(process)) = identify(pid)
-                && process.executable == atriumd
-            {
-                started.running.push(process);
+            let pid = spawn_detached_wait(Path::new(program), &args, &log, &paths.socket, SOON)?;
+            // It didn't refuse, or not yet: a slow one may still be `env`. So
+            // look until it is the daemon of this home, or has ended. If it is
+            // neither for so long, it is left alone.
+            let end = Instant::now() + SOON;
+            loop {
+                match identify(pid) {
+                    Ok(None) => break,
+                    Ok(Some(process)) if is_daemon_of(&paths, &process) => {
+                        started.running.push(process);
+                        break;
+                    }
+                    _ if Instant::now() >= end => break,
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
             }
             Ok(())
         })
@@ -412,11 +447,12 @@ async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
     let seen = connection.clone();
     // Only the first call starts a real daemon: the lock is still held then,
     // so none is left running. The client waits for the hook, so its state is
-    // that of the attempt that called it.
+    // that of the attempt that called it. The hook may run before the test has
+    // the connection, and then waits for it.
     let hook: StartDaemon = Arc::new(move || {
         let mut answer = Ok(());
         first.call_once(|| answer = inner());
-        let _ = started.send(seen.get().map(|state| state.borrow().clone()));
+        let _ = started.send(seen.wait().borrow().clone());
         answer
     });
     let client = Client::start(ClientOptions {
@@ -425,7 +461,6 @@ async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
         role: ClientRole::Dev,
         start_daemon: Some(hook),
     });
-
     let _ = connection.set(client.connection());
 
     timeout(SOON, starts.recv())
@@ -446,7 +481,7 @@ async fn a_daemon_that_met_an_ending_one_is_soon_started_again() {
         .expect("the hook runs again")
         .expect("hook alive");
     assert!(
-        matches!(again, Some(ConnectionState::Connecting { attempt }) if attempt < 20),
+        matches!(again, ConnectionState::Connecting { attempt } if attempt < 20),
         "the hook runs again soon, not at {again:?}"
     );
     assert!(
