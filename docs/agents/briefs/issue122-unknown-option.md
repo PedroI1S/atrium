@@ -10,6 +10,7 @@ A search that is a hard deny stays one when the line also has an option that Atr
 - `crates/atrium-core/src/policy/v4/tools.rs`
 - `crates/atrium-core/src/policy/v4/tools/{trees,options,tests}.rs`
 - `crates/atrium-core/src/policy/v4/paths/{command,recursive,p2_tests}.rs`
+- `crates/atrium-core/src/policy/v4/evaluate.rs` (since review round 1: only which Unread parts stop a `cd` from being followed)
 - `crates/atrium-core/tests/issue122_unknown_option.rs` (new)
 - `docs/agents/handoffs/issue122-unknown-option.md`
 
@@ -30,7 +31,7 @@ A search that is a hard deny stays one when the line also has an option that Atr
 Each fails without its rule; say in the handoff which change to the code shows it.
 
 ## Not here
-`crates/atrium-core/src/policy/v4/evaluate/**` and `v4/lex/**` (#109), `crates/atrium-core/src/policy/tools.rs` and `crates/atrium-core/tests/m1_gate_r3_tools.rs` (#28), how a bare `--context` is read (the rest of #28, after this), and the contracts. If a contract text is wrong, write it in the handoff.
+The folder `crates/atrium-core/src/policy/v4/evaluate/**` and `v4/lex/**` (#109), `crates/atrium-core/src/policy/tools.rs` and `crates/atrium-core/tests/m1_gate_r3_tools.rs` (#28), how a bare `--context` is read (the rest of #28, after this), and the contracts. If a contract text is wrong, write it in the handoff.
 
 ## Never
 A real provider (`claude`, `codex`, `agy`), a real credential path, or code or test data in a shell heredoc or script: every change goes through the edit tools, scratch programs included. No push, no merge, no other branch.
