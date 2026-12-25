@@ -97,10 +97,10 @@ const START_SOONER: [u32; 3] = [5, 7, 11];
 ///
 /// Once isn't enough. A daemon that is ending stops listening first and gives
 /// up its lock last, and a daemon started in between ends because of that
-/// lock. The hook's answer doesn't tell: the old daemon's socket file is still
-/// there, which looks like the new one being ready. So it runs again whatever
-/// it answered, and ever later: a daemon that holds the lock and never listens
-/// isn't met with one start after another.
+/// lock. The hook's answer doesn't always tell: it stops waiting for a daemon
+/// that is slow to reach the lock. So it runs again whatever it answered, and
+/// ever later: a daemon that holds the lock and never listens isn't met with
+/// one start after another.
 fn starts(attempt: u32) -> bool {
     attempt % START_EVERY == 1 || START_SOONER.contains(&attempt)
 }
@@ -123,17 +123,28 @@ enum Ended {
     Retry,
     /// It was up and dropped.
     Lost,
-    /// Nothing is listening, it went before the handshake was over, or it has
-    /// no place for the app yet.
+    /// Nothing is listening.
+    Absent,
+    /// Somebody listened, but went before the handshake was over, or has no
+    /// place for the app yet.
     Unreachable,
     /// Not to be retried without being asked.
     Refused(ConnectionState),
 }
 
+/// Whether a failed start may pass, because another daemon is there: it holds
+/// the lock that the new one needed, or it listens. The socket's file alone
+/// says nothing, since a daemon that crashed leaves it behind.
+///
+/// `listened` is what the attempt before the start found. Only if nobody did
+/// is the socket tried again, for a daemon that came up meanwhile: a full one
+/// would hold a place for that question for seconds, and it may be the one
+/// that the app's next attempt needs. If the daemon has ended since, this
+/// start's error passes, and the next start's doesn't.
+///
 /// `InvalidInput` is the hook refusing to start anything (the app's
-/// `ATRIUM_DAEMON`): trying again gives the same answer, whatever an earlier
-/// daemon left at the socket's path.
-fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
+/// `ATRIUM_DAEMON`): trying again gives the same answer, whoever listens.
+async fn is_transient_start_error(error: &io::Error, listened: bool, socket: &Path) -> bool {
     if error.kind() == io::ErrorKind::InvalidInput {
         return false;
     }
@@ -141,7 +152,8 @@ fn is_transient_start_error(error: &io::Error, socket: &Path) -> bool {
         || error
             .to_string()
             .contains("another daemon is already running")
-        || socket.exists()
+        || listened
+        || within(UnixStream::connect(socket)).await.is_ok()
 }
 
 /// Reduces a potentially multi-line start-up error (e.g. a log or stderr tail)
@@ -259,14 +271,15 @@ pub(crate) async fn run(
                     }
                 }
             }
-            Ended::Unreachable => {
+            ended @ (Ended::Absent | Ended::Unreachable) => {
+                let listened = matches!(ended, Ended::Unreachable);
                 if starts(attempt)
                     && let Some(start) = options.start_daemon.clone()
                 {
                     let failure = match tokio::task::spawn_blocking(move || start()).await {
                         Ok(Ok(())) => None,
                         Ok(Err(error)) => {
-                            if is_transient_start_error(&error, &options.socket) {
+                            if is_transient_start_error(&error, listened, &options.socket).await {
                                 None
                             } else {
                                 Some(one_line_failure(&error))
@@ -326,7 +339,7 @@ async fn connect(
 ) -> Result<Connection, Ended> {
     match verify_socket(&options.socket) {
         Ok(()) => {}
-        Err(SocketError::Missing) => return Err(Ended::Unreachable),
+        Err(SocketError::Missing) => return Err(Ended::Absent),
         Err(SocketError::Unsafe(why)) => {
             return Err(failed(format!(
                 "the daemon's socket at {} isn't safe to use: {why}",
@@ -336,7 +349,11 @@ async fn connect(
     }
     let stream = within(UnixStream::connect(&options.socket))
         .await
-        .map_err(|_| Ended::Unreachable)?;
+        .map_err(|e| match e.kind() {
+            // Linux, when the listener's queue is full.
+            io::ErrorKind::WouldBlock => Ended::Unreachable,
+            _ => Ended::Absent,
+        })?;
     // The checks above were on the path; this one is on the connection
     // itself, whatever the path named by the time it was made.
     same_user(stream.peer_cred().map(|peer| peer.uid()), options)?;

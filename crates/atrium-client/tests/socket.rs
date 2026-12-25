@@ -525,7 +525,7 @@ async fn nothing_listening_calls_the_start_hook_once_and_connects_when_it_can() 
 
 /// A daemon that is ending has closed its listener, but still has its lock
 /// and its socket file. The daemon started meanwhile ends because of the
-/// lock, whether the hook saw that or took the socket file for its own.
+/// lock, whether the hook saw that or had stopped waiting by then.
 #[tokio::test]
 async fn a_start_that_met_an_ending_daemon_is_soon_repeated() {
     for seen in [false, true] {
@@ -561,6 +561,127 @@ async fn a_start_that_met_an_ending_daemon_is_soon_repeated() {
         connected(&client).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
+}
+
+/// A hook whose daemon fails for a reason of its own, not another daemon's
+/// lock.
+fn failing_start() -> StartDaemon {
+    Arc::new(|| {
+        Err(std::io::Error::other(
+            "atriumd: unsafe runtime directory /x/logs: permissions 0755, expected 0700",
+        ))
+    })
+}
+
+/// #82: the file that a crashed daemon left doesn't hide why the new one
+/// failed.
+#[tokio::test]
+async fn a_start_that_fails_for_good_is_shown_despite_an_old_socket_file() {
+    let folder = folder();
+    let socket = folder.path().join("atriumd.sock");
+    drop(UnixListener::bind(&socket).expect("binds"));
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(failing_start()),
+        ..options(socket.clone())
+    });
+    let state = state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
+    assert_eq!(
+        state,
+        ConnectionState::Failed {
+            message: "atriumd: unsafe runtime directory /x/logs: permissions 0755, expected 0700"
+                .into()
+        }
+    );
+    assert!(socket.exists());
+}
+
+/// The next connection, which must come before the client gives up.
+async fn accept_unless_failed(client: &Client, listener: &UnixListener) -> Peer {
+    let mut connection = client.connection();
+    tokio::select! {
+        accepted = soon(listener.accept()) => Peer { stream: accepted.expect("accepts").0 },
+        state = connection.wait_for(|s| matches!(s, ConnectionState::Failed { .. })) => {
+            panic!("{:?}", *state.expect("the client is running"));
+        }
+    }
+}
+
+/// #82: the same failure doesn't matter while another daemon listens. The
+/// client had only met it at a bad moment (here it closes the connection). It
+/// isn't asked again: that would cost a full daemon a place.
+#[tokio::test]
+async fn a_start_that_fails_beside_a_running_daemon_is_not_shown() {
+    let daemon = Daemon::new();
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(failing_start()),
+        ..options(daemon.socket.clone())
+    });
+    drop(accept_unless_failed(&client, &daemon.listener).await);
+    // The next connection is a whole attempt, with its `Hello`.
+    let mut peer = accept_unless_failed(&client, &daemon.listener).await;
+    peer.welcome().await;
+    connected(&client).await;
+}
+
+/// #82: nobody listened at the attempt, and another daemon came up while the
+/// client's own failed.
+#[tokio::test]
+async fn a_start_that_fails_while_another_daemon_comes_up_is_not_shown() {
+    let folder = folder();
+    let socket = folder.path().join("atriumd.sock");
+    let (came_up, mut listeners) = tokio::sync::mpsc::unbounded_channel();
+    let fail = failing_start();
+    let start: StartDaemon = Arc::new({
+        let socket = socket.clone();
+        move || {
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+            listener.set_nonblocking(true)?;
+            let _ = came_up.send(listener);
+            fail()
+        }
+    });
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(start),
+        ..options(socket)
+    });
+    let listener = soon(listeners.recv()).await.expect("the hook ran");
+    let listener = UnixListener::from_std(listener).expect("a listener");
+    // The question whether somebody listens, and then the next attempt.
+    drop(accept_unless_failed(&client, &listener).await);
+    let mut peer = accept_unless_failed(&client, &listener).await;
+    peer.welcome().await;
+    connected(&client).await;
+}
+
+/// #82: the daemon that listened has ended since. The first start's error
+/// passes because of it, and the next one's is shown.
+#[tokio::test]
+async fn a_daemon_that_listened_once_does_not_hide_a_failure_for_ever() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let fail = failing_start();
+    let start: StartDaemon = Arc::new({
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            fail()
+        }
+    });
+    let Daemon {
+        _folder,
+        socket,
+        listener,
+    } = Daemon::new();
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(start),
+        ..options(socket.clone())
+    });
+    let peer = accept_unless_failed(&client, &listener).await;
+    // The listener first: the client goes on once its connection closes.
+    drop(listener);
+    drop(peer);
+    state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(socket.exists());
 }
 
 /// The app's hook refuses an `ATRIUM_DAEMON` that S16 would refuse later. A
