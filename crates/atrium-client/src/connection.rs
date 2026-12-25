@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atrium_protocol::PROTOCOL_VERSION;
+use atrium_protocol::limits::HELLO_TIMEOUT;
 use atrium_protocol::wire::{ClientMessage, ClientRole, ServerMessage, StopMode};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -67,9 +68,16 @@ async fn request(
     }
 }
 
-/// For connecting, each handshake step and each write. Reads have no
-/// deadline: an idle connection is normal.
+/// For connecting and each write. Reads have no deadline once the handshake
+/// is over: an idle connection is normal.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// For the answer to `Hello`. A full daemon lets the app wait for a place
+/// for `HELLO_TIMEOUT` and 1 s more (`APP_PLACE_WAIT` in the daemon's
+/// `server.rs`), so that the places of silent connections free in time. Giving
+/// up before that would put the app at the end of the line again. The other
+/// 2 s are for a slow machine.
+const ANSWER_TIMEOUT: Duration = HELLO_TIMEOUT.saturating_add(Duration::from_secs(1 + 2));
 
 /// The start hook runs on the first failed attempt and every this many
 /// after it.
@@ -206,7 +214,7 @@ pub(crate) async fn run(
                 Some(Control::Reconnect(_)) => Ended::Retry,
                 Some(Control::Shutdown) | None => Ended::Shutdown,
             },
-            connection = connect(&options, &check, None) => match connection {
+            connection = connect(&options, &check, None, ANSWER_TIMEOUT) => match connection {
                 Ok(connection) => {
                     attempt = 0;
                     let since = Instant::now();
@@ -301,11 +309,13 @@ pub(crate) async fn run(
     shared.with_connection(|state| state.close());
 }
 
-/// Connects and shakes hands.
+/// Connects and shakes hands. `patience` is how long the daemon may take to
+/// answer `Hello`: [`ANSWER_TIMEOUT`], or what a test leaves of it.
 async fn connect(
     options: &ClientOptions,
     check: &PeerCheck,
     replace: Option<StopMode>,
+    patience: Duration,
 ) -> Result<Connection, Ended> {
     match verify_socket(&options.socket) {
         Ok(()) => {}
@@ -347,7 +357,7 @@ async fn connect(
         .await
         .map_err(|_| Ended::Unreachable)?;
 
-    let answer = match within(codec::read_control(&mut reader)).await {
+    let answer = match within_limit(patience, codec::read_control(&mut reader)).await {
         Ok(payload) => payload,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             return Err(failed(format!("the daemon's handshake is invalid: {e}")));
@@ -463,7 +473,7 @@ pub async fn replace_hello(
     {
         return Err("not an incompatible App connection".into());
     }
-    match connect(options, &check, Some(mode)).await {
+    match connect(options, &check, Some(mode), ANSWER_TIMEOUT).await {
         Err(Ended::Refused(ConnectionState::Incompatible {
             protocol_version,
             daemon_pid,
@@ -475,7 +485,14 @@ pub async fn replace_hello(
 }
 
 async fn within<T>(io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    tokio::time::timeout(IO_TIMEOUT, io)
+    within_limit(IO_TIMEOUT, io).await
+}
+
+async fn within_limit<T>(
+    limit: Duration,
+    io: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(limit, io)
         .await
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
@@ -783,6 +800,116 @@ mod tests {
         assert!(matches!(answer, Err(Ended::Unreachable)));
         #[cfg(target_os = "linux")]
         assert!(answer.is_ok());
+    }
+
+    /// The daemon's `APP_PLACE_WAIT`, read from its source: the client doesn't
+    /// depend on the daemon, and the two must not drift apart unnoticed.
+    fn app_place_wait() -> Duration {
+        let more = include_str!("../../atrium-daemon/src/server.rs")
+            .split_once(
+                "const APP_PLACE_WAIT: Duration = HELLO_TIMEOUT.saturating_add(Duration::from_secs(",
+            )
+            .and_then(|(_, rest)| rest.split_once("));"))
+            .and_then(|(seconds, _)| seconds.parse().ok())
+            .expect("APP_PLACE_WAIT is written another way: read it here, and keep ANSWER_TIMEOUT above it");
+        HELLO_TIMEOUT + Duration::from_secs(more)
+    }
+
+    #[test]
+    fn the_client_waits_longer_than_a_full_daemon_lets_the_app_wait() {
+        let margin = Duration::from_secs(1);
+        assert!(
+            ANSWER_TIMEOUT >= app_place_wait() + margin,
+            "the client waits {ANSWER_TIMEOUT:?}, the daemon {:?}",
+            app_place_wait()
+        );
+    }
+
+    /// A listening daemon and the app's options for it.
+    fn daemon() -> (tempfile::TempDir, tokio::net::UnixListener, ClientOptions) {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = folder.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let options = ClientOptions {
+            socket,
+            ..options(ClientRole::App)
+        };
+        (folder, listener, options)
+    }
+
+    fn passes() -> PeerCheck {
+        Arc::new(|_| {
+            Ok(crate::CheckedPeer {
+                pid: Some(42),
+                executable: "/safe/atriumd".into(),
+            })
+        })
+    }
+
+    /// The longest wait the daemon allows, without the seconds: the app has
+    /// only what is left of its limit after them. That is nothing if the
+    /// limit is too short, however fast or slow the machine is.
+    #[tokio::test]
+    async fn the_app_gets_the_place_of_a_silent_connection_on_its_first_try() {
+        use atrium_protocol::limits::MAX_CONNECTIONS;
+        let (_folder, listener, options) = daemon();
+        let places = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let client = UnixStream::connect(&options.socket).await.unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let place = places.clone().try_acquire_owned().unwrap();
+            silent.push((client, stream, place));
+        }
+        let full_daemon = async {
+            let (mut app, _) = listener.accept().await.unwrap();
+            assert!(places.try_acquire().is_err(), "every place is taken");
+            // `Hello` is there, so the app waits for its answer. A limit that
+            // is already over ends before this does.
+            app.readable().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The silent connections reach `HELLO_TIMEOUT`.
+            drop(silent);
+            let _place = places.acquire().await.unwrap();
+            codec::read_control(&mut app).await.unwrap();
+            let welcome = serde_json::to_vec(&ServerMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: "0.1.0".into(),
+                daemon_pid: 42,
+                role: ClientRole::App,
+            })
+            .unwrap();
+            let mut frame = (welcome.len() as u32 + 1).to_be_bytes().to_vec();
+            frame.push(0);
+            frame.extend_from_slice(&welcome);
+            // Fails when the app has given up, which is asserted below.
+            let _ = app.write_all(&frame).await;
+        };
+        let left = ANSWER_TIMEOUT.saturating_sub(app_place_wait());
+        let check = passes();
+        let (connection, ()) = tokio::join!(connect(&options, &check, None, left), full_daemon);
+        assert!(connection.is_ok(), "the app gave up before its place freed");
+    }
+
+    /// `run` then does what it does whenever a daemon is unreachable.
+    #[tokio::test]
+    async fn a_daemon_that_never_answers_is_given_up_when_the_wait_is_over() {
+        let (_folder, listener, options) = daemon();
+        let patience = Duration::from_millis(100);
+        let check = passes();
+        let started = Instant::now();
+        // `join!` keeps the accepted connection open until both are done.
+        let (connection, _app) = tokio::join!(
+            tokio::time::timeout(IO_TIMEOUT, connect(&options, &check, None, patience)),
+            listener.accept()
+        );
+        assert!(matches!(
+            connection.expect("no other limit applies"),
+            Err(Ended::Unreachable)
+        ));
+        assert!(started.elapsed() >= patience);
     }
 
     /// The first start may meet the lock of a daemon that is ending. The next
