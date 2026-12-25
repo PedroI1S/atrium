@@ -1,9 +1,9 @@
 // The connection to the daemon, when it isn't simply connected: a quiet line in the frame.
-// An older daemon (contract §10) is replaced from here: once its turns finish, or now.
+// A daemon of another version (contract §10) is replaced from here: once its turns finish, or now.
 
 import { Show, createSignal } from "solid-js";
 import { daemon, reconnect, replaceDaemon } from "../daemon/client";
-import type { ConnectionState } from "../daemon/types";
+import { PROTOCOL_VERSION, type ConnectionState } from "../daemon/types";
 import { showToast } from "../state";
 import { isPopout } from "../windows";
 
@@ -49,7 +49,16 @@ export function ConnectionBanner() {
         <span class="dot" data-state={state().type === "connecting" ? "running" : "failed"} aria-hidden="true" />
         {(() => {
           const s = state();
-          if (s.type === "incompatible") return <Upgrade state={s} />;
+          if (s.type === "incompatible") {
+            if (s.protocol_version !== PROTOCOL_VERSION) return <Upgrade state={s} />;
+            // No restart here: `replace_daemon` refuses to stop a daemon of the app's own version.
+            return (
+              <>
+                <span class="cb-text"><b>The background service refused this app</b><span>Its answer: {s.message}</span></span>
+                <button type="button" class="btn sm" onClick={reconnect}>Try again</button>
+              </>
+            );
+          }
           if (s.type === "failed") {
             return (
               <>
