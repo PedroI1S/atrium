@@ -35,7 +35,7 @@ A fast, lightweight agent development environment written in Rust. It wraps the 
 | Audience | Personal first, kept clean enough to open-source later |
 | Editor AI | Optional and off until you pick a provider: Copilot-style ghost text, next-edit prediction, ⌘K inline edit. Backends: Copilot LSP, your own local server (never bundled or auto-started), remote APIs, free hosted models (`untrusted`: manual only, current file only). Context engine in `atriumd`; the one place it calls models directly (3.21) |
 | Databases | SQLite/libSQL + PostgreSQL: query editor, drawDB-style schema diagram with design → migration, Drizzle Studio-style table view with staged edits; agents get read-only `db_*` tools, writes go through approvals (3.19) |
-| Build team | Opus 5.5 orchestrates; Sol 6.1 (backend), Sonnet 5.5 (frontend), Argon (systems/security), Gemini 4 Hydrogen (utility; it replaced 3.8 Flash, D-068), Gemini 4 Neon (on rodrigo's shifts: Hydrogen's roles and the heavy work, D-134), Astra (gates/escalation). Cross-provider review, contract-first parallel fan-out. See section 8. |
+| Build team | Opus 5.6 orchestrates; Sol 6.1 (backend), Sonnet 5.5 (frontend), Argon (systems/security), Gemini 4 Hydrogen (utility; it replaced 3.8 Flash, D-068), Gemini 4 Neon (on rodrigo's shifts: Hydrogen's roles and the heavy work, D-134), Astra (gates/escalation). Cross-provider review, contract-first parallel fan-out. See section 8. |
 
 ## 2. Landscape (what we borrow / where we differ)
 
@@ -412,7 +412,7 @@ backend    = "codex:gpt-6.1-sol"
 frontend   = "claude:sonnet-5.5"
 systems    = "agy:gemini-4-argon-high"
 utility    = "agy:gemini-3.8-flash-medium" # tests, docs, triage, summaries
-escalation = ["claude:opus-5.5", "codex:gpt-6-astra", "agy:gemini-4-argon-high"]
+escalation = ["claude:opus-5.6", "codex:gpt-6-astra", "agy:gemini-4-argon-high"]
 
 [routing.rules]
 review_cross_provider = true   # reviewer is never the author's provider
@@ -883,13 +883,15 @@ This section covers building Atrium with a team of agents. The same rules later 
 
 | Model | Provider / runs through | Profile | Role on this project |
 |---|---|---|---|
-| **Claude Opus 5.5** | Anthropic / Claude Code | Strongest Claude; best long-context reasoning and judgment | **Orchestrator / tech lead.** Plan, contracts, task breakdown, integration, final review of contract-touching changes. Exactly one instance. |
+| **Claude Opus 5.6** | Anthropic / Claude Code | Strongest Claude; best long-context reasoning and judgment | **Orchestrator / tech lead.** Plan, contracts, task breakdown, integration, final review of contract-touching changes. Exactly one instance. |
 | **GPT-6 Astra** | OpenAI / Codex | OpenAI flagship for coding, computer use and security; expensive (~$10/$50 per M tokens) | **Second-opinion architect and escalation.** Milestone gate reviews, the hardest debugging, security review. Used sparingly. |
 | **Gemini 4 Argon** | Google / Antigravity (`agy`) | Google's new frontier model, pitched at coding, migrations and cyber defense (~$2/$10 intro) | **Systems and security specialist.** Sandbox/FFI/unsafe work, adversarial testing of policy and isolation, the Antigravity and ACP adapters. |
 | **GPT-6.1 Sol** | OpenAI / Codex | Close to Astra on agentic coding at ~1/5 the price; slower output (~$2/$10) | **Backend workhorse.** Most Rust crates. Long, well-specified background tasks. |
 | **Claude Sonnet 5.5** | Anthropic / Claude Code | Fast, strong coder, good at UI iteration | **Frontend + Claude-integration workhorse.** SolidJS UI, Tauri bridge, Claude adapter, mid-tier reviews. |
 | **Gemini 4 Hydrogen** | Google / Antigravity (`agy`) | Took Gemini 3.8 Flash's place on 2026-11-13 (D-068); its price and profile are not calibrated yet (8.6) | **High-volume utility.** Tests, fixtures, docs, boilerplate, codebase exploration, check-failure triage, handoff/commit summaries. |
 | **Gemini 4 Neon** | Google / Antigravity (`agy`) | Took Hydrogen's place on rodrigo's shifts on 2026-11-21 (D-134); not calibrated yet (8.6) | **Hydrogen's roles plus the heavy work** on rodrigo's shifts: writers, escalations and security fixes (`gemini-4-neon-high`), utility work (`gemini-4-neon-medium`). Reviewed cross-provider by Codex (D-124). |
+
+**Claude Opus 5.6 replaced Opus 5.5 in this roster on 2026-12-23 (D-P015).** Records written before that name Opus 5.5 and are left as they were.
 
 **Gemini 4 Hydrogen replaced Gemini 3.8 Flash in this roster on 2026-11-13 (D-068).** Records written before that (briefs, reviews, decisions, the M1 contract's task table) name Flash and are left as they were; where one of them gives Flash a role that is still open, read Hydrogen.
 
@@ -899,17 +901,17 @@ Prices and positioning come from vendor announcements and early reviews (Sept–
 
 | Task type | Primary | Fallback | Reviewer (always a different provider) |
 |---|---|---|---|
-| Architecture, crate boundaries, protocol types, traits, task breakdown | Opus 5.5 | Astra | Astra (gate review) |
+| Architecture, crate boundaries, protocol types, traits, task breakdown | Opus 5.6 | Astra | Astra (gate review) |
 | Rust core/backend (daemon, store, git, env, checks, scheduler) | Sol 6.1 | Sonnet 5.5 | Sonnet 5.5; Opus if a contract is touched |
 | Systems / FFI / `unsafe` / sandbox / vsock / guest | Argon | Astra | Astra + Opus |
 | Frontend (SolidJS, CodeMirror, xterm, canvas, Tauri bridge) | Sonnet 5.5 | Sol 6.1 | Sol 6.1, plus screenshots as evidence |
-| Claude adapter | Sonnet 5.5 | Opus 5.5 | Sol 6.1 |
+| Claude adapter | Sonnet 5.5 | Opus 5.6 | Sol 6.1 |
 | Codex adapter | Sol 6.1 | Astra | Sonnet 5.5 |
 | Antigravity adapter (`agy` stream-json), OpenCode adapter (`opencode serve`) and ACP adapter | Argon | Hydrogen | Sonnet 5.5 |
 | Tests, fixtures, recorded protocol transcripts, docs, boilerplate | Hydrogen | Sonnet 5.5 | Spot-check by the owner of the code under test |
 | Codebase exploration, summaries, triage of failing checks | Hydrogen | n/a | n/a |
 | Security review (policy, hard-deny, MCP tokens, socket permissions, sandbox, browser isolation) | Argon **and** Astra | n/a | Opus integrates the findings |
-| Performance profiling and optimization | Astra | Opus 5.5 | Sol or Sonnet |
+| Performance profiling and optimization | Astra | Opus 5.6 | Sol or Sonnet |
 | Hard bugs (after escalation) | Opus or Astra (whichever is from the other provider than the author) | Argon | n/a |
 
 **Pairing rule:** the reviewer is never from the author's provider (Anthropic ↔ OpenAI ↔ Google). Different models catch different bugs.
@@ -917,7 +919,7 @@ Prices and positioning come from vendor announcements and early reviews (Sept–
 ### 8.3 Escalation ladder
 
 ```
-Hydrogen   →  Sonnet 5.5 / Sol 6.1  →  Opus 5.5 / Argon / Astra
+Hydrogen   →  Sonnet 5.5 / Sol 6.1  →  Opus 5.6 / Argon / Astra
  (cheap)        (workhorses)              (frontier, scarce)
 ```
 
@@ -968,7 +970,7 @@ Hydrogen   →  Sonnet 5.5 / Sol 6.1  →  Opus 5.5 / Argon / Astra
 
 | Model | Max parallel |
 |---|---|
-| Opus 5.5 | 1 (orchestrator) |
+| Opus 5.6 | 1 (orchestrator) |
 | Astra | 1, gates and escalations only |
 | Argon | 2 |
 | Sol 6.1 | 3 |
@@ -1014,7 +1016,7 @@ Model: <primary> · Reviewer: <other provider> · Depends on: <ids>
 
 ### 8.5 Assignments by milestone
 
-| Milestone | Opus 5.5 | Sol 6.1 | Sonnet 5.5 | Argon | Hydrogen | Astra |
+| Milestone | Opus 5.6 | Sol 6.1 | Sonnet 5.5 | Argon | Hydrogen | Astra |
 |---|---|---|---|---|---|---|
 | **M0 spikes** | Event enum and normalization; picks the winner of each spike; token architecture for the UI shell | Codex app-server client; daemon socket + replay spike | Claude stream-json + control protocol; CDP screencast → canvas; streaming perf; **UI shell + visual directions** | `agy` stream-json client + ACP client | Recorded protocol transcripts as fixtures; spike reports | Review of the M0 findings and architecture |
 | **M1 daemon + Home + attention** | Protocol, store schema, thread state machine, policy model | `atriumd`, store, `atrium-client`, lifecycle, policy engine | Tauri shell, tray, Home chat UI, inbox, approval queue, question forms | Adversarial tests for the hard-deny list and approval rules; socket permissions | Unit tests, docs, protocol TS generation checks | Gate review |
@@ -1037,7 +1039,7 @@ Model: <primary> · Reviewer: <other provider> · Depends on: <ids>
 
 ### 8.7 Running the orchestration from Claude Code
 
-Until Atrium can build itself, the orchestrator is a **Claude Code session on Opus 5.5** (this one). Workers run headless in the background, each in its own worktree. Claude Code notifies the orchestrator when each worker finishes, so it never has to poll. MonoCode stays available for watching workers and as a fallback.
+Until Atrium can build itself, the orchestrator is a **Claude Code session on Opus 5.6** (this one). Workers run headless in the background, each in its own worktree. Claude Code notifies the orchestrator when each worker finishes, so it never has to poll. MonoCode stays available for watching workers and as a fallback.
 
 **Why Claude Code rather than MonoCode's `/operator`:**
 - **Reliable wake-ups**: background agents and background shell commands notify the orchestrator when they exit. MonoCode's operator CLI only works during an active turn, and it was unclear whether completion reports wake it.
@@ -1049,7 +1051,7 @@ Until Atrium can build itself, the orchestrator is a **Claude Code session on Op
 
 | Model | Launch (verified 2026-10-22 smoke test, task `M0-00`) |
 |---|---|
-| Sonnet 5.5 / Opus 5.5 | Claude Code subagent (`Agent`, model `sonnet`/`opus`, background), told to work only in its worktree path |
+| Sonnet 5.5 / Opus 5.6 | Claude Code subagent (`Agent`, model `sonnet`/`opus`, background), told to work only in its worktree path |
 | GPT-6.1 Sol / GPT-6 Astra | `scripts/agent-run codex <model> <id> <prompt-file>` runs `codex exec -m <model> -C <worktree> -s workspace-write -c sandbox_workspace_write.network_access=true --json -o <last.md>` |
 | Gemini 4 Argon / Gemini 4 Hydrogen | `scripts/agent-run agy <model> <id> <prompt-file>` runs `agy -p --model <model> --mode accept-edits --dangerously-skip-permissions --output-format stream-json` with cwd = worktree, **guarded by the policy hook** |
 
