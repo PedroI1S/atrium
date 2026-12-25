@@ -4239,10 +4239,6 @@ fn read_env_options(
     let mut moved = false;
     // `doubt` comes from such words, not from an unknown option
     let mut by_moves = false;
-    // The words that no text gave, and whether an `-exec` is among those
-    // kept in doubt: its end is one of them too, never a text's `;` or `+`.
-    let mut outer = todo.len();
-    let mut exec = false;
     // the next word is a text that was split into itself
     let mut as_split = false;
     macro_rules! emit {
@@ -4315,10 +4311,7 @@ fn read_env_options(
             }
         }};
     }
-    while !todo.is_empty() {
-        let outside = todo.len() <= outer;
-        let Some(mut w) = todo.pop() else { break };
-        outer = outer.min(todo.len());
+    while let Some(mut w) = todo.pop() {
         if spent(m, w.len().saturating_mul(3)) {
             return opaque;
         }
@@ -4379,10 +4372,6 @@ fn read_env_options(
                 continue;
             }
         }
-        if doubt && !outside && exec && (w == ";" || w == "+") {
-            w = "_".to_string();
-        }
-        exec |= doubt && outside && matches!(&*w, "-exec" | "-execdir" | "-ok" | "-okdir");
         if w == "-" && !doubt && !assigned {
             *folders = Folders::default();
             dashed = true;
