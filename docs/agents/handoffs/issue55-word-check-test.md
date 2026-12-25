@@ -62,6 +62,14 @@ To run it (in fish, from the worktree):
 env CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo test -p atrium-core --test m1_gate_r3_tools -- --nocapture
 ```
 
+The two tests on roots of 40, 95 and 140 characters, each with 0 and 200 siblings (one command, in fish):
+
+```
+for r in 40:0 40:200 95:0 95:200 140:0 140:200; echo "root $r"; env ATRIUM_TEST_ROOT=$r CARGO_TARGET_DIR=/Users/pedro/.t-55 cargo test -p atrium-core --test m1_gate_r3_tools -- m2s1_06_the_word_check_keeps m2s1_06_the_word_check_never --nocapture; end
+```
+
+Result: to be recorded by the orchestrator.
+
 ## Not covered
 - macOS only; nothing was run on Linux.
 - More than 4,096 entries in one folder above home is a different limit (a listing cap, not the budget), and I didn't try it.

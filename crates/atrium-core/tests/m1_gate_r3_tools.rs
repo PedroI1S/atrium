@@ -166,8 +166,8 @@ const LEAST_STEP: usize = 32 * 1024;
 
 /// What a line with a search gets over the least budget of the same line
 /// with a cheap one. A check that takes at most an eighth of what is left
-/// fits the first. One that takes an eighth of the whole call (about 0.5 MiB
-/// on these lines) doesn't fit the last.
+/// fits the first. One that takes an eighth of the whole call (1 MiB)
+/// doesn't fit the last.
 const MARGINS: [usize; 2] = [64 * 1024, 256 * 1024];
 
 /// The temp world: a fake home with credentials, Atrium's data inside home
@@ -251,6 +251,11 @@ impl World {
         &self.t.home
     }
 
+    /// The length of the path of the folder that holds home.
+    fn root_len(&self) -> usize {
+        self.home().parent().unwrap().as_os_str().len()
+    }
+
     fn link(&self, target: impl AsRef<Path>, at: &str) {
         let at = self.proj.join(at);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
@@ -312,16 +317,22 @@ impl World {
     }
 
     /// The least memory budget from `from` on, to `LEAST_STEP`, at which
-    /// `line` is `want` under `s`. It holds everything that depends on where
-    /// the world lies: the length of its path and the entries of every
-    /// folder above it (D-145).
-    fn least_alloc(&self, s: &Setting, line: &str, want: Want, from: usize) -> usize {
+    /// `line` (named `name` in the panic if none does) is `want` under `s`. It holds
+    /// everything that depends on where the world lies: the length of its
+    /// path and the entries of every folder above it (D-145).
+    fn least_alloc(&self, s: &Setting, name: &str, line: &str, want: Want, from: usize) -> usize {
         let is = |alloc: usize| matches(&self.verdict_on(s, line, alloc), want);
         let (mut lo, mut step) = (from, 512 * 1024);
         while !is(lo + step) {
             lo += step;
             step *= 2;
-            assert!(lo < 64 * 1024 * 1024, "never {want:?}, whatever the budget");
+            assert!(
+                lo < 64 * 1024 * 1024,
+                "{name} [{}], root of {}: never {want:?}, whatever the budget; report so far:\n{}",
+                s.label,
+                self.root_len(),
+                self.report.join("\n")
+            );
         }
         let mut hi = lo + step;
         while hi - lo > LEAST_STEP {
@@ -338,7 +349,7 @@ impl World {
         for s in settings {
             let d = self.verdict_on(s, line, alloc);
             if !matches(&d, Want::Hard("credential-read")) {
-                let root = self.home().parent().unwrap().as_os_str().len();
+                let root = self.root_len();
                 self.report.push(format!(
                     "{name} [{}] on {alloc} bytes, root of {root}: got {}",
                     s.label,
@@ -1741,7 +1752,7 @@ fn roots() -> Vec<(usize, usize)> {
 }
 
 fn word_check_keeps_its_hits_and_its_share(mut w: World) {
-    let root = w.home().parent().unwrap().as_os_str().len();
+    let root = w.root_len();
     w.link(w.home().join(".ssh/id_rsa"), "sub/klink");
     w.dir("big");
     w.link(w.home().join(".ssh/id_rsa"), "big/a_klink");
@@ -1760,7 +1771,8 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
     let paths = format!("{} ", "/a".repeat(2000)).repeat(2) + "sub/klink";
     let before = format!("rg {paths} {words}");
     let after = format!("rg {words}{paths}");
-    let least = w.least_alloc(&full_access(), &before, Want::Hard("credential-read"), 0);
+    let want = Want::Hard("credential-read");
+    let least = w.least_alloc(&full_access(), "stair, link first", &before, want, 0);
     let stair_on = (least + MARGINS[0]) * 8 / 7;
     w.hard_on(&settings, "stair", &after, stair_on);
     let line = "rg -g big/* '^' empty";
@@ -1778,14 +1790,14 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
         if ran_out(&d) {
             break;
         }
-        assert!(files < 400, "the check never ran out");
+        assert!(files < 400, "root of {root}: the check never ran out");
     }
     w.cmd(&blocked, line, Want::Hard("credential-read"));
     // so it does on the least budget that finds it
-    let hit = w.least_alloc(&home(), line, Want::Hard("credential-read"), 0);
+    let hit = w.least_alloc(&home(), "hit in big", line, want, 0);
     assert!(
         ran_out(&w.verdict_on(&full_access(), line, hit)),
-        "the check found its hit only when it read all"
+        "root of {root}: the check found its hit only when it read all"
     );
     // round 11, finding 1: after earlier words spent most of the call's
     // budget, the check takes at most an eighth of what is left, so a hard
@@ -1808,7 +1820,7 @@ fn word_check_keeps_its_hits_and_its_share(mut w: World) {
         // measured for each line, so it doesn't move with the root (issue
         // 55).
         let cheap = format!("{cat}; rg -g nofile '^' empty; cat ~/.ssh/id_rsa");
-        least = w.least_alloc(&settings[1], &cheap, Want::Hard("credential-read"), least);
+        least = w.least_alloc(&settings[1], &format!("n={n}, cheap"), &cheap, want, least);
         edges.push(least);
         for more in MARGINS {
             let name = format!("n={n}, {least} + {more}");
@@ -1859,7 +1871,8 @@ fn word_check_never_grows_the_calls_list(mut w: World) {
         // length (for the time it takes) is also compared without it, at
         // the edge of the budget, as in the test above.
         if m % 500 == 0 {
-            least = w.least_alloc(&home(), &cheap, Want::Hard("credential-read"), least);
+            let want = Want::Hard("credential-read");
+            least = w.least_alloc(&home(), &format!("m={m}, cheap"), &cheap, want, least);
             for more in MARGINS {
                 let name = format!("m={m}, {least} + {more}");
                 w.hard_on(&[home()], &name, &dear, least + more);
