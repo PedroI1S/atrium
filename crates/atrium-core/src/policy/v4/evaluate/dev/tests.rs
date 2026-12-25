@@ -2452,10 +2452,11 @@ fn i109_the_cost_grows_with_the_line() {
 /// only exhausted now.
 #[test]
 fn i109_the_new_reading_never_takes_the_budget_of_a_hit() {
-    // (one word to `dev`, and two readings of many words now)
-    let text = "a ".repeat(2_000);
+    // (one long word, read twice for its variable: the only kind of line
+    // found where that costs more than `dev`'s own reading)
+    let text = "a ".repeat(5_000);
     let lines = [
-        format!("env -S '-S \"x ${{X}} {text}\"'"),
+        format!("env -S '\"x${{X}} {text}\"'"),
         "cat ~/.ssh/id_rsa; sudo id".to_string(),
     ];
     let protected = protected();
