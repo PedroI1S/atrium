@@ -4,6 +4,7 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -669,11 +670,16 @@ async fn full_storage_interrupts_running_turns_and_refuses_new_ones() {
         }
     );
     assert_eq!(busy_script.command().await, SessionCommand::Shutdown);
-    // What it still streams is refused, and its closing events are stored
-    // all the same, continuing the stored sequence.
+    // What it still streams is refused, and with it everything the session
+    // sends later, or its history would have a hole: the daemon stores the
+    // closing events itself, continuing the stored sequence. The daemon reads
+    // the events in batches, and nothing visible here says where one ends. So
+    // more closing events follow than fit in the delta's batch: whatever the
+    // timing, some come in a batch of their own, which the store would take.
     busy_script.delta("m", "more").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    busy_script.turn_done(1).await;
+    for _ in 0..atrium_agents::EVENT_BUFFER {
+        busy_script.turn_done(1).await;
+    }
     busy_script.ended(Some(0)).await;
     soon(async {
         while kinds(&wire.history(&busy).await).last() != Some(&"session_ended") {
@@ -696,7 +702,7 @@ async fn full_storage_interrupts_running_turns_and_refuses_new_ones() {
     }
 
     // The inbox says so, first.
-    let items = inbox(&mut wire).await;
+    let items = inbox_when(&mut wire, |items| !items.is_empty()).await;
     assert_eq!(items[0].reason, InboxReason::StorageFull);
     assert_eq!(items[0].thread_id, None);
 
@@ -894,8 +900,11 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     assert_eq!(reply[0].reason, InboxReason::Reply);
     assert_eq!(reply[0].thread_id.as_ref(), Some(&thread));
 
+    // An event's update is sent before the next event is stored, so the last
+    // delta here only proves that the updates of those before it, had there
+    // been any, are on their way.
     watcher.aside.clear();
-    for n in 1..40 {
+    for n in 1..=40 {
         let before = wire.thread(&thread).await.last_event;
         script.delta("m", &format!("{n} ")).await;
         wire.thread_when(&thread, |summary| summary.last_event > before)
@@ -977,8 +986,12 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     .await;
 
     // Archived by one connection: it leaves the list for every watcher,
-    // and its session is told to stop.
+    // and its session is told to stop. The session's task holds the adapter
+    // until it returns, which is after the last update it could send. It may
+    // return at any time from here on (the daemon gives it only so long to
+    // stop), so the holders are counted before.
     watcher.aside.clear();
+    let holders = Arc::strong_count(&rig.adapter);
     wire.ok(DaemonCommand::ArchiveThread {
         thread_id: thread.clone(),
     })
@@ -989,12 +1002,15 @@ async fn the_inbox_stream_follows_threads_without_following_every_token() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["thread_id"], focused.0);
     let seen: Vec<ServerMessage> = watcher.aside.drain(..).collect();
-    assert!(seen.contains(&ServerMessage::ThreadRemoved {
-        thread_id: thread.clone()
-    }));
+    let removed = ServerMessage::ThreadRemoved {
+        thread_id: thread.clone(),
+    };
+    let removed = seen.iter().position(|message| *message == removed);
+    let after = &seen[removed.expect("it was removed")..];
     // Whatever its session does afterwards, no update for it follows.
+    assert!(updates_of(after, &thread).is_empty(), "{after:?}");
     script.die();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    common::until(|| Arc::strong_count(&rig.adapter) < holders).await;
     let items = inbox(&mut watcher).await;
     assert!(
         items
@@ -1513,8 +1529,29 @@ async fn a_snapshot_is_made_once_a_day_when_no_turn_runs() {
     let dir = rig.paths.snapshots_dir.clone();
     let count = || std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
     common::until(|| count() == 1).await;
-    // Not again at the next look: today's exists.
+    // Not again at the next look: today's exists. A snapshot holds up every
+    // append until it is made, so an event that is stored says that the
+    // snapshots begun before it are done, the first one here and any wrong
+    // one during the wait. The wait gives the daemon time for several looks.
+    // Nothing visible says that it had one: on a stalled machine a wrong
+    // snapshot could be missed, but a right daemon can't fail.
+    let mut wire = rig.dev().await;
+    let thread = wire.start_thread(native(), Some("go")).await.thread_id;
+    let mut script = rig.script().await;
+    script.started("native-1").await;
+    wire.thread_when(&thread, |summary| summary.state == ThreadState::Idle)
+        .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // (not a turn: while one runs, no snapshot is made at all)
+    let before = wire.thread(&thread).await.last_event;
+    script
+        .emit(AgentEvent::ContextUpdated {
+            used_tokens: 1,
+            window_tokens: None,
+        })
+        .await;
+    wire.thread_when(&thread, |summary| summary.last_event > before)
+        .await;
     assert_eq!(count(), 1);
     let file = std::fs::read_dir(&dir)
         .expect("the folder")
@@ -1526,10 +1563,15 @@ async fn a_snapshot_is_made_once_a_day_when_no_turn_runs() {
     assert_eq!(mode & 0o777, 0o600);
 
     // With none left, a new one is due, but not while a turn runs.
-    let mut wire = rig.dev().await;
-    let (thread, mut script) = running(&mut rig, &mut wire).await;
+    script.turn(1).await;
+    wire.thread_when(&thread, |summary| summary.state == ThreadState::Running)
+        .await;
     std::fs::remove_file(&file).expect("removes");
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = wire.thread(&thread).await.last_event;
+    script.delta("m", "more").await;
+    wire.thread_when(&thread, |summary| summary.last_event > before)
+        .await;
     assert_eq!(count(), 0);
     script.turn_done(1).await;
     wire.thread_when(&thread, |summary| summary.state == ThreadState::Idle)
