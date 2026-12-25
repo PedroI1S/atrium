@@ -154,7 +154,9 @@ The expected verdict was wrong, not the code. The orchestrator asked the real ga
 
 The test now checks only what the lexer notes, and that the budget isn't spent. So no test shows what the `MAX_STEPS` note does to a verdict: with 65 steps, "asks because a step was left out" can't be told from "too large".
 
-**Not verified:** the corrected test has been compiled, not run. Its round with 65 steps has never run in the repository, since the test stopped in the first round; the scratch program gave one note there.
+**The corrected test, verified by the orchestrator** at `41346a76` (macOS): `cargo fmt` and clippy are clean, and `atrium-core` has 1,005 tests passed, 0 failed, 1 ignored. Both rounds of the test, 64 and 65 steps, ran.
+
+An earlier run at `36764bdb`, with the same code, ran beside the verdict comparison and failed three older tests on their time limits only: the two of `adversarial_fuzz.rs` (191 s and 256 s) and `pipe_to_shell_fan_out_is_linear_and_denied` (3.3 s). Alone, the whole `adversarial_fuzz` binary takes 57 s and `policy` 9 s.
 
 **Seen on the way, as on round 2's code:** behind `$(which env)`, a text in quotes inside another one is split at its spaces: `$(which env) -S '-S "x y"'` gives a command named `"x`. With nothing left out, no rule sees the name. With 12 wrappers in front, no other reading shows it either. It looks like the `env -S` forms of issue #109; I didn't look further.
 
@@ -183,7 +185,7 @@ All in `dev/tests.rs`:
 | `--quiet=--command=sudo` | fails without the check of a second `=` |
 | `--quiet=--c=sudo` | fails only without both, since `--c` also starts `--chdir` |
 | 12 `nohup` before `$(which env) -S…` | fail when `lex_depth_uncached` drops the note again (`unwrap_readings`) |
-| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, the lexer only; not run since it was corrected) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
+| `i48_steps_are_noted_only_when_one_is_left_out` (round 4, the lexer only) | with 64 steps: fails on round 3's code (`>= MAX_STEPS`). With 65: fails without the note |
 | `i48_a_line_with_nothing_left_out_costs_what_it_did` (round 3) | passes: guards the cost |
 | `i48_words_in_no_payload_are_not_quoted` (round 2) | passes on `dev`, fails on round 1's code |
 | `i48_an_empty_reading_takes_no_place_at_the_limit` (round 2) | passes: guards the verdicts, and fails without the guard |
