@@ -2,7 +2,9 @@
 
 Round 2: the six findings of the review, the guards and endless loops it lists as already on `dev`, and the two fuzz tests that failed in the first test run.
 
-Tests only; no product code changed. **The worker ran no test** (D-123). It ran `cargo fmt --all` and `cargo check --tests` for the four crates, on macOS: clean, no warnings. What a defect does below is predicted from reading the code, unless it says "measured".
+Tests only; no product code changed. **The worker ran no test** (D-123). It ran `cargo fmt --all` and `cargo check --tests` for the four crates, on macOS: clean, no warnings.
+
+**Verified by the coordinator at `58f898d2`:** 1,528 tests pass, 0 fail, 88 are ignored; `cargo fmt` and clippy are clean. The core defects (a), (b), (c), (d) and (z) are caught as described below. The first version of (e) was not caught; the new one hasn't been run yet. The host, git and daemon defects were still being checked when this was written. What those and the new (e) do is predicted from reading the code, unless it says "measured".
 
 ## What changed, test by test
 
@@ -105,7 +107,18 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 - (b) `evaluate/dev/shell.rs`: remove `seen_pipes.push(pipe);`. Fan-out test: `Exhausted`.
 - (c) `evaluate/dev/shell.rs`, the `'{'` arm: remove the `if j - i > 256 { ... }` block. Fan-out test, "braces": `Exhausted`.
 - (d) (c), and also remove the `if spent(m, 1) { return out; }` in that loop. Fan-out test: the 60 s limit, on the 120,000 `{`. This shows that uncharged work is still caught.
-- (e) `paths/sensitive.rs`: `meta.nlink > 1` becomes `meta.nlink > 2` where the members of a store are collected. Hard-link test: asks instead of `Deny`.
+- (e) `paths/sensitive.rs`, `build_protected_set`: the defect the test was written for (finding e of `docs/agents/reviews/M1-03-policy-round2.md`). `~/.ssh` shares a cap of 2,000 entries with the other trees and is read after the browser profiles. Three replacements; together they pass `cargo check`:
+  1. `member_caps: FsCaps::with_default_limits(),` becomes `member_caps: FsCaps::new(2_000, 1_024, 16_384, 1_024, 4_096),`
+  2. Step 3: remove `let ssh_linked_dirs = c.walk_ssh(home, caps, budget)?;`
+  3. Just before the comment `// 6. Credential stores that ask (CR-12 + CR-17).`, add:
+     ```rust
+     let mut shared_caps = c.member_caps.clone();
+     let ssh_linked_dirs = c.walk_ssh(home, &mut shared_caps, budget)?;
+     ```
+
+  Hard-link test: `cat Documents/k1` asks instead of `Deny`. The profile's 2,100 files use up the cap, so `~/.ssh` can't be listed and the key's identity is unknown. Without the big tree the link would still be denied.
+
+  The earlier (e), `meta.nlink > 2` in `walk_members_with`, changes nothing here. That walk never covers `~/.ssh`: `walk_ssh` does, and it records every private member whatever its link count. It is the only code that denies these links; `dev`'s pass (`evaluate/dev/`) compares names, not identities.
 - For the garbage test I have no small defect to offer. It fails for a panic, an `Allow`, or a check of over 60 s.
 - (z) No natural defect reaches the 60 s in the two fuzz tests, (d) included: their lines are too short. To see the limit work, add this as the first line of `analyze_line_kept` in `evaluate/dev/deny.rs`. Both tests must fail and name a line with `timeout 5` in it.
   ```rust
@@ -147,7 +160,8 @@ Each is a temporary change to product code. Undo it with `git checkout -- crates
 
 ## Not covered, or not certain
 - The numbers for the policy lines and the point where the git diff is cut are calculated. If "fan-out" or "braces" reports `Exhausted` on correct code, the line is too long: shorten it, and check (a), (b) and (c) again. Below about 5,500 `{`, (c) no longer shows.
-- The three `not_hanging` tests can't see a slowdown that stays inside the budget and under 60 s. The old limits could, on a quiet machine.
+- The three `not_hanging` tests can't see a slowdown that stays inside the budget and under 60 s. The old limits could, on a quiet machine. For the hard-link test I left it at that: its defect was a wrong answer (`Allow` in 9 ms), not a slow one, and every listing and `stat` of the tree is charged to a cap and to the budget. Only uncharged work of about 0.5 ms or more per file would have shown at 1 s.
+- The hard-link test's 2,100 files are more than the old cap of 2,000, not more than today's 16,384 (`FS_MAX_ENTRIES_READ`). So replacements 2 and 3 of (e) without 1 are not caught. `round14_large_protected_trees_...` in `adversarial_gate.rs` has trees over today's caps, but no link to a key.
 - `patiently` hides a git read that often needs more than 8 s. That is on purpose: these tests are about the answer. `req6_deadline...` covers the deadline.
 - The snapshot test's two 300 ms waits stay. Nothing visible says that the daemon looked for a due snapshot during them, so on a stalled machine a wrong snapshot could be missed. A correct daemon can't fail.
 - The parts for Linux only were not type-checked; this Mac can't. In round 2 that is `KillOnDrop` and the end of `linux_verify_app_peer_...`. The `setsid` test is type-checked here but only runs on Linux.
