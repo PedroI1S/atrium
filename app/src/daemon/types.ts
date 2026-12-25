@@ -14,7 +14,7 @@ export type {
 export type ConnectionState =
   | { type: "connecting"; attempt: number }
   | { type: "connected"; daemon_version: string; daemon_pid: number }
-  /** The daemon refused this app: another protocol version (contract §10), an unverified app, too many clients. */
+  /** The daemon refused this app: another protocol version (contract §10) or an unverified app. A full daemon of this version isn't this: the app stays "connecting". */
   | { type: "incompatible"; protocol_version: number; message: string; daemon_version: string; daemon_pid: number; running_turns: number }
   | { type: "failed"; message: string }
   | { type: "closed" };

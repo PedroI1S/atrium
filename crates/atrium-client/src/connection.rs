@@ -10,9 +10,10 @@
 //!   (connections that keep dropping before [`SETTLED`] are spaced like
 //!   failed attempts, so a daemon that welcomes and closes isn't hammered);
 //! - nothing is listening, or it closed or exited before the handshake was
-//!   over: call the start hook (again after a while, see [`starts`]), keep
-//!   trying with backoff;
-//! - the daemon answered `Incompatible`, the socket isn't safe, or the
+//!   over, or it has no place for the app ([`TOO_MANY_CLIENTS`]): call the
+//!   start hook (again after a while, see [`starts`]), keep trying with
+//!   backoff;
+//! - the daemon answered any other `Incompatible`, the socket isn't safe, or the
 //!   daemon broke the protocol: stop, and wait for [`crate::Client::reconnect`].
 //!   None of these starts a daemon.
 
@@ -79,6 +80,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 2 s are for a slow machine.
 const ANSWER_TIMEOUT: Duration = HELLO_TIMEOUT.saturating_add(Duration::from_secs(1 + 2));
 
+/// The message of `Incompatible` from a daemon whose every place is taken
+/// (`atrium_protocol::limits::MAX_CONNECTIONS`). It passes, unlike every
+/// other refusal.
+const TOO_MANY_CLIENTS: &str = "too many clients";
+
 /// The start hook runs on the first failed attempt and every this many
 /// after it.
 const START_EVERY: u32 = 20;
@@ -117,7 +123,8 @@ enum Ended {
     Retry,
     /// It was up and dropped.
     Lost,
-    /// Nothing is listening, or it went before the handshake was over.
+    /// Nothing is listening, it went before the handshake was over, or it has
+    /// no place for the app yet.
     Unreachable,
     /// Not to be retried without being asked.
     Refused(ConnectionState),
@@ -415,6 +422,18 @@ async fn connect(
                 daemon_pid,
             })
         }
+        // The right daemon, and full: the app gets in once a place frees.
+        // Another version's daemon has to be replaced, full or not.
+        Ok(ServerMessage::Incompatible {
+            protocol_version,
+            message,
+            ..
+        }) if options.role == ClientRole::App
+            && protocol_version == PROTOCOL_VERSION
+            && message == TOO_MANY_CLIENTS =>
+        {
+            Err(Ended::Unreachable)
+        }
         Ok(ServerMessage::Incompatible {
             protocol_version,
             message,
@@ -474,11 +493,19 @@ pub async fn replace_hello(
         return Err("not an incompatible App connection".into());
     }
     match connect(options, &check, Some(mode), ANSWER_TIMEOUT).await {
+        // A full daemon refuses without reading `Hello`: it wasn't asked to
+        // stop.
         Err(Ended::Refused(ConnectionState::Incompatible {
             protocol_version,
             daemon_pid,
+            message,
             ..
-        })) if protocol_version == expected_protocol && daemon_pid == expected_pid => Ok(()),
+        })) if protocol_version == expected_protocol
+            && daemon_pid == expected_pid
+            && message != TOO_MANY_CLIENTS =>
+        {
+            Ok(())
+        }
         Err(Ended::Refused(ConnectionState::Failed { message })) => Err(message),
         _ => Err(unverified(&options.socket)),
     }
@@ -822,6 +849,16 @@ mod tests {
             ANSWER_TIMEOUT >= app_place_wait() + margin,
             "the client waits {ANSWER_TIMEOUT:?}, the daemon {:?}",
             app_place_wait()
+        );
+    }
+
+    /// The protocol crate has the message only in a comment.
+    #[test]
+    fn the_message_of_a_full_daemon_is_the_one_the_protocol_fixes() {
+        assert!(
+            include_str!("../../atrium-protocol/src/limits.rs").contains(&format!(
+                "`Incompatible {{ message: \"{TOO_MANY_CLIENTS}\" }}`"
+            ))
         );
     }
 
