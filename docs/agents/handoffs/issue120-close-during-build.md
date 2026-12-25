@@ -1,6 +1,18 @@
 # issue120-close-during-build handoff: a terminal's close is verified also during a build (macOS)
 
-Worker: Claude Opus 5.6 · Branch `agent/opus/issue120-close-during-build` (from `dev` @ `118c06a4`) · Status: **done on macOS 27.0.1, ready for review. Linux was not compiled or run** (no Linux target here; its code didn't change, but the unit tests are shared).
+Worker: Claude Opus 5.6 · Branch `agent/opus/issue120-close-during-build` (from `dev` @ `118c06a4`) · Status: **done on macOS 27.0.1, review round 1 fixed, ready for re-review. I didn't compile or run it on Linux** (no Linux target here; its code didn't change, but the unit tests are shared).
+
+## Review round 1 (Neon, request changes)
+
+All three findings are right. Fixed in `1899636b`; the proof is the same.
+
+| Finding | Fix | Shown by |
+|---|---|---|
+| 1. The kernel is asked after time is up | `was_listed` and `session_of_group` check `until` before each question. `session_of_group` also no longer asks for the id of the exited process itself | New unit test `nothing_is_asked_after_time_ran_out`: time runs out in each question of a look in turn, and no other question may follow. I took out each of the nine checks in these two functions, one at a time: it fails each time |
+| 2. `this_kernel_answers_as_its_source_says` can fail on correct code | The other session is `u32::MAX`, more than any pid. While a list isn't whole, another one is taken, for up to 60 s | Not provoked: neither a wrapped pid nor a cut-off list came up here |
+| 3. Comments | "Two known limits", with the parent's `setpgid`; `close` names every load that can use up the time; `close` and `look_at_all` are shorter | |
+
+Checked after that: `pty::` 24 tests and `m2s1_pty` 25 tests, three times each; `s10_close_is_verified_during_a_build` alone 15 of 15; clippy. The numbers below are from before this round and weren't measured again: the change adds a look at the clock before some questions.
 
 ## The idea
 
@@ -65,12 +77,12 @@ Sources: XNU **12377.121.6** (macOS 26, the newest that is public), compared wit
 - `look_at_all`: the rules above. New processes are looked at first and those that have exited before the others, so that few are gone. Once a list can't be proof any more, the known ones are skipped and the next list comes at once (not in the first round, which must find the members).
 - `trait Kernel` with the single questions, and `System`, which turns them into `Processes`. So the tests can let something happen between any two system calls.
 - The shell's unique id is kept in `Session`.
-- `macos_clock`: the list's time, or 0 under Rosetta (last commit).
+- `macos_clock`: the list's time, or 0 under Rosetta (`4c1eea9e`).
 - No signature, timeout, signal or Linux code changed. Module, `close`, `look_at_all`, `look_at_process`: comments.
 
 ## Numbers
 
-Debug builds, about 900 processes, 10 cores, nothing else building, before and after run right after each other. "After" is the last commit's code (`4c1eea9e`), "before" is `dev`'s. The load is 8 threads that start processes without a pause. Each close has a shell and a job that ignore `SIGHUP`, with 20 ms grace unless noted. A run stops after 50 s, so slow ones have fewer closes.
+Debug builds, about 900 processes, 10 cores, nothing else building, before and after run right after each other. "After" is the code of `4c1eea9e`, "before" is `dev`'s. The load is 8 threads that start processes without a pause. Each close has a shell and a job that ignore `SIGHUP`, with 20 ms grace unless noted. A run stops after 50 s, so slow ones have fewer closes.
 
 | Load (started a second) | Before: closes, **unverified**, median / p95 / max ms | After |
 |---|---|---|
@@ -93,7 +105,7 @@ Debug builds, about 900 processes, 10 cores, nothing else building, before and a
 
 ## Tests, and the change that makes each fail
 
-I made each change by hand, ran the tests, and undid it. All in `pty.rs`. That was before the last commit, which touches none of these places.
+I made each change by hand, ran the tests, and undid it. All in `pty.rs`. That was before `4c1eea9e` and before review round 1, which left these rules as they are (`was_listed` and `session_of_group` are written a little differently since).
 
 | Change to the code | Fails |
 |---|---|
@@ -132,7 +144,7 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-120 cargo test --locked -j 4 -p atrium-host
 
 ## Unsure, or not checked
 
-- **Linux:** not compiled. CI has to show that nothing is unused there and that the shared tests pass.
+- **Linux:** I didn't compile it; Neon's review says the code before round 1's fixes compiles there without warnings. CI has to show that nothing is unused there and that the shared tests pass.
 - **Only macOS 27.0.1 on Apple silicon ran it.** 14.2 and 26 were only read, an Intel Mac not at all. In 14.2's source I compared the places that the facts name, not whole files. The versions between it and 26 weren't read.
 - **Rosetta:** the two scales were measured with a C program. Atrium itself wasn't built for Intel, so the guard (`macos_clock`, `is_translated`) has run only in a native process, where it says "not translated". No test fails if it is taken out.
 - `s10_…during_a_build` can in principle still fail on a very overloaded machine, since time decides.
