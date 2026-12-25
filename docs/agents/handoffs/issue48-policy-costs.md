@@ -85,28 +85,32 @@ What it does not do: a plain word that `dev`'s list doesn't know (`launchctl` as
 **For Pedro to confirm: this is stricter than `dev` under Full Access for some harmless lines.** D-133 keeps `dev`'s Allow for a long `env` line that can't be read, and leaves changing that to Pedro (D-013). Its line (`env -A0 v0 … make`) is still allowed. But a line with more than 24 words behind an unknown option now asks when a word has a space or a quote, for example a commit message. It changes only lines where a reading was left out.
 
 ### Verdict comparison (orchestrator, macOS, `a55e821c` against `dev`)
-**The same corpus as in round 2**, 636,120 verdicts:
+**The same corpus as in round 2**, 636,120 verdicts. Both programs ran at the same time, with one fake home in a folder of its own:
 
 | Change from `dev` | |
 |---|---|
-| Allow to an exhausted Ask, under Full Access (lines with 26 or more `-S`-like words among them) | 2,031 |
-| An exhausted Ask to a Deny | 55 lines in each preset |
-| An exhausted Ask to Allow, under Full Access (`wget x \|\| ` repeated; `dev` allows it on a larger budget) | 6 |
-| A Deny to an exhausted Ask (see below: not caused by the code) | 2 lines in each preset |
-| Another reason for the same Ask | the rest |
+| Allow to an exhausted Ask, under Full Access (lines with 26 or more `-S`-like words among them) | 2,059 |
+| An exhausted Ask to a Deny | 54 lines in each preset |
+| An exhausted Ask to Allow, under Full Access | 8 |
+| A Deny to anything weaker | **0** |
+| A Deny with another reason ("too large to check") | 5 lines in each preset |
+| Another reason for the same Ask | 33,838 |
+| The same | 599,920 |
+
+The 8 are lines that `dev` allows too when its budget reaches: 6 repeat `wget x || ` (allowed on a larger budget), and 2 repeat `$HOME/.ssh/x.pub`, a public key, 400 times (`dev` allows the same lines with 1 to 200).
 
 **A new corpus**, 34,636 lines in five presets:
 - 18 hidden commands (`-S '-S "sudo id"'`, `\_sudo`, `s\udo`, `-Ssudo id` and others) behind every `-S` and `-C` form, 0 to 40 times: no verdict is weaker than on `dev`. 361 lines in each preset go from an exhausted Ask to a Deny.
 - **The price:** 3,640 ordinary lines (`make`, `cargo test`, `git commit -m '…'`, `node -e` and others; 14 heads, 0 to 100 further words). 96 newly ask under Full Access. All 96 have `env -Z` (an option the engine doesn't know), more than 24 words, and a word with a quote or a space. None of the lines with `env`, `env -i`, `env -u X`, `env A=1`, `env -S`, `nohup env` or `xargs env` does. The orchestrator is asking Pedro.
 
-### The two lines that `dev` denies and round 3 asked about
-They are `env -Z A=<120,000 a> --chdir=/d` and `… --chdir /d`, each before a `grep` of a credential file. A third line, `env -Z A=<40,000 a> --chdir /d`, moved from an ordinary Ask to an exhausted one in the same run.
+### Two lines that a first run showed as weaker
+In a first run, two lines that `dev` denies were an exhausted Ask in every preset. They are `env -Z A=<120,000 a> --chdir=/d` and `… --chdir /d`, each before a `grep` of a credential file. A third line, `env -Z A=<40,000 a> --chdir /d`, moved from an ordinary Ask to an exhausted one in the same run.
 
 **Round 3 adds no cost to them.** `shell.rs` of `e3276bd5` and of `a55e821c`, side by side in a scratch program, charge exactly the same units and bytes for 96 lines of this kind, and note nothing as left out. Without a note, the new check doesn't run. These are the only code paths round 3 changed. `i48_a_line_with_nothing_left_out_costs_what_it_did` keeps it so.
 
-**What differs is the folder the comparison ran in.** Each call's budget also pays for `build_protected_set`, which lists every folder above the home folder (`folded_spellings`). The fake home was in the session's scratch folder, which filled up between the runs: of the files there now, 356 existed at the time of the `dev` and round 2 runs and 568 at the time of round 3's. The 212 more cost at least 62,000 bytes, 0.7% of a call's 8 MiB: the list doubles at 512 entries (32,768), and each entry is copied and kept (about 137). These three lines were that close to the end of the budget.
+**What differed is the folder the comparison ran in**, and the run above settles it: in the same folder, both versions deny the two lines in every preset. The first run compared `dev`'s results of the evening before with new ones. Each call's budget also pays for `build_protected_set`, which lists every folder above the home folder (`folded_spellings`). The fake home was in the session's scratch folder, which filled up between the runs: of the files there now, 356 existed at the time of the `dev` and round 2 runs and 568 at the time of round 3's. The 212 more cost at least 62,000 bytes, 0.7% of a call's 8 MiB: the list doubles at 512 entries (32,768), and each entry is copied and kept (about 137). These three lines were that close to the end of the budget.
 
-This last step is worked out from the code and the files' dates, not measured. To settle it, run the three lines on `dev`, `e3276bd5` and this branch at the same time, with the fake home in a folder that doesn't change. All three should agree.
+The numbers of files and bytes are worked out from the code and the files' dates, not measured.
 
 It is so on `dev` too: how much of a line fits the budget depends on how many files lie beside the home folder's ancestors.
 
