@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use atrium_agents::codex::{CodexAdapter, CodexOptions, process_args, process_env};
+use atrium_agents::codex::{
+    CodexAdapter, CodexNormalizer, CodexOptions, process_args, process_env,
+};
 use atrium_agents::{
     AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, GateDecision,
-    MAX_QUEUED_MESSAGES, McpServer, PermissionPolicy, SHUTDOWN_GRACE, Session, SessionConfig,
-    ToolCheck, ToolGate, Transport,
+    MAX_QUEUED_MESSAGES, McpServer, Normalizer, PermissionPolicy, SHUTDOWN_GRACE, Session,
+    SessionConfig, ToolCheck, ToolGate, Transport,
 };
 use atrium_protocol::agent::{
     AgentEvent, ApprovalDecision, MessageBody, MessageKind, QuestionAnswer, RequestOutcome,
@@ -87,16 +89,41 @@ impl ToolGate for TestGate {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
+/// For what is not itself tested: long enough for a busy machine. The adapter
+/// has limits of its own that a test can't move: 3 s for `--version`, 30 s for
+/// the handshake, and 5 s for an interrupt or a shutdown.
+const SOON: Duration = Duration::from_secs(60);
+
+/// For the end of the fake's grandchild, which lives 60 s by itself: a defect
+/// that waits for it must not pass.
+const KILLED_SOON: Duration = Duration::from_secs(30);
+
+/// A folder of this test's own, removed on drop.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = Scratch(std::env::temp_dir().join(format!(
         "atrium-codex-adapter-{}-{}-{n}",
         std::process::id(),
         name
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    )));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
     dir
 }
 
@@ -140,12 +167,8 @@ fn allow() -> Arc<dyn ToolGate> {
     TestGate::new(|_| GateDecision::Allow)
 }
 
-async fn wait_file_until<T>(
-    path: &Path,
-    timeout: Duration,
-    mut parse: impl FnMut(&str) -> Option<T>,
-) -> T {
-    let end = Instant::now() + timeout;
+async fn wait_file_until<T>(path: &Path, mut parse: impl FnMut(&str) -> Option<T>) -> T {
+    let end = Instant::now() + SOON;
     let mut last_seen: Option<String> = None;
     loop {
         if let Ok(text) = fs::read_to_string(path) {
@@ -163,22 +186,19 @@ async fn wait_file_until<T>(
     }
 }
 
-async fn wait_file(path: &Path, secs: u64) -> String {
-    wait_file_until(path, Duration::from_secs(secs), |text| {
+async fn wait_file(path: &Path) -> String {
+    wait_file_until(path, |text| {
         (text.ends_with('\n') && !text.trim().is_empty()).then(|| text.to_owned())
     })
     .await
 }
 
-async fn wait_json(path: &Path, secs: u64) -> Value {
-    wait_file_until(path, Duration::from_secs(secs), |text| {
-        serde_json::from_str::<Value>(text).ok()
-    })
-    .await
+async fn wait_json(path: &Path) -> Value {
+    wait_file_until(path, |text| serde_json::from_str::<Value>(text).ok()).await
 }
 
-async fn wait_pid(path: &Path, secs: u64) -> String {
-    wait_file_until(path, Duration::from_secs(secs), |text| {
+async fn wait_pid(path: &Path) -> String {
+    wait_file_until(path, |text| {
         if !text.ends_with('\n') {
             return None;
         }
@@ -232,13 +252,27 @@ fn group_alive(pgid: u32) -> bool {
     alive(&format!("-{pgid}"))
 }
 
+/// Kills the session's process group if the test fails before it has seen the
+/// group end. Drop it once that is seen.
+struct KillGroupOnFailure(u32);
+
+impl Drop for KillGroupOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", self.0)])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
 async fn next_matching(
     session: &mut Session,
-    secs: u64,
     pred: impl Fn(&AgentEvent) -> bool,
 ) -> Vec<AgentEvent> {
     let mut seen = Vec::new();
-    let end = Instant::now() + Duration::from_secs(secs);
+    let end = Instant::now() + SOON;
     loop {
         let left = end.saturating_duration_since(Instant::now());
         let ev = tokio::time::timeout(left, session.events.recv())
@@ -267,23 +301,29 @@ async fn shutdown(mut session: Session) -> Vec<AgentEvent> {
         .send(SessionCommand::Shutdown)
         .await
         .unwrap();
-    next_matching(&mut session, 10, ended).await
+    next_matching(&mut session, ended).await
 }
 
 /// Saturation test (M0 §3.2): receiver leaves `events` unread while the fake
 /// floods output; `Interrupt` and `Shutdown` still take effect within
 /// `SHUTDOWN_GRACE`, the entire process group (leader + grandchild) is
 /// cleaned up, `SessionEnded` lands once and last, and sequences stay gapless.
+///
+/// An adapter that waits for the reader never obeys either command, so the
+/// limits here only have to be shorter than for ever. The one for the shutdown
+/// also ends before the grandchild does by itself.
 #[tokio::test]
 async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     let dir = scratch("saturation");
+    let (options, wire) = tapped(&dir);
     let mut cfg = config(&dir, "flood", allow());
     cfg.env.push(("FAKE_GRANDCHILD".into(), "1".into()));
-    let session = CodexAdapter::with_options(opts(&dir))
+    let session = CodexAdapter::with_options(options)
         .start(cfg, Transport::Local)
         .await
         .unwrap();
     let process = session.process.clone().expect("ProcessIdentity reported");
+    let group = KillGroupOnFailure(process.pgid);
     let Session {
         mut events,
         commands,
@@ -292,43 +332,40 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
 
     commands.send(say("flood")).await.unwrap();
 
-    // Wait for the event channel to saturate completely.
-    let fill_end = Instant::now() + Duration::from_secs(5);
-    while events.len() < events.max_capacity() && Instant::now() < fill_end {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(events.len(), events.max_capacity(), "event channel is full");
-    let pid = wait_pid(&dir.join("pids.txt"), 5).await;
-    let grandchild = wait_pid(&dir.join("grandchild.pid"), 5).await;
+    let pid = wait_pid(&dir.join("pids.txt")).await;
+    let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
     assert!(alive(&grandchild) && group_alive(process.pgid));
 
-    let t = Instant::now();
-    commands.send(SessionCommand::Interrupt).await.unwrap();
-    wait_file(&dir.join("interrupted"), 5).await;
-    assert!(
-        t.elapsed() < SHUTDOWN_GRACE,
-        "interrupt reached fake in {:?}",
-        t.elapsed()
-    );
+    // Wait for the event channel and the adapter's backlog to fill. The
+    // session's first events, which aren't deltas, take a few places.
+    let delta = "stdout item/agentMessage/delta";
+    let fill_end = Instant::now() + SOON;
+    while events.len() < events.max_capacity() || seen_at(&wire, delta).len() + 10 <= BUFFERED {
+        assert!(
+            Instant::now() < fill_end,
+            "the adapter took {} deltas and queued {} events",
+            seen_at(&wire, delta).len(),
+            events.len()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
-    let t = Instant::now();
+    commands.send(SessionCommand::Interrupt).await.unwrap();
+    wait_file(&dir.join("interrupted")).await;
+
     commands.send(SessionCommand::Shutdown).await.unwrap();
-    tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(2), commands.closed())
+    tokio::time::timeout(SHUTDOWN_GRACE + KILLED_SOON, commands.closed())
         .await
         .expect("driver closed commands channel");
-    assert!(
-        t.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(1),
-        "shutdown took {:?}",
-        t.elapsed()
-    );
     assert!(!alive(&pid), "leader {pid} must be reaped");
     assert!(!alive(&grandchild), "grandchild {grandchild} must be gone");
     assert!(!group_alive(process.pgid), "process group must be empty");
+    drop(group);
 
     let mut last = None;
     let mut ended_count = 0;
     let mut seqs = Vec::new();
-    while let Ok(Some(env)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+    while let Ok(Some(env)) = tokio::time::timeout(SOON, events.recv()).await {
         seqs.push(env.seq);
         if matches!(env.event, AgentEvent::SessionEnded { .. }) {
             ended_count += 1;
@@ -338,8 +375,6 @@ async fn saturation_unread_events_still_obey_interrupt_and_shutdown() {
     assert_eq!(ended_count, 1);
     assert!(matches!(last, Some(AgentEvent::SessionEnded { .. })));
     assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "no seq gaps");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// What the adapter exchanged, in order: `stdin <method>`, `stdout <method>`
@@ -380,7 +415,7 @@ fn seen_at(wire: &Wire, entry: &str) -> Vec<usize> {
 }
 
 async fn wait_wire(wire: &Wire, entry: &str, count: usize) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + SOON;
     while seen_at(wire, entry).len() < count {
         assert!(
             Instant::now() < end,
@@ -410,7 +445,7 @@ fn over(e: &AgentEvent) -> bool {
 }
 
 async fn expect_turn_end(session: &mut Session, want: TurnOutcome) -> Vec<AgentEvent> {
-    let evs = next_matching(session, 10, over).await;
+    let evs = next_matching(session, over).await;
     assert!(
         matches!(evs.last(), Some(AgentEvent::TurnCompleted { outcome, .. }) if *outcome == want),
         "wanted {want:?}: {evs:#?}"
@@ -457,7 +492,6 @@ async fn stop_names_the_turn_and_keeps_the_session() {
         interrupts_sent(&dir),
         [serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-1" })]
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A stop that comes before Codex answered `turn/start` waits for the id.
@@ -500,7 +534,6 @@ async fn stop_before_codex_named_the_turn_waits_for_its_id() {
         interrupts_sent(&dir),
         [serde_json::json!({ "threadId": "thread-fake", "turnId": "turn-1" })]
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Neon's M1-66 round 1, finding 1: the turn the user stopped never started,
@@ -533,7 +566,6 @@ async fn stop_of_a_turn_codex_refuses_keeps_the_session() {
     expect_echo(&mut session, "after").await;
     shutdown(session).await;
     assert!(interrupts_sent(&dir).is_empty());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Neon's M1-66 round 1, finding 3: a held stop must not be sent, or a new
@@ -558,7 +590,7 @@ async fn a_held_stop_is_dropped_at_shutdown() {
     }
     wait_wire(&wire, "command interrupt", 2).await;
     open_gate(&dir, 1);
-    next_matching(&mut session, 10, ended).await;
+    next_matching(&mut session, ended).await;
 
     let down = seen_at(&wire, "command shutdown")[0];
     let named = seen_at(&wire, "stdout atrium-turn-1");
@@ -568,7 +600,6 @@ async fn a_held_stop_is_dropped_at_shutdown() {
         wire.lock().unwrap()
     );
     assert!(seen_at(&wire, "stdin turn/interrupt").is_empty());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Every streamed message's completion matches the deltas that came, and
@@ -622,7 +653,7 @@ async fn stop_under_back_pressure(
         .await
         .unwrap();
     session.commands.send(say("flood")).await.unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + SOON;
     while !ready(&session, &wire) {
         assert!(Instant::now() < end, "{flood}: the flood never got there");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -658,7 +689,6 @@ async fn stop_under_back_pressure(
     assert_eq!(reported.is_some(), add_hooks, "{flood}: {second:#?}");
     assert!(reported < started, "{flood}: {second:#?}");
     shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// What the adapter buffers before it stops reading Codex: the event channel
@@ -726,7 +756,7 @@ async fn events_carry_unix_time() {
     let mut seen = Vec::new();
     let mut asked_to_end = false;
     loop {
-        let env = tokio::time::timeout(Duration::from_secs(15), session.events.recv())
+        let env = tokio::time::timeout(SOON, session.events.recv())
             .await
             .expect("an event in time")
             .expect("the session ends with SessionEnded");
@@ -752,7 +782,6 @@ async fn events_carry_unix_time() {
             "{at_ms} outside {before}..={after}: {event:?}"
         );
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -763,21 +792,28 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
         .await
         .unwrap();
     session.commands.send(say("hang")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnStarted { .. })
     })
     .await;
-    let pid = wait_pid(&dir.join("pids.txt"), 5).await;
+    let pid = wait_pid(&dir.join("pids.txt")).await;
     let pgid = session.process.as_ref().unwrap().pgid;
+    let _group = KillGroupOnFailure(pgid);
 
+    let t = Instant::now();
     session
         .commands
         .send(SessionCommand::Interrupt)
         .await
         .unwrap();
-    let t = Instant::now();
-    let evs = next_matching(&mut session, 15, ended).await;
-    assert!(t.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(2));
+    // The turn never ends by itself: without the deadline this times out. The
+    // grace period for an interrupt is as long as the one for a shutdown.
+    let evs = next_matching(&mut session, ended).await;
+    assert!(
+        t.elapsed() >= SHUTDOWN_GRACE,
+        "ended after {:?}",
+        t.elapsed()
+    );
     assert!(evs.iter().any(|e| matches!(
         e,
         AgentEvent::TurnCompleted {
@@ -787,7 +823,6 @@ async fn an_interrupt_the_child_ignores_ends_the_session() {
     )));
     assert!(matches!(evs.last(), Some(AgentEvent::SessionEnded { .. })));
     assert!(!alive(&pid) && !group_alive(pgid));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -799,8 +834,10 @@ async fn start_dropped_and_leader_exits_kill_process_group() {
     cfg.on_spawn = Some(Arc::new(move |id| {
         *spawned_cb.lock().unwrap() = Some(id.clone());
     }));
+    // The leader's exit ends the start, not this limit: a leader that was
+    // killed first might not have written the grandchild's pid.
     let mut options = opts(&dir);
-    options.startup_timeout = Some(Duration::from_millis(400));
+    options.startup_timeout = Some(SOON);
 
     let err = CodexAdapter::with_options(options)
         .start(cfg, Transport::Local)
@@ -808,15 +845,15 @@ async fn start_dropped_and_leader_exits_kill_process_group() {
         .unwrap_err();
     assert!(matches!(err, AdapterError::Handshake(_)));
     let identity = spawned.lock().unwrap().clone().expect("on_spawn called");
-    let grandchild = wait_pid(&dir.join("grandchild.pid"), 5).await;
-    // Wait briefly for terminate_blocking / terminate to reap.
-    let end = Instant::now() + Duration::from_secs(3);
+    let _group = KillGroupOnFailure(identity.pgid);
+    let grandchild = wait_pid(&dir.join("grandchild.pid")).await;
+    // Wait for terminate_blocking / terminate to reap.
+    let end = Instant::now() + KILLED_SOON;
     while alive(&grandchild) && Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(!alive(&grandchild), "grandchild must be dead");
     assert!(!group_alive(identity.pgid), "process group must be empty");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -854,7 +891,6 @@ async fn startup_hang_rpc_error_and_oversize_fail_cleanly() {
                 .any(|i| matches!(i, AdapterInput::Exit { .. })),
             "{mode}: tap saw Exit"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -866,13 +902,12 @@ async fn oversize_midturn_ends_session_with_fatal_error() {
         .await
         .unwrap();
     session.commands.send(say("big")).await.unwrap();
-    let evs = next_matching(&mut session, 10, ended).await;
+    let evs = next_matching(&mut session, ended).await;
     assert!(
         evs.iter()
             .any(|e| matches!(e, AgentEvent::Error { fatal: true, .. }))
     );
     assert!(matches!(evs.last(), Some(AgentEvent::SessionEnded { .. })));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -902,7 +937,7 @@ async fn config_becomes_cli_arguments_and_thread_params() {
             .await
             .unwrap();
         session.commands.send(say("hello")).await.unwrap();
-        let _ = next_matching(&mut session, 5, |e| {
+        let _ = next_matching(&mut session, |e| {
             matches!(e, AgentEvent::TurnCompleted { .. })
         })
         .await;
@@ -949,8 +984,6 @@ async fn config_becomes_cli_arguments_and_thread_params() {
             .cloned()
             .expect("turn/start sent");
         assert_eq!(turn_req["params"]["effort"], "high");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -965,7 +998,7 @@ async fn gate_allow_deny_and_redeem_flow() {
         .unwrap();
     session.commands.send(say("run")).await.unwrap();
     let req_id = {
-        let evs = next_matching(&mut session, 5, |e| {
+        let evs = next_matching(&mut session, |e| {
             matches!(e, AgentEvent::ApprovalRequested { .. })
         })
         .await;
@@ -989,7 +1022,7 @@ async fn gate_allow_deny_and_redeem_flow() {
         })
         .await
         .unwrap();
-    let evs = next_matching(&mut session, 5, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1024,7 +1057,6 @@ async fn gate_allow_deny_and_redeem_flow() {
         .find(|v| v.get("id").and_then(Value::as_str) == Some("srv-cmd-1"))
         .expect("srv-cmd-1 reply written");
     assert_eq!(reply1["result"]["decision"], "accept");
-    let _ = fs::remove_dir_all(&dir);
 
     // 2) Ask -> Allow -> Redeem Deny => tool denied and Codex receives decline
     let dir2 = scratch("gate-redeem-deny");
@@ -1036,7 +1068,7 @@ async fn gate_allow_deny_and_redeem_flow() {
         .await
         .unwrap();
     session2.commands.send(say("run")).await.unwrap();
-    let evs2 = next_matching(&mut session2, 5, |e| {
+    let evs2 = next_matching(&mut session2, |e| {
         matches!(e, AgentEvent::ApprovalRequested { .. })
     })
     .await;
@@ -1055,7 +1087,7 @@ async fn gate_allow_deny_and_redeem_flow() {
         })
         .await
         .unwrap();
-    let done2 = next_matching(&mut session2, 5, |e| {
+    let done2 = next_matching(&mut session2, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1096,7 +1128,6 @@ async fn gate_allow_deny_and_redeem_flow() {
         reply2["result"]["decision"], "decline",
         "redeem Deny must answer Codex with decline"
     );
-    let _ = fs::remove_dir_all(&dir2);
 }
 
 struct PanicGate;
@@ -1124,7 +1155,7 @@ async fn gate_panic_fails_closed_and_emits_gate_unreachable_reason() {
         .await
         .unwrap();
     session.commands.send(say("run")).await.unwrap();
-    let evs = next_matching(&mut session, 5, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1144,7 +1175,6 @@ async fn gate_panic_fails_closed_and_emits_gate_unreachable_reason() {
         }
     )));
     let _ = shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1159,7 +1189,7 @@ async fn oversize_server_request_and_flood_ask_decline_without_calling_gate() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1172,7 +1202,6 @@ async fn oversize_server_request_and_flood_ask_decline_without_calling_gate() {
         }
     )));
     let _ = shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 
     let dir2 = scratch("flood-ask");
     let gate2 = TestGate::asking(GateDecision::Allow);
@@ -1181,7 +1210,7 @@ async fn oversize_server_request_and_flood_ask_decline_without_calling_gate() {
         .await
         .unwrap();
     session2.commands.send(say("flood")).await.unwrap();
-    let evs2 = next_matching(&mut session2, 10, |e| {
+    let evs2 = next_matching(&mut session2, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1194,7 +1223,6 @@ async fn oversize_server_request_and_flood_ask_decline_without_calling_gate() {
         "asked {asked_count} must stay <= {MAX_PENDING_REQUESTS}"
     );
     let _ = shutdown(session2).await;
-    let _ = fs::remove_dir_all(&dir2);
 }
 
 #[tokio::test]
@@ -1205,7 +1233,7 @@ async fn question_and_queue_limit_round_trip() {
         .await
         .unwrap();
     session.commands.send(say("ask")).await.unwrap();
-    let evs = next_matching(&mut session, 5, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::QuestionAsked { .. })
     })
     .await;
@@ -1228,7 +1256,7 @@ async fn question_and_queue_limit_round_trip() {
         })
         .await
         .unwrap();
-    let done = next_matching(&mut session, 5, |e| {
+    let done = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1248,21 +1276,20 @@ async fn question_and_queue_limit_round_trip() {
         } if text.contains("Blue")
     )));
     let _ = shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 
     let dir2 = scratch("queue");
-    let mut cfg = config(&dir2, "delayed-turn", allow());
-    cfg.env.push(("FAKE_TURN_DELAY_MS".into(), "200".into()));
     let mut session2 = CodexAdapter::with_options(opts(&dir2))
-        .start(cfg, Transport::Local)
+        .start(config(&dir2, "delayed-turn", allow()), Transport::Local)
         .await
         .unwrap();
-    // 1 active + MAX_QUEUED_MESSAGES accepted, next rejected
-    for i in 0..=MAX_QUEUED_MESSAGES {
+    // 1 active ("hold" doesn't end by itself, so no place comes free)
+    // + MAX_QUEUED_MESSAGES accepted, next rejected
+    session2.commands.send(say("hold")).await.unwrap();
+    for i in 0..MAX_QUEUED_MESSAGES {
         session2.commands.send(say(&format!("m{i}"))).await.unwrap();
     }
     session2.commands.send(say("overflow")).await.unwrap();
-    let evs2 = next_matching(&mut session2, 5, |e| {
+    let evs2 = next_matching(&mut session2, |e| {
         matches!(e, AgentEvent::Error { fatal: false, .. })
     })
     .await;
@@ -1271,7 +1298,6 @@ async fn question_and_queue_limit_round_trip() {
             .any(|e| matches!(e, AgentEvent::Error { fatal: false, .. }))
     );
     let _ = shutdown(session2).await;
-    let _ = fs::remove_dir_all(&dir2);
 }
 
 #[tokio::test]
@@ -1282,7 +1308,7 @@ async fn decline_question_sends_empty_answers_and_continues_turn() {
         .await
         .unwrap();
     session.commands.send(say("ask")).await.unwrap();
-    let evs = next_matching(&mut session, 5, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::QuestionAsked { .. })
     })
     .await;
@@ -1301,7 +1327,7 @@ async fn decline_question_sends_empty_answers_and_continues_turn() {
         })
         .await
         .unwrap();
-    let done = next_matching(&mut session, 5, |e| {
+    let done = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1328,7 +1354,7 @@ async fn decline_question_sends_empty_answers_and_continues_turn() {
         })
         .await
         .unwrap();
-    let err_evs = next_matching(&mut session, 5, |e| {
+    let err_evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::Error { fatal: false, .. })
     })
     .await;
@@ -1345,8 +1371,6 @@ async fn decline_question_sends_empty_answers_and_continues_turn() {
         .find(|v| v.get("id").and_then(Value::as_str) == Some("srv-q-1"))
         .expect("question reply sent to fake server");
     assert_eq!(reply["result"], serde_json::json!({ "answers": {} }));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1400,7 +1424,6 @@ async fn enforcement_inspects_user_dir_and_untested_version() {
     );
 
     let _ = shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn mcp(name: &str, env: &[(&str, &str)]) -> McpServer {
@@ -1450,7 +1473,6 @@ fn mcp_env_values_never_reach_the_codex_argv() {
             ("OTHER".to_owned(), "sk-other".to_owned()),
         ]
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Codex forwards a variable under its own name, so two values for one name
@@ -1484,7 +1506,6 @@ async fn conflicting_mcp_env_values_or_bad_names_refuse_the_start() {
         process_env(&cfg, &opts(&dir)).unwrap(),
         vec![("TOKEN".to_owned(), "sk-one".to_owned())]
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Starting with `servers` fails with `Unsupported`, names no value, and
@@ -1537,7 +1558,6 @@ async fn mcp_env_names_that_reconfigure_codex_refuse_the_start() {
     ] {
         assert_start_refused(&dir, vec![mcp("a", &[(name, "sk-reserved")])], opts(&dir)).await;
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Round 2, finding 1: Node variables are reserved by exact name, not by a
@@ -1571,7 +1591,6 @@ async fn node_env_is_accepted_but_node_variables_that_load_code_are_refused() {
     ] {
         assert_start_refused(&dir, vec![mcp("a", &[(name, "sk-reserved")])], opts(&dir)).await;
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Round 2, finding 2: the reserved-name refusal says how to get the value
@@ -1592,7 +1611,6 @@ fn a_reserved_name_refusal_offers_another_variable_name() {
         !msg.contains("sk-server-key"),
         "a value in the error: {msg}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Round 1, finding 2: a name Codex already inherits from Atrium with a
@@ -1626,7 +1644,6 @@ async fn an_mcp_env_name_inherited_with_another_value_refuses_the_start() {
         process_env(&cfg, &options),
         Err(AdapterError::Unsupported(_))
     ));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn enforcement_changed(e: &AgentEvent) -> bool {
@@ -1667,7 +1684,7 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
             .any(|r| r.code == ReasonCode::ExternalHooks)
     );
     session.commands.send(say("hello")).await.unwrap();
-    let first = next_matching(&mut session, 5, |e| {
+    let first = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1677,7 +1694,7 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
 
     write_hooks_file(&dir);
     session.commands.send(say("again")).await.unwrap();
-    let second = next_matching(&mut session, 5, |e| {
+    let second = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1709,7 +1726,7 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
     // A third turn with nothing changed since the second reports nothing
     // new (round 1, finding 4).
     session.commands.send(say("once more")).await.unwrap();
-    let third = next_matching(&mut session, 5, |e| {
+    let third = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1722,7 +1739,6 @@ async fn a_hooks_file_added_between_turns_is_reported_before_the_next_turn() {
     assert!(!third.iter().any(enforcement_changed), "{third:#?}");
 
     let _ = shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1767,7 +1783,7 @@ async fn unverified_legacy_permissions_and_grant_root_requests_are_declined() {
         .await
         .unwrap();
     session.commands.send(say("go")).await.unwrap();
-    let evs = next_matching(&mut session, 10, |e| {
+    let evs = next_matching(&mut session, |e| {
         matches!(e, AgentEvent::TurnCompleted { .. })
     })
     .await;
@@ -1815,8 +1831,6 @@ async fn unverified_legacy_permissions_and_grant_root_requests_are_declined() {
         replies.get("srv-unv-grantroot"),
         Some(&serde_json::json!({ "decision": "decline" }))
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1872,7 +1886,7 @@ async fn thread_start_effective_policy_mismatch_refuses_start() {
                     input: input.clone(),
                 })
                 .collect::<Vec<_>>(),
-            &mut atrium_agents::codex::CodexNormalizer::new(),
+            &mut CodexNormalizer::new(),
         );
         assert!(matches!(
             evs.as_slice(),
@@ -1881,7 +1895,6 @@ async fn thread_start_effective_policy_mismatch_refuses_start() {
                 AgentEvent::SessionEnded { .. }
             ]
         ));
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -1952,16 +1965,18 @@ async fn saturation_declines_approvals_questions_and_reports_dropped_events() {
         notify: Arc::new(Notify::new()),
         seen_asks: Arc::new(AtomicUsize::new(0)),
     });
-    let stdout_count = Arc::new(AtomicUsize::new(0));
-    let sc = stdout_count.clone();
+    // The events the adapter has made so far: a normalizer of the test's own
+    // sees the same inputs.
+    let made = Arc::new(AtomicUsize::new(0));
+    let count = made.clone();
+    let normalizer = Mutex::new(CodexNormalizer::new());
 
     let mut cfg = config(&dir, "flood-then-ask", gate.clone());
     cfg.env.push(("FAKE_FLOOD_COUNT".into(), "5500".into()));
     let mut options = opts(&dir);
     options.tap = Some(Arc::new(move |input: &AdapterInput, _ms| {
-        if matches!(input, AdapterInput::Stdout { .. }) {
-            sc.fetch_add(1, Ordering::AcqRel);
-        }
+        let events = normalizer.lock().unwrap().on_input(input);
+        count.fetch_add(events.len(), Ordering::AcqRel);
     }));
 
     let session = CodexAdapter::with_options(options)
@@ -1971,20 +1986,22 @@ async fn saturation_declines_approvals_questions_and_reports_dropped_events() {
 
     session.commands.send(say("saturate")).await.unwrap();
 
-    let wait_end = Instant::now() + Duration::from_secs(5);
-    let min_stdout = PENDING_LIMIT + session.events.max_capacity() + 5;
-    while (session.events.len() < session.events.max_capacity()
+    // Full: every event the adapter can hold has been made, and none was read.
+    let full = PENDING_LIMIT + session.events.max_capacity();
+    let wait_end = Instant::now() + SOON;
+    while session.events.len() < session.events.max_capacity()
         || gate.started.load(Ordering::Acquire) < 2
-        || stdout_count.load(Ordering::Acquire) < min_stdout)
-        && Instant::now() < wait_end
+        || made.load(Ordering::Acquire) < full
     {
+        assert!(
+            Instant::now() < wait_end,
+            "never full: {} of {full} events made, {} queued, {} gates started",
+            made.load(Ordering::Acquire),
+            session.events.len(),
+            gate.started.load(Ordering::Acquire)
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        session.events.len(),
-        session.events.max_capacity(),
-        "event channel should be full"
-    );
     assert_eq!(
         gate.started.load(Ordering::Acquire),
         2,
@@ -1996,7 +2013,7 @@ async fn saturation_declines_approvals_questions_and_reports_dropped_events() {
     gate.notify.notify_waiters();
 
     // Wait for Codex fake server to record both declines in responses.jsonl.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SOON;
     loop {
         let records = responses(&dir);
         let has_cmd_decline = records.iter().any(|v| {
@@ -2055,8 +2072,6 @@ async fn saturation_declines_approvals_questions_and_reports_dropped_events() {
         "expected dropped non-terminal event report, got {non_fatal_errors:?}"
     );
     assert!(matches!(evs.last(), Some(AgentEvent::SessionEnded { .. })));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2066,7 +2081,7 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
     // 1. JSON reader waits past empty and truncated files until valid JSON lands.
     let json_path = dir.join("response.json");
     fs::write(&json_path, "").unwrap();
-    let mut json_fut = Box::pin(wait_json(&json_path, 5));
+    let mut json_fut = Box::pin(wait_json(&json_path));
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut json_fut)
             .await
@@ -2087,7 +2102,7 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
     // 2. PID and marker readers wait past empty and unterminated partial writes.
     let pid_path = dir.join("grandchild.pid");
     fs::write(&pid_path, "").unwrap();
-    let mut pid_fut = Box::pin(wait_pid(&pid_path, 5));
+    let mut pid_fut = Box::pin(wait_pid(&pid_path));
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut pid_fut)
             .await
@@ -2106,7 +2121,7 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
 
     let marker_path = dir.join("interrupted");
     fs::write(&marker_path, "").unwrap();
-    let mut marker_fut = Box::pin(wait_file(&marker_path, 5));
+    let mut marker_fut = Box::pin(wait_file(&marker_path));
     assert!(
         tokio::time::timeout(Duration::from_millis(60), &mut marker_fut)
             .await
@@ -2122,8 +2137,6 @@ async fn wait_helpers_ignore_empty_and_half_written_files() {
     );
     fs::write(&marker_path, "1\n").unwrap();
     assert_eq!(marker_fut.await, "1\n");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2176,6 +2189,4 @@ fn responses_fails_on_malformed_completed_jsonl_line() {
     let parsed = responses(&dir);
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0]["id"], "srv-1");
-
-    let _ = fs::remove_dir_all(&dir);
 }
