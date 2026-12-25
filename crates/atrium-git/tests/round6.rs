@@ -769,9 +769,12 @@ async fn relative_path_filter_covers_both_scopes_real_index_deadline_and_cancel(
             let started = Instant::now();
             let mut ctx = f_dead.ctx.clone();
             ctx.deadline = started + patience;
-            let res = git
-                .diff_summary(&ctx, f_dead.path(), DiffScope::Uncommitted, None)
-                .await;
+            let op = git.diff_summary(&ctx, f_dead.path(), DiffScope::Uncommitted, None);
+            // The filter never ends, and nothing else ends the command if no
+            // deadline is honored at all.
+            let res = tokio::time::timeout(TRYING, op)
+                .await
+                .expect("a diff past its deadline never answered");
             let took = started.elapsed();
             assert!(
                 matches!(res, Err(GitError::Timeout { .. } | GitError::Deadline)),
