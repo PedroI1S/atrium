@@ -595,8 +595,20 @@ async fn a_start_that_fails_for_good_is_shown_despite_an_old_socket_file() {
     assert!(socket.exists());
 }
 
+/// The next connection, which must come before the client gives up.
+async fn accept_unless_failed(client: &Client, listener: &UnixListener) -> Peer {
+    let mut connection = client.connection();
+    tokio::select! {
+        accepted = soon(listener.accept()) => Peer { stream: accepted.expect("accepts").0 },
+        state = connection.wait_for(|s| matches!(s, ConnectionState::Failed { .. })) => {
+            panic!("{:?}", *state.expect("the client is running"));
+        }
+    }
+}
+
 /// #82: the same failure doesn't matter while another daemon listens. The
-/// client had only met it at a bad moment (here it closes the connection).
+/// client had only met it at a bad moment (here it closes the connection). It
+/// isn't asked again: that would cost a full daemon a place.
 #[tokio::test]
 async fn a_start_that_fails_beside_a_running_daemon_is_not_shown() {
     let daemon = Daemon::new();
@@ -604,18 +616,72 @@ async fn a_start_that_fails_beside_a_running_daemon_is_not_shown() {
         start_daemon: Some(failing_start()),
         ..options(daemon.socket.clone())
     });
-    let mut connection = client.connection();
-    // The first attempt, and then the question whether somebody listens.
-    for _ in 0..2 {
-        tokio::select! {
-            peer = daemon.accept() => drop(peer),
-            state = connection.wait_for(|s| matches!(s, ConnectionState::Failed { .. })) => {
-                panic!("{:?}", *state.expect("the client is running"));
-            }
-        }
-    }
-    daemon.accept().await.welcome().await;
+    drop(accept_unless_failed(&client, &daemon.listener).await);
+    // The next connection is a whole attempt, with its `Hello`.
+    let mut peer = accept_unless_failed(&client, &daemon.listener).await;
+    peer.welcome().await;
     connected(&client).await;
+}
+
+/// #82: nobody listened at the attempt, and another daemon came up while the
+/// client's own failed.
+#[tokio::test]
+async fn a_start_that_fails_while_another_daemon_comes_up_is_not_shown() {
+    let folder = folder();
+    let socket = folder.path().join("atriumd.sock");
+    let (came_up, mut listeners) = tokio::sync::mpsc::unbounded_channel();
+    let fail = failing_start();
+    let start: StartDaemon = Arc::new({
+        let socket = socket.clone();
+        move || {
+            let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+            listener.set_nonblocking(true)?;
+            let _ = came_up.send(listener);
+            fail()
+        }
+    });
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(start),
+        ..options(socket)
+    });
+    let listener = soon(listeners.recv()).await.expect("the hook ran");
+    let listener = UnixListener::from_std(listener).expect("a listener");
+    // The question whether somebody listens, and then the next attempt.
+    drop(accept_unless_failed(&client, &listener).await);
+    let mut peer = accept_unless_failed(&client, &listener).await;
+    peer.welcome().await;
+    connected(&client).await;
+}
+
+/// #82: the daemon that listened has ended since. The first start's error
+/// passes because of it, and the next one's is shown.
+#[tokio::test]
+async fn a_daemon_that_listened_once_does_not_hide_a_failure_for_ever() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let fail = failing_start();
+    let start: StartDaemon = Arc::new({
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            fail()
+        }
+    });
+    let Daemon {
+        _folder,
+        socket,
+        listener,
+    } = Daemon::new();
+    let client = Client::start(ClientOptions {
+        start_daemon: Some(start),
+        ..options(socket.clone())
+    });
+    let peer = accept_unless_failed(&client, &listener).await;
+    // The listener first: the client goes on once its connection closes.
+    drop(listener);
+    drop(peer);
+    state_is(&client, |s| matches!(s, ConnectionState::Failed { .. })).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(socket.exists());
 }
 
 /// The app's hook refuses an `ATRIUM_DAEMON` that S16 would refuse later. A
