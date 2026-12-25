@@ -1,7 +1,8 @@
 //! M1-28 follow-ups for `atrium-daemon` (M1-22 login-shell `PATH` discovery).
 //!
-//! Never runs a real provider CLI or real user shell: uses a fake `$SHELL` and
-//! fake `claude` executable inside a temp folder.
+//! Never runs a real provider CLI or real user shell: uses a fake `$SHELL` in a
+//! temp folder, and a stub `claude` and `codex` that come first in the `PATH`
+//! of every daemon.
 
 mod common;
 
@@ -168,11 +169,23 @@ fn write_executable(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 }
 
-fn write_fake_claude(bin_dir: &Path, version: &str) {
-    let script = format!(
-        "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n    printf '{version} (Claude Code)\\n'\n    exit 0\nfi\nexit 1\n"
+/// What the stub `claude` calls its version: whether the login shell's folder
+/// is on the `PATH` that the daemon started it with.
+const ON_PATH: &str = "9.8.7";
+const NOT_ON_PATH: &str = "0.0.1";
+
+/// Writes the `claude` and the `codex` that the daemon runs. `stub_bin` is all
+/// of the `PATH` it is started with, and stays first in the one it makes. So
+/// an installed provider is never run, also when the login shell was too slow
+/// or wasn't asked, and only `/opt/homebrew/bin` and `/usr/local/bin` were
+/// added. `claude` looks for `shell_dir`, which must come before those two.
+fn write_stub_providers(stub_bin: &Path, shell_dir: &Path) {
+    let claude = format!(
+        "#!/bin/sh\n[ \"$*\" = --version ] || exit 1\ncase \":$PATH:\" in\n  *:/opt/homebrew/bin:*\"{dir}:\"* | *:/usr/local/bin:*\"{dir}:\"*) echo '{NOT_ON_PATH} (Claude Code)' ;;\n  *\":{dir}:\"*) echo '{ON_PATH} (Claude Code)' ;;\n  *) echo '{NOT_ON_PATH} (Claude Code)' ;;\nesac\n",
+        dir = shell_dir.display()
     );
-    write_executable(&bin_dir.join("claude"), &script);
+    write_executable(&stub_bin.join("claude"), &claude);
+    write_executable(&stub_bin.join("codex"), "#!/bin/sh\nexit 1\n");
 }
 
 /// Longer than any wait of a test (`SOON`), so what lasts this long can't be
@@ -449,12 +462,18 @@ fn discover_login_shell_path_handles_etxtbsy_within_timeout() {
             let found = discover_path_with_hook(Some(busy_sh.as_os_str()), timeout, |outcome| {
                 attempts.push(outcome);
                 // A call that goes on past its timeout finds the script free
-                // in the end and returns its `PATH`, instead of never ending.
+                // in the end, instead of never ending. It may still return
+                // `None` then, so its time is checked too.
                 if started.elapsed() > timeout + SOON {
                     held.take();
                 }
             });
-            assert_eq!(found, None, "the retries went on past {timeout:?}");
+            let took = started.elapsed();
+            assert!(
+                took < timeout + SOON,
+                "the retries went on for {took:?}, past {timeout:?}"
+            );
+            assert_eq!(found, None);
             if attempts.len() >= 2 {
                 break attempts;
             }
@@ -544,8 +563,8 @@ fn discover_login_shell_path_cleans_up_background_descendant_retaining_stdout() 
     assert_eq!(run("bg-err-sh", "exit 1"), None);
 }
 
-/// The version of `claude` that a daemon started with this `PATH` and `SHELL`
-/// finds.
+/// The version that the `claude` in `path` gives a daemon started with this
+/// `PATH` and `SHELL`: [`ON_PATH`] or [`NOT_ON_PATH`].
 async fn claude_version(
     atrium_home: &Path,
     home: &Path,
@@ -585,20 +604,20 @@ async fn claude_version(
     claude.enforcement.and_then(|e| e.cli_version)
 }
 
-/// A daemon started like this finds the `claude` of version `version`. It
-/// gives the login shell 2 s and `claude --version` 5 s, which a busy machine
-/// may outlast: that shows nothing about where it looks, so another daemon is
-/// started, for a minute.
-async fn finds_claude(atrium_home: &Path, home: &Path, path: &Path, shell: &Path, version: &str) {
+/// A daemon started like this passes the folder of the login shell's `PATH` on
+/// to its providers. It gives the login shell 2 s and `claude --version` 5 s,
+/// which a busy machine may outlast: that shows nothing about the `PATH`, so
+/// another daemon is started, for a minute.
+async fn merges_the_shells_path(atrium_home: &Path, home: &Path, path: &Path, shell: &Path) {
     let started = Instant::now();
     loop {
         let found = claude_version(atrium_home, home, path, shell, false).await;
-        if found.as_deref() == Some(version) {
+        if found.as_deref() == Some(ON_PATH) {
             return;
         }
         assert!(
             started.elapsed() < SOON,
-            "wanted claude {version}, the last daemon found {found:?}"
+            "wanted claude {ON_PATH}, the last daemon found {found:?}"
         );
     }
 }
@@ -608,13 +627,15 @@ async fn atriumd_merges_login_shell_path_and_skips_under_no_path_extras() {
     let root = folder();
     let atrium_home = root.path().join("atrium");
     let fake_home = root.path().join("home");
-    let empty_bin = root.path().join("empty-bin");
+    let stub_bin = root.path().join("stub-bin");
+    let other_bin = root.path().join("other-bin");
     let nvm_bin = fake_home.join(".nvm/versions/node/v22/bin");
     create_private_dir(&atrium_home);
     create_private_dir(&fake_home);
-    create_private_dir(&empty_bin);
+    create_private_dir(&stub_bin);
+    create_private_dir(&other_bin);
     create_private_dir(&nvm_bin);
-    write_fake_claude(&nvm_bin, "9.8.7");
+    write_stub_providers(&stub_bin, &nvm_bin);
 
     // Fake POSIX login shell that prints its own PATH including nvm_bin when
     // invoked with `-ilc ...`.
@@ -623,14 +644,15 @@ async fn atriumd_merges_login_shell_path_and_skips_under_no_path_extras() {
     write_executable(
         &fake_zsh,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nPATH='{}:/usr/bin'\n/bin/sh -c \"$2\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nPATH='{}:{}'\n/bin/sh -c \"$2\"\n",
             args_log.display(),
-            nvm_bin.display()
+            nvm_bin.display(),
+            other_bin.display()
         ),
     );
 
     // 1. Normal start discovers nvm_bin via fake $SHELL.
-    finds_claude(&atrium_home, &fake_home, &empty_bin, &fake_zsh, "9.8.7").await;
+    merges_the_shells_path(&atrium_home, &fake_home, &stub_bin, &fake_zsh).await;
     let logged_args = std::fs::read_to_string(&args_log).expect("read fake shell args");
     assert!(logged_args.starts_with("-ilc "), "{logged_args:?}");
     std::fs::remove_file(&args_log).expect("remove the fake shell's log");
@@ -638,8 +660,15 @@ async fn atriumd_merges_login_shell_path_and_skips_under_no_path_extras() {
     // 2. Under ATRIUM_NO_PATH_EXTRAS=1, $SHELL is skipped and nvm_bin is not added.
     let atrium_home_2 = root.path().join("atrium-2");
     create_private_dir(&atrium_home_2);
-    let found = claude_version(&atrium_home_2, &fake_home, &empty_bin, &fake_zsh, true).await;
-    assert_eq!(found, None);
+    let started = Instant::now();
+    let found = loop {
+        let found = claude_version(&atrium_home_2, &fake_home, &stub_bin, &fake_zsh, true).await;
+        // `None`: the machine was too slow for the stub to answer.
+        if found.is_some() || started.elapsed() > SOON {
+            break found;
+        }
+    };
+    assert_eq!(found.as_deref(), Some(NOT_ON_PATH));
     assert!(!args_log.exists(), "the login shell was run");
 }
 
@@ -648,13 +677,15 @@ async fn atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell() 
     let root = folder();
     let atrium_home = root.path().join("atrium");
     let fake_home = root.path().join("home");
-    let empty_bin = root.path().join("empty-bin");
+    let stub_bin = root.path().join("stub-bin");
+    let other_bin = root.path().join("other-bin");
     let mise_bin = fake_home.join(".local/share/mise/shims");
     create_private_dir(&atrium_home);
     create_private_dir(&fake_home);
-    create_private_dir(&empty_bin);
+    create_private_dir(&stub_bin);
+    create_private_dir(&other_bin);
     create_private_dir(&mise_bin);
-    write_fake_claude(&mise_bin, "9.8.8");
+    write_stub_providers(&stub_bin, &mise_bin);
 
     // Fake `fish` shell: faithfully reproduces real fish behavior where
     // `string join` (even with `-n` / `--no-empty`) always emits a trailing
@@ -665,13 +696,13 @@ async fn atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell() 
     write_executable(
         &fake_fish,
         &format!(
-            "#!/bin/sh\ncase \"$2\" in\n  \"printf '__ATRIUM_PATH_START__%s__ATRIUM_PATH_END__' (string join\"*\")\")\n    printf '__ATRIUM_PATH_START__/usr/bin:%s__ATRIUM_PATH_END__' '{}'\n    ;;\n  *\"string join\"*)\n    printf '__ATRIUM_PATH_START__/usr/bin:%s\\n__ATRIUM_PATH_END__' '{}'\n    ;;\n  *)\n    exit 2\n    ;;\nesac\n",
-            mise_bin.display(),
-            mise_bin.display(),
+            "#!/bin/sh\ncase \"$2\" in\n  \"printf '__ATRIUM_PATH_START__%s__ATRIUM_PATH_END__' (string join\"*\")\")\n    printf '__ATRIUM_PATH_START__%s:%s__ATRIUM_PATH_END__' '{other}' '{mise}'\n    ;;\n  *\"string join\"*)\n    printf '__ATRIUM_PATH_START__%s:%s\\n__ATRIUM_PATH_END__' '{other}' '{mise}'\n    ;;\n  *)\n    exit 2\n    ;;\nesac\n",
+            other = other_bin.display(),
+            mise = mise_bin.display(),
         ),
     );
 
-    finds_claude(&atrium_home, &fake_home, &empty_bin, &fake_fish, "9.8.8").await;
+    merges_the_shells_path(&atrium_home, &fake_home, &stub_bin, &fake_fish).await;
 
     // A failing $SHELL never stops atriumd from starting.
     let atrium_home_bad = root.path().join("atrium-bad-shell");
@@ -683,7 +714,7 @@ async fn atriumd_discovers_fish_login_shell_path_and_never_fails_on_bad_shell() 
     let mut daemon_bad = DaemonProcess::spawn(
         &atrium_home_bad,
         &fake_home,
-        &empty_bin,
+        &stub_bin,
         Some(&failing_shell),
         &stderr_bad,
         false,
