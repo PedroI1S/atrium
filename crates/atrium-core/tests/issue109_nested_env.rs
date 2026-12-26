@@ -458,6 +458,7 @@ fn a_known_folder_is_known_only_where_a_path_starts() {
         ("printf -v${X}ME %s x; env -S '${HOME}/x'", ASK),
         ("declare -n r=${X}ME; r=x; env -S '${HOME}/x'", ASK),
         ("typeset -xn r=$X; r=x; env -S '${HOME}/x'", ASK),
+        (": ${(P)N::=x}; env -S '${HOME}/x'", ASK),
     ]);
     full_access_allows([
         "find . -name x; env -S '${HOME}/bin/tool .'",
@@ -509,9 +510,9 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
 
 /// Review round 2: every way found into doubt, before a blocked command that
 /// is written plainly, has a variable inside its name, or stands in a later
-/// `-S`. The variables have values that make `env` run that command, on macOS
-/// or GNU (`A` empty, `-s`, `a=`, `5`; `U` the letters left out), so none may
-/// pass. Two ways, one after the other, are doubt too.
+/// `-S`. Some values of the variables (`A` and `B` empty, an option, or with
+/// a `=`; `U` the letters left out) make `env` run that command on macOS or
+/// GNU, so none may pass. Two ways, one after the other, are doubt too.
 #[test]
 fn in_doubt_no_blocked_command_passes() {
     // `env` still reads its options after these
@@ -546,6 +547,7 @@ fn in_doubt_no_blocked_command_passes() {
         "timeout ${A} KILL \\n5",
         "timeout ${A} KILL \\v5",
         "timeout ${A} KILL \\f5",
+        "timeout ${A} KILL \\r5",
         "timeout -k ${A} 3 5",
         "nice ${A} 5",
         "nice -n ${A} 5",
@@ -591,15 +593,48 @@ fn in_doubt_no_blocked_command_passes() {
             }
         }
     }
-    let w = World::new();
-    let mut wrong = vec![];
-    for (text, id) in lines {
-        let v = w.verdict(Preset::FullAccess, &format!("env -S '{text}'"));
-        if v != id && v != ASK {
-            wrong.push(format!("{v}, not {id} or {ASK}: {text}"));
+    // (about 1,800 lines, a few milliseconds each)
+    let judge = |lines: &[(String, &str)]| {
+        let w = World::new();
+        let mut wrong = vec![];
+        for (text, id) in lines {
+            let v = w.verdict(Preset::FullAccess, &format!("env -S '{text}'"));
+            if v != *id && v != ASK {
+                wrong.push(format!("{v}, not {id} or {ASK}: {text}"));
+            }
         }
-    }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let parts = lines.chunks(lines.len().div_ceil(4));
+        let parts: Vec<_> = parts.map(|part| s.spawn(move || judge(part))).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Review round 2: a variable inside a word that may be the command's name
+/// asks, and so does a whole word that isn't behind one variable only.
+#[test]
+fn a_variable_that_may_be_a_part_of_the_name_asks() {
+    check_all([
+        ("env -S '-u ${NOPE} make r${M} -rf /'", ASK),
+        ("env -S '/opt/${V}/bin/node s${U}do id'", ASK),
+        ("env -S 'xargs -I ${NOPE} R g${I}t push -f'", ASK),
+        ("env -S 'xargs -I ${NOPE} R ${CMD} id'", ASK),
+        ("env -S '-u${A} -u FOO -u${B} X ${CMD} id'", ASK),
+        ("env -S '-u ${NAME} node x${Y}.js'", ASK),
+        ("env -S 'timeout ${T} 5 make ${X}'", ASK),
+    ]);
+    full_access_allows([
+        "env -S 'node x${Y}.js ${X}'",
+        "env -S 'timeout 5 node x${Y}.js'",
+        "env -S '-u ${NAME} node --port=${P}'",
+        "env -S '-u ${NAME} node ${DIR}/x.js'",
+        "env -S '-u ${NAME} node src/${DIR}/x.js'",
+        "env -S '-u ${NAME} make V=x${Y}'",
+        "env -S '-u${A} -u${B} node x.js'",
+    ]);
 }
 
 /// Review round 1, finding 6: with two words that may be there or not, one

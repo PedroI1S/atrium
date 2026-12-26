@@ -3541,6 +3541,10 @@ fn known_folders(line: &str, m: &mut ComputeBudget) -> Folders {
     // (`\_` separates words in an `env` text)
     let plain = line.replace("\\\n", "").replace("\\_", " ");
     let plain = plain.replace(['\'', '"', '\\'], "");
+    // (zsh: `${(P)N::=x}` sets the variable that `N` names)
+    if plain.contains("::=") {
+        return NONE;
+    }
     let built = |w: &str| w.contains(['$', '`', '{']);
     let mut last = "";
     for command in plain.split([';', '&', '|', '\n', '(', ')']) {
