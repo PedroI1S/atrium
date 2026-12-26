@@ -1,6 +1,6 @@
 # issue109-nested-env handoff
 
-Branch `agent/opus/issue109-nested-env`, issue 109. No contract change. Updated after review round 4.
+Branch `agent/opus/issue109-nested-env`, issue 109. No contract change. Updated after review round 5.
 
 ## For Pedro: ordinary lines that newly ask (D-013)
 Under Full Access these go from Allow to an Ask that can't be remembered. In the other presets they asked before too.
@@ -11,9 +11,10 @@ Under Full Access these go from Allow to an Ask that can't be remembered. In the
 | 2 | `${HOME}/…` or `${PWD}/…` as the command. **Much wider since round 3:** it passes only when the `env` is the first command of the line, with `-S` as its first option, nothing before it but wrappers (not `xargs`), no assignment, not in `( )`, `{ }`, `if` or a loop, and no `(` or `${X…}` other than `${NAME}` anywhere in the line | `git pull && env -S '${PWD}/node_modules/.bin/vite build'`, `echo start; env -S '${HOME}/bin/tool x'`, `A=1 env -S '${HOME}/bin/tool x'`, `env -u N -S '${HOME}/bin/tool x'`, `env -S '${HOME}/bin/tool x' "$(date)"`, `env -S '${HOME}/bin/tool x' "$@"`, `find . -exec env -S '${HOME}/bin/tool x' \;` | Something before it may have changed the folder. The list of all the ways to do that never ends |
 | 3 | A `${NAME}` that a second `-S` splits again | `env -S '-S "A=${X} make"'`, `env -S '-S "timeout ${T} make"'`, `env -S '-S "/opt/${V}/bin/node x.js"'` | Its value may hold more words |
 | 4 | A wrapper's `${NAME}`, when the command would be another word without it, and the words look dangerous. **Wider since round 2:** also when a later word has a variable that may be the command. **Since round 4:** with `flock` or `script` in the line, when **any** later word has a variable | round 4: `env -S 'flock ${L} make -j${J}'`, `env -S 'flock -w ${W} l node src/${D}/x.js'`, `env -S 'flock ${L} npm run build --prefix=${P}'`; before: `env -S 'timeout ${T} 5 git status'`, `env -S 'xargs -I ${R} git status'`, `env -S 'nice ${N} git status'`; round 2: `env -S 'timeout ${T} 5 make ${X}'`, `env -S 'xargs -I ${R} node ${R}'`, `env -S 'xargs -d ${D} node ${X}'`, `env -S 'stdbuf -o${M} node ${X}'`, `env -S 'flock ${L} make ${X}'`, `env -S 'timeout -k ${K} ${T} make'` | An empty value moves the command |
-| 5 | Two option values that are only variables, of `env` or (round 2) of a wrapper and an `env`. **Since round 4:** when they are glued (`-u${A}`), or one is a wrapper's number, with **any** later word that has a variable | `env -S '-u ${A} -u ${B} node x.js'`; round 2: `env -S '-u${A} -u${B} node ${X}'`, `env -S 'timeout ${T} env -u ${N} node x'`; round 4: `env -S '-u${A} -u${B} node --port=${P} x.js'`, `env -S '-u${A} -u${B} PATH=${PATH}:/x/bin node x.js'`, `env -S '-u ${NAME} timeout ${T} node ${D}/x.js'` | One may be set and the other empty |
+| 5 | Two option values that are only variables, of `env` or (round 2) of a wrapper and an `env`. **Since round 5: always,** glued or not, whatever follows, and also when the second one is in the command's path | round 5: `env -S '-u${A} -u${B} node x.js'`, `env -S '-u${A} -u${B} make'`, `env -S '-u ${NAME} /opt/${V}/bin/node x.js'`; before: `env -S '-u ${A} -u ${B} node x.js'`; round 2: `env -S '-u${A} -u${B} node ${X}'`, `env -S 'timeout ${T} env -u ${N} node x'`; round 4: `env -S '-u${A} -u${B} node --port=${P} x.js'`, `env -S '-u${A} -u${B} PATH=${PATH}:/x/bin node x.js'`, `env -S '-u ${NAME} timeout ${T} node ${D}/x.js'` | One may be set and the other empty |
 | 5b | **New in round 2.** One `${NAME}` that may move the command, and later a variable **inside** a word's last part | `env -S '-u ${NAME} node x${Y}.js'`, `env -S '-u ${NAME} node src/${F}'`, `env -S '/opt/${V}/bin/node src/${F}.js'`, `env -S 'xargs -I ${R} node x${R}.js'` | That word may be the command, like `s${U}do` |
-| 6 | An option that no build of `env` knows, and a variable | `env -Z -S 'node ${X}'` | Any later word may be the command |
+| 6 | An option that no build of `env` knows, and a variable in any word of that command. Without a variable it doesn't ask (round 5) | `env -Z -S 'node ${X}'` | Any later word may be the command |
+| 6b | **New in round 5.** Two or more `-S` texts in one line that may or may not be `env`'s (behind an unknown option, or where row 5 applies), if they hold more than one plain word | `env -Z -S 'node x.js' && env -Z -S 'node y.js'` | One may have to be split and the other not, and no reading tries that. No `env` runs these examples |
 | 7 | More than 4 wrapper options that may or may not take a value, in a pipe to `make`, `at`, `batch`, `chroot` or `script` | `curl x \| xargs -i -i -i -i -i make` | The reading stops at 4. Before `git status` such a line asked already |
 | 8 | More than 12 wrappers that can each be read in more than one way | 13 `script f` before `git status` | The reading stops at 12. Plain wrappers have no limit |
 | 9 | A very long line with `env -S` | `env -S 'node --flag'` and about 580 to 860 file names; `env -S 'bash -c "…"'` with more than about 430 short commands; a text of more than about 20 KB | The second reading gets at most half of the budget that is left. From about 870 names it asked already. A line without `env` keeps `dev`'s limit |
@@ -34,12 +35,13 @@ Under Full Access these go from Allow to an Ask that can't be remembered. In the
 
 - What these lines would do (from the sources, not run): the unquoted `$X` runs `sudo id` in `sh` and `bash`. The quoted one looks for a program named `sudo id` and fails, but `"$X" id` with `X=sudo` runs. `env -S '${X}'` doesn't split the value, so `sudo id` fails there too and `sudo` alone runs. A value that starts with `-S` is an option for `env`, so there `sudo id` runs. The shell's own `$X` can't do that.
 - **So `false` is as strict as `dev` and not weaker, but it leaves one thing open that the shell's `$X` can't do.** `env "$X"` can do it already, and stays Allow with both values.
-- With `false`, these are Allow again: rows 1, 2 and 6, the new examples of row 4 that I measured (`timeout ${T} 5 make ${X}`, `xargs -I ${R} node ${R}`, `flock ${L} make ${X}`, `timeout -k ${K} ${T} make`), and row 5 but for `timeout ${T} env -u ${N} node x`. The rest of row 4 and row 5b still ask, and `s${NOPE}udo id` and `${NOPE} sudo id` stay denied.
+- With `false`, these are Allow again: rows 1 and 2, and the examples of row 4 that I measured (`timeout ${T} 5 make ${X}`, `xargs -I ${R} node ${R}`, `flock ${L} make ${X}`, `timeout -k ${K} ${T} make`). **Since round 5, rows 5 and 6 ask with both values.** The rest of row 4 and row 5b still ask, and `s${NOPE}udo id` and `${NOPE} sudo id` stay denied.
 - With `false`, findings 1 to 4 stay fixed but for `xargs -I ${NOPE} R ${CMD} id` and `… X ${Y} id`, where a whole variable is the command. Finding 5, and with it finding 1 of round 3, are open again.
-- **With `false`, a whole `${X}` passes also once the reading is in doubt**, and nothing else with a variable does (measured in round 4 on 623 ordinary lines): `env -S '-u${A} -u${B} make ${X}'` and `env -S 'flock ${L} make ${X}'` are Allow. These still ask: `env -S '-u${A} -u${B} node ${D}/x.js'`, `… --port=${P} x.js`, `… A=${B} node x.js`, `… git commit -m "fix ${X}"`, `… sh -c "make ${X}"`, the same behind `flock ${L}`, and `env -S 'flock ${L} make ${X} -j${J}'`. So every new ask of round 4 stays. None of 570 lines with a hidden blocked command passes, and none of all these lines is weaker than on `dev`.
-- With `false`, five gate tests have rows that expect the Ask and would change.
+- **With `false`, a whole `${X}` passes behind `flock` and `script`** (`env -S 'flock ${L} make ${X}'`), and nothing else with a variable does there: `env -S 'flock ${L} A=${B} node x.js'`, `… sh -c "make ${X}"` and `… make ${X} -j${J}` still ask. Behind two values that are only variables it no longer passes (round 5).
+- Measured in round 5 with `false` on 2,850 lines (774 ordinary, the rest with a hidden blocked command): none is weaker than on `dev`. 42 are weaker than with `true`: 36 ordinary ones, and six with a command that isn't denied without `env` either.
+- With `false`, four gate tests have rows that expect the Ask and would change.
 
-These stay Allow (measured again): `env -S 'node ${SCRIPT}'`, `env -S '${HOME}/bin/tool x'`, `env -S 'PATH=${PATH}:/x node' x.js`, `env -S '-u ${NAME} node' x.js`, `env -S '-u ${NAME} git commit -m ${MSG}'`, `env -S 'timeout ${T} git status'`, `env -S 'nice -n ${N} git status'`, `env -S 'xargs -n ${N} git status'`, `env -S '/opt/${V}/bin/node x.js'`, 20 `nice` before `git status`, and `env -S "$CMD"`, where the shell replaces the variable (D-P003). Also `env -S '-u ${NAME} make ${X} install ${Y}'`, `env -S '-u ${NAME} node ${DIR}/x.js'`, `env -S 'timeout ${T} node x${X}.js'`, `env -S 'xargs -n ${N} -P ${M} node x.js'`, and `source venv/bin/activate && env -S 'python3 ${X}'`. Round 3: `nohup env -S '${HOME}/bin/tool x' > out.txt`, `env -S '${HOME}/bin/tool x' && echo done`, `export A=$B; env -S 'node ${HOME}/x.js'`, `env -S 'timeout ${T} 5 make -j${J}'`. Round 4: `env -S 'timeout ${T} 5 node src/${D}/x.js'`, `env -S 'flock ${L} make'`, `env -S '-u${A} -u${B} node x.js'`. (**No longer in this list:** `env -S 'flock ${L} make -j${J}'` and `env -S '-u${A} -u${B} node --config=${X}'` ask since round 4.)
+These stay Allow (measured again): `env -S 'node ${SCRIPT}'`, `env -S '${HOME}/bin/tool x'`, `env -S 'PATH=${PATH}:/x node' x.js`, `env -S '-u ${NAME} node' x.js`, `env -S '-u ${NAME} git commit -m ${MSG}'`, `env -S 'timeout ${T} git status'`, `env -S 'nice -n ${N} git status'`, `env -S 'xargs -n ${N} git status'`, `env -S '/opt/${V}/bin/node x.js'`, 20 `nice` before `git status`, and `env -S "$CMD"`, where the shell replaces the variable (D-P003). Also `env -S '-u ${NAME} make ${X} install ${Y}'`, `env -S '-u ${NAME} node ${DIR}/x.js'`, `env -S 'timeout ${T} node x${X}.js'`, `env -S 'xargs -n ${N} -P ${M} node x.js'`, and `source venv/bin/activate && env -S 'python3 ${X}'`. Round 3: `nohup env -S '${HOME}/bin/tool x' > out.txt`, `env -S '${HOME}/bin/tool x' && echo done`, `export A=$B; env -S 'node ${HOME}/x.js'`, `env -S 'timeout ${T} 5 make -j${J}'`. Round 4: `env -S 'timeout ${T} 5 node src/${D}/x.js'`, `env -S 'flock ${L} make'`. Round 5: `env -Z -S 'node x.js'`, `env --foo -S 'node x.js'`, `env - -S'node --a=b' x.js`. (**No longer in this list:** `env -S 'flock ${L} make -j${J}'` and `env -S '-u${A} -u${B} node --config=${X}'` ask since round 4, `env -S '-u${A} -u${B} node x.js'` since round 5.)
 
 **No longer ask since round 2** (they are Allow on `dev`): `env -S '-u ${NAME} node -p ${B}'`, `env -S '-u ${NAME} python3 -m ${M}'`, `env -S '-u ${NAME} nice -n 5 node ${Y}'`, `env -S '-u ${NAME} nice -n ${N} make'`, `env -S '/opt/${V}/bin/node -p ${X} ${Y}'`. With the first variable empty, `env` meets an option that it doesn't know and stops. A whole `${X}` behind that is treated like the one in `-u ${NAME} make ${X}`.
 
@@ -124,7 +126,7 @@ Both findings hold, and both rules were turned around.
 **The comment on `unknown_command_asks`** promised more than the code does. It now says that a whole `${X}` passes in the reading without variables, however many come before it (D-P003).
 
 ## Review round 4
-All three findings hold, and all came from guessing which words with a variable are harmless. The guesses are gone (`may_carry_a_command`, the list of shell characters). One rule, `asks_in_doubt`, takes their place: **any later word with a variable asks**, in any place and of any form.
+(Round 5 goes further for `env` itself.) All three findings hold, and all came from guessing which words with a variable are harmless. The guesses are gone (`may_carry_a_command`, the list of shell characters). One rule, `asks_in_doubt`, takes their place: **any later word with a variable asks**, in any place and of any form.
 
 | Where | Rule |
 | --- | --- |
@@ -135,6 +137,32 @@ All three findings hold, and all came from guessing which words with a variable 
 - **One exception, needed for the "These stay Allow" list:** a whole `${X}` passes in the reading without variables (`env -S '-u ${NAME} make ${X} install ${Y}'`). It is the D-P003 kind, as in round 1.
 - **The other wrappers keep their check.** I looked for the same guess there with 570 lines (10 ways to move the words, 57 commands with a blocked one hidden in a text, a path, an assignment or an option). All ask or are denied, with the old check and with the new rule. The new rule would only make lines such as `env -S 'timeout ${T} 5 node src/${D}/x.js'` ask.
 - **`flock -v`** is known now. `flock l -vcsudo` was Allow (on `dev` too) and is denied. The rule doesn't need it: `-v${X}` asks without it as well. Lines like `env -S 'flock -v l make -j${J}'` asked in round 3, because `-v` was unknown. They now get the same answer as without `-v`, which is Allow, as on `dev`.
+
+## Review round 5
+Both findings hold. In doubt the reading still treated words as if they were only `env`'s: it cut a word at its `S`, wrote `--c` out as `--chdir`, dropped `--v`, and let a `\c` or `#` end the line. Now a mistake there can't let a line through where a variable is involved.
+
+| Case | Under Full Access |
+| --- | --- |
+| Doubt that comes from variables, in the reading with the variables as written | Always asks, with both values of `UNKNOWN_COMMAND_ASKS` |
+| An option that no `env` knows, with a variable in any word of that command, before or behind it | Asks |
+| An option that no `env` knows, without a variable | Doesn't ask by itself. A blocked command behind it is denied |
+| Doubt only in the reading without the variables (`-u ${NAME} make ${X} install ${Y}`) | As in round 4: a word with a variable asks unless it is a whole `${X}` |
+
+- **No word is changed in doubt.** Each stays as it stands. What `env` might split is split in a reading of its own (`KeptSplit`, `UnsetSplit`), so neither hides the other.
+- **More than one such text asks** (row 6b), as no reading has one split and another not. Words that are the same split or not don't count.
+- **Gone:** the separate rules for doubt for each kind of option, the exception for a text that ends early, and the half of the rule for the reading with the variables.
+
+**How doubt can still end in an Allow:**
+1. **An option that no `env` knows, and no variable** (`env -Z -S 'node x.js'`). This is the coordinator's decision: no `env` runs such a line, D-P003 lets through what Atrium can't read, `dev` allows it, and an Ask would only cost ordinary lines, for example with an option that a newer `env` adds. Only the hard denies stop a blocked command there, so the generated test wants a Deny for each one.
+2. **Only plain words and whole `${X}` in the reading without the variables**, as accepted in rounds 1 and 4.
+
+On both roads a line passes only when no word left starts a command that is denied. Six commands of my hostile lines pass there, and none of them is denied without `env` either: `grep -f.ssh/id_rsa x` and `grep -f.SSH/id_rsa x` (#28), `cat -S .ssh/id_rsa` and `cat --s=x .ssh/id_rsa` (a relative path in the project), `git push --s --f`, and `bash -S "x \\c" -c "sudo id"`. In a second set of 725 lines, made for the first road, so do `sort -So/dev/sda x` and a `python3 -S -c` that calls `sudo`, which no rule covers either.
+
+**From a Deny to an Ask, compared with round 4** (never an Allow, and an Ask or an Allow on `dev`): eight long lines of 1,061. `dev` tries at most 24 words as the start of a command, and options that were dropped before now take a place. Examples: `env -S '-Z a b … s git push -S -f'` (19 words between), `env -S '-u${A} -u FOO -u${B} X -S x a … h find . -exec rm -rf / +'`.
+
+**Rejected:** writing each word and then the split words behind it in one list. It hid commands behind the 24 words, and `21 × nohup env -S '… bash -Sc -x "sudo id"'` was Allow. That line is a test now.
+
+**A row that contradicted the first version** of this rule, in `fix4_ordinary_lines_keep_devs_verdict` (`adversarial_m1_18.rs`), led to the third case above. No older test is changed in this round.
 
 ## How a text is read
 Sources: GNU coreutils `src/env.c` (`parse_split_string`, `build_argv`, `main`), and FreeBSD's `usr.bin/env/envopts.c` with Apple's copy in `shell_cmds/env`. "Run" means that I also ran it on this Mac with `printf` or `echo`. No GNU `env` is installed here, so GNU's side is read from source only.
@@ -195,6 +223,8 @@ The generated lines are built to be hard, so these counts say nothing about how 
 
 **After round 4**, against `origin/dev`: 1,333 lines (623 ordinary, 570 with a hidden blocked command, 140 with `flock -v`). None is weaker.
 
+**After round 5**, against `origin/dev` at `bc0fc0c6`: 2,866 lines (774 ordinary, 2,092 with a hidden blocked command). None is weaker. Against round 4 (`2e45021b`), 2,845 of them: eight go from Deny to Ask (see Review round 5), and seven ordinary ones newly ask, all of row 5.
+
 ## Cost
 - Each text is charged before it is split, and splitting is linear. A text inside another one is shorter than it. For `n` texts nested with quotes the line needs about `2^n` bytes, so a line is read a few times at most. Glued ones (`-S-S-S…`) are read in one go (`glued_splits`).
 - A row of wrappers is read with one cursor, so its cost grows with the line (tested with 400 and 800).
@@ -210,7 +240,7 @@ The generated lines are built to be hard, so these counts say nothing about how 
 | one quoted word of 10,000 bytes | 7,712,282 | 4,707,464 |
 
 ## Tests, and the change that makes each fail
-I made each change, saw the test fail, and put the code back. Changes marked (0) are from round 0 and were not tried again; those without a mark are from round 1, (2) from round 2, (3) from round 3, and (4) from round 4.
+I made each change, saw the test fail, and put the code back. Changes marked (0) are from round 0 and were not tried again; those without a mark are from round 1, (2) from round 2, (3) from round 3, (4) from round 4, and (5) from round 5. In round 5 I tried only the (5) ones.
 
 In `tests/issue109_nested_env.rs` (real gate, every preset, Full Access asked directly):
 
@@ -229,7 +259,12 @@ In `tests/issue109_nested_env.rs` (real gate, every preset, Full Access asked di
 | `a_variable_of_a_wrapper_may_move_the_command` | no `Unset` reading for wrappers; moved words aren't noted; or no exemption for a word that is no number. (2) `-P` counts as a number behind `xargs -n ${N}`. (4) `asks_in_doubt` isn't used behind `env`, or not for `flock`; or it is used behind every wrapper |
 | `two_variables_before_the_command_are_read_apart` | no doubt at the second word; doubt at the first; or the `Unset` reading asks too (the 53 lines). (4) A whole `${X}` asks in doubt in that reading. (2) an option's value that may be the command isn't asked about |
 | `in_doubt_no_blocked_command_passes` (generated: about 3,000 lines, 12 seconds; since round 4 with a variable in the place of each character of the later words) | (4) Each alone: `asks_in_doubt` isn't used behind `env`, for `flock`, or for `script`. (2) Each alone: the rule doesn't look inside a name; isn't applied behind `env`, in one reading or in both; isn't applied behind wrappers, or not in the `Unset` reading; the words behind a wrapper aren't noted; long options take a value in doubt; the text of a later `-S`, or an attached one, isn't asked about; a wrapper's numbers are trusted behind a moved command; each `env` starts without doubt; the command's own place isn't looked at; or only blank and tab are skipped before a number |
-| `a_variable_that_may_be_a_part_of_the_name_asks` | (2) the rule doesn't look inside a name; or isn't applied behind `env` or behind wrappers |
+| `in_doubt_a_blocked_command_is_still_denied` (generated: about 3,000 lines, exact deny) | (5) Each alone: a long option is written out in full; a word is cut at its `S`; a text is only split, never left as it stands; `-S-S "…"` counts as plain; the reading without the variables lets every word with one through; or an unknown option gets a second `-Z` |
+| `in_doubt_no_row_of_options_hides_a_blocked_command` (generated: about 5,400 lines, never Allow) | (5) a word is cut at its `S` |
+| `in_doubt_more_than_one_text_asks` | (5) such texts aren't counted; or there is no reading that splits them, or none that leaves them |
+| `the_reading_with_the_variables_asks_in_doubt` | (5) doubt with a variable doesn't ask |
+| `an_unknown_option_asks_only_with_a_variable` | (5) Each alone: it asks without a variable; or not with one |
+| `a_variable_that_may_be_a_part_of_the_name_asks` | (5) the reading without the variables always asks in doubt. (2) the rule doesn't look inside a name; or isn't applied behind `env` or behind wrappers |
 | `a_deny_rule_is_never_lost_to_the_second_reading` | the second reading may take all that is left |
 | `ordinary_lines_keep_their_verdict` | (0) `\` and a blank (or `\t`) ends a word in `split_env_text` |
 | `a_denied_line_stays_denied_when_the_budget_ends` | the 7th step of `check_in_steps` reads as before |
@@ -239,9 +274,9 @@ In `dev/tests.rs`:
 | Test | Change |
 | --- | --- |
 | `i109_a_text_is_split_as_env_splits_it` | a folder is known anywhere in a word; (0) no arm for `\_`, or `\` and a blank ends a word |
-| `i109_the_split_words_take_the_place_of_the_text` | the reading goes on past the command |
+| `i109_the_split_words_take_the_place_of_the_text` | the reading goes on past the command. (5) Each alone: in doubt a word is cut, written out or dropped, or there is only one of the two readings |
 | `i109_the_reserve_reads_nested_texts_too` | the 7th step of `check_in_steps` reads as before |
-| `i109_the_cost_grows_with_the_line` | (0) `glued_splits` reads nothing |
+| `i109_the_cost_grows_with_the_line` | (0) `glued_splits` reads nothing. (5) it isn't used in doubt behind the end of the options |
 | `i109_the_new_reading_never_takes_the_budget_of_a_hit` | (0) `check_env_texts` runs before `check_as_before` |
 | `i109_a_line_without_env_costs_what_it_did` | (2) the look is charged to the call; or any `$(…)` counts as an `env` |
 | `i109_a_long_row_of_wrappers_is_read_through`, `i109_a_reading_that_ends_early_is_noted` | every wrapper counts towards the 12 |
@@ -258,7 +293,7 @@ cargo test --locked -p atrium-core --test adversarial_m1_18
 cargo clippy --locked -p atrium-core --all-targets -- -D warnings
 ```
 
-At `1acabc77` these passed: 19, 51, 41 and 41 tests, and clippy and `cargo fmt --check` were clean. I didn't run the full suite or Linux.
+At `be87b7b1` these passed: 24, 51, 41 and 41 tests, and clippy and `cargo fmt --check` were clean. So did `policy`, `m1_57_follow_ups` and the other four `adversarial_*` files that use `env -S` or ordinary lines. I didn't run the full suite or Linux.
 
 ## Not covered, and doubts
 - **A user's own Deny rules don't see a nested command.** `env -S '-S "npm publish"'` with a Deny rule for `npm publish` is still not matched: those rules use P1's units (`lex/best_effort.rs`), which I didn't change. I read this from the code and did not test it with a rule. The brief is about the always-blocked rules, but this deserves an issue.
