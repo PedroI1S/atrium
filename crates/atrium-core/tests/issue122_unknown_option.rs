@@ -860,7 +860,7 @@ fn a_cd_in_a_shell_of_its_own() {
             "values",
             format!(
                 "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
-                words(325, "k=/opt/none/x")
+                words(335, "k=/opt/none/x")
             ),
         ),
         (
@@ -868,7 +868,7 @@ fn a_cd_in_a_shell_of_its_own() {
             "paths",
             format!(
                 "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
-                words(1050, "/x")
+                words(1060, "/x")
             ),
         ),
         // each shell is where its own `cd` led
@@ -1053,11 +1053,20 @@ fn a_deny_rule_after_a_followed_cd() {
             assert_eq!(got, want, "{preset:?} {line}");
         }
     }
-    // the paths are read, though the budget is out before all is checked
-    let words: String = (0..620).map(|k| format!(" w{k}")).collect();
-    let line = format!("cat{words}; cd proj && git --zz-unknown log; cat src/main.rs");
-    let got = w.judge(&home, (Preset::Home, vec![sources]), &line);
-    assert_eq!(got, '!', "a long line");
+    // the paths are read, though the budget is out before all is checked: at
+    // the first length where the check of a write is
+    symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
+    let denied = |n: usize, end: &str| {
+        let words: String = (0..n).map(|k| format!(" w{k}")).collect();
+        let line = format!("cat{words}; cd proj && git --zz-unknown log; {end}");
+        w.judge(&home, (Preset::Home, vec![sources.clone()]), &line) == '!'
+    };
+    let n = (450..800)
+        .step_by(10)
+        .find(|&n| !denied(n, "echo x > sub/devlink"))
+        .unwrap();
+    assert!(n > 450, "too short a range");
+    assert!(denied(n, "cat src/main.rs"), "{n} words");
 }
 
 /// macOS (APFS) lets a name have 255 UTF-16 units once composed, up to 765
