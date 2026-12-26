@@ -1,13 +1,82 @@
-# issue122-unknown-option handoff (before the third review)
+# issue122-unknown-option handoff (rework round 3)
 
 Verdicts are written as four letters: Home, Home with a prefix rule on the tool, Home with an Any rule, Full Access. `D` = credential hard deny, `!` = another hard deny (Atrium's own data, disk wipe), `A` = Allow, `U` = Ask because the call is Unread, `X` = Ask because a budget ran out. "Before" is `dev` as merged in `5bb616f1`.
 
-## The last step: `dev`'s reading first, the followed `cd` in a second one
+## Rework round 3
+Review: `docs/agents/reviews/issue122-unknown-option-round3.md`. All three findings are right, and fixed.
+
+| # | What it was | Done | Test |
+|---|---|---|---|
+| 1 | Right: cutting the attached values out was charged to all that was left. But the review's lines were lost **before** that stage, in two other places (below). | The words stage is a stage like the others and only sees its own budget (`doubt_words`), so no stage can spend another's. The two other places are fixed too. | `long_words_leave_the_tree_its_share` |
+| 2 | Right, all three cases. | `before_cd` is a parameter of `exec_unit_sequence`, so each shell has its own. The values, the hooks and the searches in doubt get only the units that the second reading read. | `p2_tests::issue122_at_most_one_extra_budget`, `a_cd_in_a_shell_of_its_own` |
+| 3 | Right. | The second reading works on copies of the call's budget and caps, and gives back only hard denies and a winning Deny rule. | `a_second_reading_that_runs_out_says_nothing` |
+
+**Finding 1, the two other places.** With 25 words of `-`, 64 dots and 4,000 `a`, stage 1 ran out while the search was still being read, so stages 3 and 4 had no tree at all to look at. On `d133b502`, `-g klink .` asked (`X`) from 6 such words on, or from 3 behind a followed `cd`. `-L .` was `D` there and on `dev` for these words, because the call's own pass finds the link; for one of the 5 kinds of long words it was `X` on both, and is `D` now.
+- `search_in_doubt` and `attached_tails` looked at every row of the option table for each letter of a word, about 180 units a letter. The table is now set up by letter once per search (`by_letter`), and a letter costs one step.
+- `may_name` joined and folded names of 4,000 bytes. A first name longer than `NAME_MAX` names nothing, and is now skipped, as D-P011 does.
+
+`dev` asks (`X`) for all these lines with `-g`, so this was no deny `dev` has. The hard deny now holds for 5 kinds of such words up to the longest line there is.
+
+**The two guards no test caught.** Keeping only hard denies is now what makes finding 3 right, and a test fails without it. "Only when no rule has won" is gone as a condition: the first reading's answer simply comes first (`deny.or(…)`), so a second one can't replace it.
+
+### The budgets now
+| | Worst case |
+|---|---|
+| The call's own | One. The second reading has a copy of what the first left, so the two together spend at most one (then `decide` looks at the parts once, as before). |
+| Searches in doubt | One extra in all: one reading has all of it, or two have half each. |
+| Filesystem caps | The call's own set, shared the same way. Each of the four stages has a fresh set, in each reading, as before; the extra budget bounds them. |
+
+`issue122_at_most_one_extra_budget` counts what each reading is given over a whole evaluation, for the review's first line, for two nested shells (one in the other, and one after the other), and for searches before, behind and inside. A second reading is given something only for a search it really read. Such a search has a last known folder in the first reading, which then takes only half. If the first reading ran out before that, the copy has run out too and the second one stops at once.
+
+### Verdicts compared with `d133b502` and `dev` (`ee14670f`)
+Scratch, not in the branch, 13,181 lines. The sets are those of the last step plus the review's lines, by length.
+
+| Set | Lines | Against `d133b502` | Against `dev` |
+|---|---|---|---|
+| long lines, link in the start folder | 324 | the same | **the same** (291 denied) |
+| long lines, link in the new folder | 324 | 34 `X` → `U` | 119 `U` → `D` |
+| long lines of 20 other shapes | 240 | 15 `X` → `U` | 16 `X` → `D`, 43 `U` → deny |
+| the review's lines, 1 to 30 words or 50 to 1,300 | 298 | 46 `X` → `D`, 15 `X` → `U` | 45 `X` → `D`, 78 `U` → deny |
+| long words of 5 kinds | 40 | 31 `X` → `D` | 31 `X` → `D` |
+| trees of 200 to 3,000 files | 119 | the same | 42 `U` → deny, 8 `U` → `X` |
+| Deny rules with a path scope | 352 | the same | 24 `U` → `!` |
+| pairs, in Home, Home with an Any rule, Full Access | 11,484 | the same | denies, and the new ask of `git --zz x grep` in the home folder (below) |
+
+- **Nothing is weaker** than `dev` or `d133b502`, and **nothing newly asks** compared with `d133b502`.
+- **Notice:** every change against `d133b502` is `X` → `U`, back to what `dev` says. The only `U` → `X` left against `dev` are 8 searches of a big tree with a `cd` and a filter, such as `cd proj && git --zz log; rg --zz -g '*.rs' foo .` from 800 files. There it is the filter's walk that runs out in the first reading, as in kind 1 of "For Pedro". The call asks on `dev` as well.
+- In 42 pairs (14 lines in 3 settings) another hard deny is named first: `sh -c 'cd proj; cat newlink'; git --zz-unknown log; echo x > homedev` is a credential deny instead of the disk's. This is so since `d133b502` or before.
+- Deny rules by path or by scope behind lines of 50 to 1,175 words (552 more lines): 68 `X` → `U` against `d133b502`, 196 `U` → `!` against `dev`, nothing else.
+- A scoped Deny rule on 3,780 more lines denies exactly where the line without the option is denied (148), as at `d133b502`.
+
+**Still read twice:** `dev::check_command` goes over the best-effort units of the whole line in the second reading, also those in front of the `cd`. They are a list of their own, and the first reading's facts are left out for them, so this can't add a deny, only cost. It shows only at the far end: with `sh -c 'cat k=/x0 …'` before the `cd`, a write behind it is denied up to 500 values and a read up to 600. `dev` asks for both at any length.
+
+### Each new rule of round 3 taken out once
+| Change | Fails |
+|---|---|
+| One `before_cd` for all shells | `a_cd_in_a_shell_of_its_own`, `p2_tests::issue122_at_most_one_extra_budget` |
+| The searches in front of the `cd` read in doubt again | `p2_tests::issue122_at_most_one_extra_budget` |
+| Each reading has a whole extra budget | the same |
+| The values of every unit handed on | `a_cd_in_a_shell_of_its_own` |
+| The hooks of every unit handed on | the same |
+| The words stage may spend all that is left | `long_words_leave_the_tree_its_share` |
+| A look at every row for each letter | the same |
+| Long names looked up | the same |
+| The second reading on the call's budget | `a_second_reading_that_runs_out_says_nothing` |
+| The second reading on the call's caps | the same |
+| All it finds is kept, not only hard denies | the same |
+| The Deny rules not asked again | `a_deny_rule_after_a_followed_cd` |
+| The Deny rules not asked when `dev`'s checks ran out | the same |
+
+`p2_tests::issue122_two_readings_share_the_extra_budget` is gone. It looked for the length at which half the budget runs out, which moved when reading a search got cheaper. The new test counts instead.
+
+## The step before the third review: `dev`'s reading first, the followed `cd` in a second one
+(Points 2 and 3 as they are after round 3.)
+
 A long line after a followed `cd` lost a deny `dev` has (`cd proj && git --zz-unknown log; cat w0 … w799; cat homelink`, with `homelink` in the **start** folder), because every word was looked up in both folders on one budget. Fixed the way the coordinator asked:
 
-1. `evaluate.rs` does everything as `dev` does, with the `cd` stopping: P2, the values, the best-effort pass, the reserve, the rules, the check of a read-only home. `resolve_kv_hard_deny_aliases` is `dev`'s text again.
-2. Then `read_behind_cd` reads the commands behind the first followed `cd` once more, in the folder it leads to, on what is left of the same budget: P2, the values, the hooks and `dev`'s checks of what is written.
-3. Only its hard denies are kept, and the user's Deny rules are asked again over its paths. Nothing else from it counts, not even that it ran out.
+1. `evaluate.rs` does everything as `dev` does, with the `cd` stopping: P2, the values, the best-effort pass, the reserve, the rules, the check of a read-only home. `resolve_kv_hard_deny_aliases` and `command_hooks` do what they do on `dev`; their one new parameter (which units were read) is `None` here.
+2. Then `read_behind_cd` reads the commands behind the first followed `cd` of each shell once more, in the folder it leads to, on a copy of what is left of the budget: P2, the values, the hooks and `dev`'s checks of what is written.
+3. It gives back only its hard denies and the Deny rule that wins over its paths. Nothing else from it reaches the call, not even that it ran out.
 
 It runs only when the call has a `cd` (`changes_dir`, D-218) and every Unread reason of P1 is an option the hook doesn't know. **Such a call asks in every preset anyway**, by D-218 and whatever rule there is, so the second reading can only turn an ask into a deny.
 
@@ -39,7 +108,7 @@ So no `dev` deny is lost at any length. The same holds for 114 lines in steps of
 
 **Found on the way:** my first version let a Deny rule with a path scope deny `sh -c 'cd -; cat a'; cd proj && git --zz-unknown log; cat README.md`, though nobody knows where `a` is. It is fixed and tested. 3,780 lines with such a rule now give a deny exactly where the same line without the option gives one.
 
-### Each new rule taken out once
+### Each new rule of that step taken out once
 | Change | Fails |
 |---|---|
 | The followed `cd` read first (`69859425`'s `src`) | `a_long_line_after_a_followed_cd` |
@@ -50,15 +119,9 @@ So no `dev` deny is lost at any length. The same holds for 114 lines in steps of
 | A second reading without a `cd` too | `a_long_line_without_a_cd_is_read_once` |
 | The Deny rules not asked again | `a_deny_rule_after_a_followed_cd` |
 | Every target without a folder dropped, or none | the same |
-| Each reading has a whole extra budget | `p2_tests::issue122_two_readings_share_the_extra_budget` |
-| A search before the `cd` read in doubt again | the same |
 | An attached path must be on disk (no `may_name`) | `an_attached_path_that_is_not_there` |
 
-**No test fails** without these two. I kept them because they make "can only add" plain to see:
-- Only hard denies are kept from the second reading. The one other part that could do harm is `TooLarge`, which wins over a hard deny. I found no line that gets there: the budget runs out long before 16,384 paths.
-- The Deny rules are asked again only when none has won already. I found no line where a second answer would be weaker.
-
-**The rules of round 2 that no test caught:** the two of the second look (absolute values, globs) are gone with it. `may_name` has a test now. The cap on cutting attached values changed no verdict, also with clusters of 4,000 letters, so it is out.
+**The rules of round 2 that no test caught:** the two of the second look (absolute values, globs) are gone with it. `may_name` has a test now. I also took out the cap on cutting attached values, because no line of mine showed it. That was wrong: it is finding 1 of round 3.
 
 ## Rework round 2
 (The second look that row 2 and "The price of finding 2" describe is gone; see above.)
@@ -148,7 +211,7 @@ Each has an unknown option, or (`grep` family) an option after an operand. The p
 **Only moved, for the reviewer:** in `recursive.rs`, the body of `check_filter_on_root_inner` is now `walk_selected` and `match_probes`, with `probe_matcher` and `match_hard_deny_probes` cut out of it. In `command.rs`, `SearchWords` holds the old `search_*` fields, and `first_name_exists` and `subject_targets` were cut out of other functions. The rest of the diff there is new behaviour.
 
 ## Budgets: one extra, and the sentence of §8 that would change
-The searches in doubt have **one** extra budget as large as the call's, in fixed shares: 1/4 names, 1/8 words, 1/4 paths, the rest filters. So the worst case is 2 budgets (it was 4, or 8). When a call may be read twice, each reading has half of the extra one. Each stage also has fresh filesystem caps.
+The searches in doubt have **one** extra budget as large as the call's, in fixed shares: 1/4 names, 1/8 words, 1/4 paths, the rest filters. So the worst case is 2 budgets (it was 4, or 8). When a call may be read twice, each reading has half of the extra one (counted by a test since round 3). Each stage also has fresh filesystem caps.
 
 The sentence (`docs/contracts/m1-policy-rev4.md`, §8): "**One compute budget per check,** shared by lexing, unwrapping, expansion, matching and the best-effort pass." I didn't touch it; the coordinator is opening the contract issue. It would need "…; a search with an option Atrium can't read has one more, of the same size, for its other readings".
 
@@ -168,7 +231,7 @@ So one budget makes more ordinary lines ask, and in the last column loses hard d
 ## Cost
 - A line with no search that has an Unread reason pays only a look at its effects.
 - Any search with an Unread reason is read once more (128 units per word plus its length), also when the reason isn't an unknown option (`rg -t rust foo .`, `grep -r --exclude='*.log' foo .`). It then stops.
-- A line with a `cd` followed past an unknown option has the commands behind that `cd` read twice, on the call's one budget.
+- A line with a `cd` followed past an unknown option has the commands behind that `cd` read twice. The second time is on a copy of what is left of the call's budget, so both together stay within one.
 
 Debug build, Full Access, 9,000 files, busy machine:
 
@@ -202,7 +265,7 @@ The `grep` line is a search, but `--inc` is an option `grep` knows and Atrium re
 **Now right through `evaluate.rs`:** the lines after a `cd` with `sed`, `find`, `git diff`, `log`, `add` and `archive` that were a gap in round 0 (`a_second_command_after_the_cd`).
 
 ## Tests and the change that makes each fail
-`tests/issue122_unknown_option.rs` has 25 tests on the real gate, Full Access asked directly. The changes of the last step are in the table at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
+`tests/issue122_unknown_option.rs` has 28 tests on the real gate, Full Access asked directly. The changes of round 3 and of the step before it are in the tables at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
 
 **Round 2**, each change made alone, on that round's `src` (the rows about the second look are gone with it):
 
@@ -253,12 +316,13 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo clippy --locked -j 3 -p atrium-core --all-targets -- -D warnings
 cargo fmt --all --check
 ```
-I ran the first (25 pass, 6 to 21 s), the unit tests of `policy::v4::paths` (135), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
+I ran the first (28 pass, about 10 s), the unit tests of `policy::v4::paths` (135), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
 
 ## Not checked, and doubts
 - **Not run:** the full suite, any other integration test, anything on Linux, a release build. The times under "Cost" are from round 1.
 - `a_long_line_after_a_followed_cd` has fixed lengths, about halfway between the one where `4fe43799` lost the deny and the one where `dev` does. A longer temp path moves both; it also passed with one 64 bytes longer. A shorter one, as on Linux, only leaves more room.
-- The file counts above come from the budget's units, not from time, so they don't depend on the machine's speed. They do change with the length of the paths.
+- The three tests of round 3 with long lines, and the long line in `a_deny_rule_after_a_followed_cd`, have fixed lengths too. They also passed with a longer and a shorter temp path (`TMPDIR`).
+- The file counts above come from the budget's units, not from time, so they don't depend on the machine's speed. They do change with the length of the paths. I didn't measure them again in round 3; the trees of 200 to 3,000 files give the same verdicts as before it.
 - `a_big_tree_asks_as_without_the_option` needs 3,000 files to run the budget out. If the budget grows, it needs a bigger tree.
 - When the call's own pass runs out in one command, the commands after it aren't visited, and so not read in doubt either. The call asks (`X`), as on `dev`.
 - `rg --zz` + 500 or more `-e w` with a harmless `src` asks (`X`) on `dev` and on the branch, though the plain line is allowed. Not changed.
