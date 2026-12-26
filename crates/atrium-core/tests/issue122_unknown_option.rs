@@ -41,9 +41,19 @@ struct World {
     proj: PathBuf,
 }
 
+/// How long the fake home's path is. A lookup costs its path's length, so the
+/// long lines run out at other lengths with another build folder. Up to about
+/// 70 bytes, that folder's path makes no difference.
+const HOME_LEN: usize = 100;
+
 impl World {
     fn new() -> Self {
-        let t = Tmp::new();
+        let mut t = Tmp::new();
+        let name = HOME_LEN.saturating_sub(t.root.as_os_str().len() + 1);
+        t.home = t.root.join("h".repeat(name.max(1)));
+        for dir in [".local/share/atrium", ".config/atrium"] {
+            std::fs::create_dir_all(t.home.join(dir)).unwrap();
+        }
         t.write(".ssh/id_rsa", "PRIVATE KEY");
         t.write(".npmrc", "//registry/:_authToken=x");
         let proj = t.home.join("proj");
@@ -783,7 +793,7 @@ fn a_long_line_loses_nothing() {
     let w = World::new();
     // the call's own pass gets to the end with a few, and a call has at most
     // 4096 words (`MAX_USES`)
-    for n in [200, 500, 1000, 2000] {
+    for n in [200, 500, 1000] {
         let words: String = (0..n).map(|k| format!("-e w{k} ")).collect();
         for tail in ["-g klink .", "-g 'k?ink' .", "-L ."] {
             for option in ["", "--zz "] {
@@ -843,14 +853,14 @@ fn a_cd_in_a_shell_of_its_own() {
         (
             'D',
             "words",
-            format!("{inside}; cat{}; {cd}; cat sub/klink", words(750, "w")),
+            format!("{inside}; cat{}; {cd}; cat sub/klink", words(500, "w")),
         ),
         (
             '!',
             "values",
             format!(
                 "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
-                words(410, "k=/opt/none/x")
+                words(325, "k=/opt/none/x")
             ),
         ),
         (
@@ -858,7 +868,7 @@ fn a_cd_in_a_shell_of_its_own() {
             "paths",
             format!(
                 "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
-                words(1100, "/x")
+                words(1050, "/x")
             ),
         ),
         // each shell is where its own `cd` led
@@ -893,8 +903,8 @@ fn a_second_reading_that_runs_out_says_nothing() {
         symlink(format!("l{}", k + 1), w.proj.join(format!("l{k}"))).unwrap();
     }
     for (n, line) in [
-        (650, format!("{cd}; cat{}", words(650, "w"))),
-        (400, format!("{cd}; cat{}", words(400, "k=w"))),
+        (400, format!("{cd}; cat{}", words(400, "w"))),
+        (225, format!("{cd}; cat{}", words(225, "k=w"))),
         (200, format!("{cd}; cat{}", words(200, "l0/x"))),
     ] {
         for setting in SETTINGS {
@@ -921,42 +931,42 @@ fn a_long_line_after_a_followed_cd() {
     for (want, n, line) in [
         (
             'D',
-            850,
-            format!("{cd}; cat{}; cat homelink", words(850, "k=w")),
+            640,
+            format!("{cd}; cat{}; cat homelink", words(640, "k=w")),
         ),
-        ('D', 900, format!("{cd}; cat{} homelink", words(900, "w"))),
-        ('D', 900, format!("{cd}; cat{} k=homelink", words(900, "w"))),
+        ('D', 650, format!("{cd}; cat{} homelink", words(650, "w"))),
+        ('D', 650, format!("{cd}; cat{} k=homelink", words(650, "w"))),
         (
             'D',
-            500,
-            format!("{cd}; cat{} k=homelink", words(500, "k=w")),
+            340,
+            format!("{cd}; cat{} k=homelink", words(340, "k=w")),
         ),
         (
             '!',
-            850,
-            format!("{cd}; cat{}; echo x > devlink", words(850, "w")),
+            550,
+            format!("{cd}; cat{}; echo x > devlink", words(550, "w")),
         ),
         // the new folder's denies need the room of two readings
         (
             'D',
-            150,
-            format!("{cd}; cat{} k=sub/klink", words(150, "k=w")),
+            110,
+            format!("{cd}; cat{} k=sub/klink", words(110, "k=w")),
         ),
         (
             '!',
-            150,
-            format!("{cd}; cat{}; echo x > sub/devlink", words(150, "k=w")),
+            110,
+            format!("{cd}; cat{}; echo x > sub/devlink", words(110, "k=w")),
         ),
         // what stands before the `cd` is read once
         (
             'D',
-            700,
-            format!("cat{}; {cd}; cat sub/klink", words(700, "w")),
+            500,
+            format!("cat{}; {cd}; cat sub/klink", words(500, "w")),
         ),
         (
             '!',
-            700,
-            format!("cat{}; {cd}; echo x > sub/devlink", words(700, "w")),
+            500,
+            format!("cat{}; {cd}; echo x > sub/devlink", words(500, "w")),
         ),
     ] {
         let end: String = line
@@ -1044,7 +1054,7 @@ fn a_deny_rule_after_a_followed_cd() {
         }
     }
     // the paths are read, though the budget is out before all is checked
-    let words: String = (0..940).map(|k| format!(" w{k}")).collect();
+    let words: String = (0..620).map(|k| format!(" w{k}")).collect();
     let line = format!("cat{words}; cd proj && git --zz-unknown log; cat src/main.rs");
     let got = w.judge(&home, (Preset::Home, vec![sources]), &line);
     assert_eq!(got, '!', "a long line");
