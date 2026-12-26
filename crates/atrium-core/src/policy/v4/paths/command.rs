@@ -551,12 +551,34 @@ impl InDoubt<'_> {
     fn words(&mut self, searches: &[DoubtedSearch<'_>], start: &[u8]) {
         let mut words = SearchWords::new((SEARCH_UNITS, SEARCH_ALLOC), self.caps.fresh());
         let on = (self.protected, self.resolver);
+        // what cutting the values out of their words may cost
+        let units = SEARCH_UNITS.min(self.left.remaining_units());
+        let alloc = SEARCH_ALLOC.min(self.left.remaining_alloc_bytes());
+        let mut cuts = ComputeBudget::new(units, alloc);
         for s in searches {
-            for &i in &s.doubt.words {
-                let word = &s.unit.argv[i];
-                // any other role is checked by `check_search_word`
-                if words.exhausted.is_some() || !is_path_role(s.role(i)) {
-                    continue;
+            // a word with any other role is checked by `check_search_word`,
+            // which doesn't reach the values behind an unknown letter
+            let whole = s.doubt.words.iter().filter(|&&i| is_path_role(s.role(i)));
+            let tails = s.doubt.tails.iter().filter(|t| !t.path);
+            for (i, from) in whole
+                .map(|&i| (i, 0))
+                .chain(tails.map(|t| (t.word, t.from)))
+            {
+                if words.exhausted.is_some() {
+                    break;
+                }
+                let mut word = &s.unit.argv[i];
+                let tail;
+                if from > 0 {
+                    match tail_word(word, from, &mut cuts) {
+                        Ok(Some(cut)) => tail = cut,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            self.exhausted = self.exhausted.or(Some(e.reason));
+                            break;
+                        }
+                    }
+                    word = &tail;
                 }
                 let cwd = match s.cwds.first() {
                     Some(&here) if s.known => here,
@@ -571,6 +593,8 @@ impl InDoubt<'_> {
                 self.spend_alloc(alloc);
             }
         }
+        self.spend(units - cuts.remaining_units());
+        self.spend_alloc(alloc - cuts.remaining_alloc_bytes());
         self.exhausted = self.exhausted.or(words.exhausted.map(|(_, reason)| reason));
         self.keep(words.outcomes);
     }
@@ -699,6 +723,9 @@ fn searches_in_doubt(
         }
         for search in &searches {
             filter_names(search, &probes, s)?;
+        }
+        for search in &searches {
+            tail_path_hits(search, start, &probes, s)?;
         }
         Ok(())
     });
@@ -925,6 +952,73 @@ fn may_name(
     let path = join_bytes(cwd, first);
     let folded = fold_path_listed(&path, s.protected.folds, &mut s.budget)?;
     Ok(holds_probe(&folded, probes))
+}
+
+/// The value of a [`Tail`](crate::policy::v4::tools::Tail) as a word of its
+/// own, its `~` a plain byte: `None` when it names nothing, being longer than
+/// a pathname, or in a word the shell reads as a glob.
+fn tail_word(
+    word: &Word,
+    from: usize,
+    budget: &mut ComputeBudget,
+) -> Result<Option<Word>, Exhausted> {
+    budget.charge(word.len() as u64 + 1)?;
+    if word.len() - from > SEARCH_MAX_PATH || word.has_unquoted_glob() {
+        return Ok(None);
+    }
+    crate::policy::v4::tools::slice_word_budgeted(word, from, budget).map(Some)
+}
+
+/// The hard denies of the paths attached to an option behind an unknown
+/// letter (`rg -kf<path>`): files the search reads, in every folder its
+/// words are looked up in.
+fn tail_path_hits(
+    search: &DoubtedSearch<'_>,
+    start: &[u8],
+    probes: &[(Vec<u8>, &'static str)],
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    for tail in search.doubt.tails.iter().filter(|t| t.path) {
+        let Some(word) = tail_word(&search.unit.argv[tail.word], tail.from, &mut s.budget)? else {
+            continue;
+        };
+        let nowhere = [(start, start)];
+        let cwds = if is_absolute_or_tilde(&word) {
+            &nowhere[..]
+        } else {
+            &search.cwds[..]
+        };
+        for &(cwd, written) in cwds {
+            if !may_name(&word, cwd, probes, s)? {
+                continue;
+            }
+            let target = crate::policy::v4::paths::resolve_word_target(
+                &word,
+                cwd,
+                written,
+                &s.protected.home,
+                TargetOrigin::Operand {
+                    unit: search.unit.index,
+                    argv_index: tail.word,
+                },
+                AccessMode::Read,
+                s.resolver,
+                &mut s.caps,
+                &mut s.budget,
+            )?;
+            push_target_records(
+                &target,
+                s.protected,
+                s.resolver,
+                &mut s.caps,
+                &mut s.budget,
+                s.aliases,
+                &mut s.found,
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The hard denies the filters of a search in doubt select by name alone.

@@ -10,9 +10,9 @@ use crate::policy::model::{
 };
 use crate::policy::tools::{
     self, CodeRunnerRow, ConditionalRunnerRow, DerivedDestinationTrigger,
-    DerivedDestinationWriterRow, FilterCase, FlagKind, HomeReadOnlyRow, InlineCodeSpec,
-    NestedShellRow, ProgramPin, RunnerTrigger, SearchRecursion, SearchRow, SubcommandKind,
-    ToolRowKind, ToolSpec,
+    DerivedDestinationWriterRow, FilterCase, FlagKind, GitSubModel, HomeReadOnlyRow,
+    InlineCodeSpec, NestedShellRow, OptArg, ProgramPin, RunnerTrigger, SearchRecursion, SearchRow,
+    SubcommandKind, ToolRowKind, ToolSpec,
 };
 
 mod git;
@@ -1313,6 +1313,77 @@ pub(crate) struct SearchDoubt {
     /// The words that are no path in some reading (an option, a value, the
     /// pattern), which D-P011 checks when the model reads them so.
     pub(crate) words: Vec<usize>,
+    /// The values attached behind an unknown letter of a cluster.
+    pub(crate) tails: Vec<Tail>,
+}
+
+/// A value attached in a short cluster behind a letter the table lacks
+/// (`-kfsub/key`, `-.fsub/key`): the rest of argv word `word` from byte
+/// `from` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tail {
+    pub(crate) word: usize,
+    pub(crate) from: usize,
+    /// The option before it takes a path. Else it is one more place for
+    /// D-P011 to look at.
+    pub(crate) path: bool,
+}
+
+/// What a table says of a short option, for [`attached_tails`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Letter {
+    Unlisted,
+    NoValue,
+    Value { path: bool },
+}
+
+/// The most letters of a cluster whose value is only guessed at, the letter
+/// being unlisted, as D-P011 and `attached_values` read them.
+const TAIL_MAX_LETTERS: usize = 64;
+
+/// Adds to `tails` the values attached in short cluster `word` behind an
+/// unlisted letter. Any character may be such a letter, except the `/` and
+/// `=` no tool has an option for: a path or a value has begun there. The
+/// readers that peel a cluster letter by letter (D-P011, `attached_values`)
+/// stop at the first that is no ASCII letter or digit, so only what is behind
+/// one is added here, and every path. One look at the table, of `rows`
+/// options, for each letter; `tok` is argv word `word`.
+fn attached_tails(
+    tok: &str,
+    word: usize,
+    unlisted_is_path: bool,
+    (rows, letter): (usize, impl Fn(char) -> Letter),
+    tails: &mut Vec<Tail>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let (mut behind, mut unpeeled) = (false, false);
+    for (n, (at, c)) in tok.char_indices().skip(1).enumerate() {
+        if matches!(c, '/' | '=') {
+            break;
+        }
+        budget.charge(rows as u64 + 1)?;
+        unpeeled |= !c.is_ascii_alphanumeric();
+        let end = at + c.len_utf8();
+        let from = end + usize::from(tok[end..].starts_with('='));
+        let (value, path) = match letter(c) {
+            Letter::NoValue => continue,
+            Letter::Unlisted => {
+                behind = true;
+                if n >= TAIL_MAX_LETTERS {
+                    continue;
+                }
+                (false, unlisted_is_path)
+            }
+            Letter::Value { path } => (true, path),
+        };
+        if behind && from < tok.len() && (unpeeled || value && path) {
+            vec_push_budgeted(tails, Tail { word, from, path }, budget)?;
+        }
+        if value {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The readings of a search's words so far, as a set: bit `n` is there when
@@ -1418,9 +1489,55 @@ pub(crate) fn read_search_in_doubt(
             links: effects.links,
             may_name_no_tree: true,
             words: words_after_options(unit, effects, budget)?,
+            tails: git_grep_tails(unit, effects, budget)?,
         })),
         _ => Ok(None),
     }
+}
+
+/// The values attached behind an unlisted letter in the words of a `git
+/// grep`. Its list leaves out the options that name a file (`-f`, `-O`), so
+/// the value of an unlisted letter is a path, as for `attached_values`.
+fn git_grep_tails(
+    unit: &CommandUnit,
+    effects: &ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<Vec<Tail>, Exhausted> {
+    let mut tails = Vec::new();
+    let Some(GitSubModel::TreeReader(list)) = tools::lookup_git_sub(b"grep").map(|r| r.model)
+    else {
+        return Ok(tails);
+    };
+    let letter = |c| match list.all().find(|o| o.short == Some(c)).map(|o| o.arg) {
+        None => Letter::Unlisted,
+        Some(OptArg::Bool | OptArg::Unread) => Letter::NoValue,
+        Some(
+            OptArg::Required(v)
+            | OptArg::Optional(v)
+            | OptArg::UnreadValue(v)
+            | OptArg::UnreadOptional(v),
+        ) => Letter::Value {
+            path: options::value_access(v).is_some(),
+        },
+    };
+    for (i, word) in unit.argv.iter().enumerate().skip(1) {
+        let bytes = word.literal_bytes();
+        budget.charge(1)?;
+        if bytes == b"--" {
+            break;
+        }
+        if !bytes.starts_with(b"-")
+            || bytes.starts_with(b"--")
+            || effects.roles.get(i) == Some(&OperandRole::Command)
+        {
+            continue;
+        }
+        let Some(tok) = word_as_str_budgeted(word, budget)? else {
+            continue;
+        };
+        attached_tails(tok, i, true, (list.len(), letter), &mut tails, budget)?;
+    }
+    Ok(tails)
 }
 
 /// The words of a `git grep` in doubt that may be no path: an option, the
@@ -1468,6 +1585,7 @@ fn search_in_doubt(
     // whether it was read in doubt
     let mut found: Vec<(tools::FilterSpec, usize, usize, bool)> = Vec::new();
     let mut words: Vec<usize> = Vec::new();
+    let mut tails: Vec<Tail> = Vec::new();
 
     for i in 1..argc {
         let bytes = unit.argv[i].literal_bytes();
@@ -1505,6 +1623,17 @@ fn search_in_doubt(
         // the known options of this word, one after the other: a long one,
         // or each letter of a cluster up to one that takes a value
         let long = tok.strip_prefix("--");
+        if long.is_none() {
+            let letter = |c| match tools::flag_short(row.flags, c).map(|f| f.kind) {
+                None => Letter::Unlisted,
+                Some(FlagKind::Bool | FlagKind::Optional) => Letter::NoValue,
+                Some(FlagKind::Value(role)) => Letter::Value {
+                    path: !matches!(role, ValueRole::Pattern | ValueRole::Text),
+                },
+            };
+            let table = (row.flags.len(), letter);
+            attached_tails(tok, i, false, table, &mut tails, budget)?;
+        }
         let mut letters = if long.is_some() { "" } else { &tok[1..] }.char_indices();
         loop {
             let (flag, value_at) = if let Some(rest) = long {
@@ -1609,6 +1738,7 @@ fn search_in_doubt(
         links,
         may_name_no_tree: readings.names_no_tree(),
         words,
+        tails,
     }))
 }
 
