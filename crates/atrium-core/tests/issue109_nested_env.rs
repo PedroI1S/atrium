@@ -622,7 +622,7 @@ fn a_variable_that_may_be_a_part_of_the_name_asks() {
         ("env -S '/opt/${V}/bin/node s${U}do id'", ASK),
         ("env -S 'xargs -I ${NOPE} R g${I}t push -f'", ASK),
         ("env -S 'xargs -I ${NOPE} R ${CMD} id'", ASK),
-        ("env -S '-u${A} -u FOO -u${B} X ${CMD} id'", ASK),
+        ("env -S '-u${A} -u FOO -u${B} X ${Y} id'", ASK),
         ("env -S '-u ${NAME} node x${Y}.js'", ASK),
         ("env -S 'timeout ${T} 5 make ${X}'", ASK),
     ]);
