@@ -1196,15 +1196,8 @@ fn read_behind_cd(
     };
     let (units, effects) = (&units[first..], &effects[first..]);
 
-    // on half of what is left: a long line of values leaves the checks of
-    // what is written the rest
-    let half = (
-        budget.remaining_units() / 2,
-        budget.remaining_alloc_bytes() / 2,
-    );
-    let mut share = ComputeBudget::new(half.0, half.1);
     let (mut value_paths, mut value_targets) = (Vec::new(), Vec::new());
-    let values = resolve_kv_hard_deny_aliases(
+    resolve_kv_hard_deny_aliases(
         units,
         effects,
         cwds,
@@ -1214,16 +1207,13 @@ fn read_behind_cd(
         protected,
         resolver,
         fs_caps,
-        &mut share,
+        budget,
         found,
         // it only asks, as the call does
         &mut false,
         &mut value_paths,
         &mut value_targets,
-    );
-    budget.charge(half.0 - share.remaining_units())?;
-    budget.charge_alloc(half.1 - share.remaining_alloc_bytes())?;
-
+    )?;
     let mut hooks = command_hooks(
         (units, None),
         effects,
@@ -1234,6 +1224,7 @@ fn read_behind_cd(
         budget,
     );
     hooks.expand = Some(expander);
+
     let n = targets.len() + behind.targets.len() + value_targets.len();
     budget.charge(n as u64 + 1)?;
     budget.charge_alloc(n * std::mem::size_of::<Target>())?;
@@ -1254,8 +1245,7 @@ fn read_behind_cd(
         &hooks,
         budget,
         found,
-    )?;
-    values
+    )
 }
 
 /// The rev 4 facts the restored `dev` matching keeps (P5 rounds 4 and 5;
