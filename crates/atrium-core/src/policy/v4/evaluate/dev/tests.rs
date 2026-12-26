@@ -1973,13 +1973,12 @@ fn i48_an_empty_reading_takes_no_place_at_the_limit() {
             assert_eq!((readings.len(), r_out), ((s + 1).min(32), left_out));
             assert!(readings.iter().all(|r| !r.is_empty()), "{line}");
             assert_eq!((payloads.len(), p_out), (s, false), "{line}");
-            // (`dev`'s own reading. The one of issue 109 asks for every `-S`
-            // behind an option that no `env` knows.)
-            let (read, _) = shell::lex_as(&line, EnvRead::AsBefore, &mut m);
-            let noted = !read.unbounded_unknown_words.is_empty();
-            assert_eq!(noted, left_out, "{line}");
             for (preset, v) in i48_verdicts(&line) {
-                let ok = matches!(v, PolicyVerdict::Ask);
+                let ok = if preset == Preset::FullAccess && !left_out {
+                    matches!(v, PolicyVerdict::Allow { .. })
+                } else {
+                    matches!(v, PolicyVerdict::Ask)
+                };
                 assert!(ok, "{line} [{preset:?}]: {v:?}");
             }
         }

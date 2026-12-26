@@ -816,9 +816,17 @@ fn check_texts(lines: &[(String, &str)], or_asks: bool) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Three ways into doubt: the reading with the variables, the one without
-/// them (the other one stops at `make`), and an option that no `env` knows.
-const DOUBTS: [&str; 3] = ["-u${A} -u FOO -u${B} X", "-u ${A} make ${B}", "-Z"];
+/// The ways into doubt: the reading with the variables, the one without
+/// them (the other one stops at `make`), and options that no `env` knows, or
+/// not every one (`- -uA=1`). Behind those, without a variable, nothing but
+/// the hard denies stops a blocked command.
+const DOUBTS: [&str; 5] = [
+    "-u${A} -u FOO -u${B} X",
+    "-u ${A} make ${B}",
+    "-Z",
+    "--foo",
+    "- -uA=1",
+];
 
 /// Words that `env` could take for its own options, or for texts that end
 /// early, and that could as well be another command's.
@@ -958,9 +966,8 @@ fn in_doubt_no_row_of_options_hides_a_blocked_command() {
     check_texts(&lines, true);
 }
 
-/// Review round 5: once the reading with the variables is in doubt, the line
-/// asks, whatever follows. (Behind an option that no `env` knows too, where
-/// every `env` stops with an error.)
+/// Review round 5: once a variable has put the reading with the variables in
+/// doubt, the line asks, whatever follows.
 #[test]
 fn the_reading_with_the_variables_asks_in_doubt() {
     let mut lines = vec![];
@@ -968,15 +975,47 @@ fn the_reading_with_the_variables_asks_in_doubt() {
         "-u${A} -u${B}",
         "-u ${A} -u FOO -u ${B}",
         "-u ${A} /opt/${B}/node",
-        "-Z",
-        "--foo",
-        "- -uA=1",
     ] {
         for cmd in ["node x.js", "make", "make ${X}", "make -S x", "git log -Sx"] {
             lines.push((format!("{way} {cmd}"), ASK));
         }
     }
     check_texts(&lines, false);
+}
+
+/// Review round 5: an option that no `env` knows doesn't make the line ask
+/// by itself (D-P003, as on `dev`), but does with an unknown variable in any
+/// word of the command, before it or behind it.
+#[test]
+fn an_unknown_option_asks_only_with_a_variable() {
+    let mut lines = vec![];
+    for way in ["-Z", "--foo", "- -uA=1"] {
+        for cmd in [
+            "node x.js",
+            "make",
+            "make -S x",
+            "git log -S \"a b\" --stat",
+        ] {
+            lines.push((format!("{way} {cmd}"), "Allow"));
+        }
+        for cmd in ["${X}", "make ${X}", "make -j${J}", "make -S ${X}"] {
+            lines.push((format!("{way} {cmd}"), ASK));
+        }
+        for front in [
+            "-u ${N}",
+            "-uA${N}",
+            "timeout 5${T} env",
+            "timeout ${T} env",
+        ] {
+            lines.push((format!("{front} {way} make"), ASK));
+        }
+    }
+    check_texts(&lines, false);
+    full_access_allows([
+        "env -Z -S 'node x.js'",
+        "env --foo -S 'node x.js' y",
+        "env - -S'node --a=b' x.js",
+    ]);
 }
 
 /// Review round 2: a variable inside a word that may be the command's name

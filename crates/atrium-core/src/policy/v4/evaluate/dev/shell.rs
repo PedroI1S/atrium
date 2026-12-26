@@ -3865,10 +3865,14 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///
 /// **In doubt** every word left may be `env`'s, the command or one of the
 /// command's words, so a mistake here must never let a line through:
-/// - the `Kept` reading makes the line ask, whatever follows. It reads on
-///   only to find a hard deny. The `Unset` reading, which ordinary lines get
-///   to (`-u ${NAME} make ${X} install ${Y}`), asks for a word with a
-///   variable ([`asks_in_doubt`]);
+/// - the `Kept` reading makes the line ask as soon as there is a variable,
+///   in whatever word, before the doubt or behind it. It reads on only to
+///   find a hard deny. The `Unset` reading, which ordinary lines get to
+///   (`-u ${NAME} make ${X} install ${Y}`), asks for a word with a variable
+///   that is more than one ([`asks_in_doubt`]);
+/// - an option that no build knows (`-Z`), without any variable, doesn't
+///   ask by itself: no `env` runs such a line, and `dev` lets it through
+///   (D-P003). There only the hard denies stop a blocked command;
 /// - in both, every word stays exactly as it is, for the rules to look at.
 ///   What `env` might split is split in a reading of its own
 ///   (`EnvRead::KeptSplit`, `UnsetSplit`), so that neither hides the other
@@ -4326,12 +4330,15 @@ fn read_env_options(
             out.push(w);
         }};
     }
-    // every word from here on may be the command: the reading with the
-    // variables asks, and `dev` tries each word behind an unknown option
+    // every word from here on may be the command: `dev` tries each word
+    // behind an unknown option. The reading with the variables asks if there
+    // is one (here, or among the words of the wrappers before).
     macro_rules! doubt {
         () => {
             if !std::mem::replace(&mut doubt, true) {
-                opaque |= !unset;
+                if !unset && !spent(m, strings_bytes(out)) {
+                    opaque |= cache.env_vars || out.iter().any(|w| w.contains(VARS));
+                }
                 emit!("-Z".to_string());
             }
         };
@@ -4426,7 +4433,7 @@ fn read_env_options(
             // (`-S${X}`, `--split=${X}`: a text)
             let text = before.starts_with("--s") || (!long && before.contains('S'));
             opaque |= match (doubt, option) {
-                (true, _) => asks_in_doubt(&w),
+                (true, _) => !unset || asks_in_doubt(&w),
                 (_, true) => w.contains(VAR_AGAIN) || !value || text,
                 // in the place of the command
                 _ => unknown_command_asks(&w, unset),
