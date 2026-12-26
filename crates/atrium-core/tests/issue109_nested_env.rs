@@ -544,6 +544,10 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         ("env -S 'timeout ${T} 5 ${CMD}'", ASK),
         // (`-s` in the variable takes the signal's name)
         ("env -S 'timeout ${T} kill 5 g${X}it push -f'", ASK),
+        // (round 4: no word with a variable is taken for harmless)
+        ("env -S 'flock ${L} make -j${J}'", ASK),
+        ("env -S 'timeout ${T} 5 node src/${D}/x.js'", ASK),
+        ("env -S '-u${A} -u${B} node --config=${X}'", ASK),
     ]);
     // without its number the wrapper stops, so nothing moves
     full_access_allows([
@@ -564,8 +568,7 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         "env -S 'timeout ${T} 5 make -j${J}'",
         "env -S 'timeout ${T} 5 node --config=${P}'",
         "env -S 'timeout ${T} 5 head -n${N} f'",
-        "env -S 'flock ${L} make -j${J}'",
-        "env -S '-u${A} -u${B} node --config=${X}'",
+        "env -S 'flock ${L} make'",
     ]);
 }
 
@@ -683,11 +686,20 @@ fn in_doubt_no_blocked_command_passes() {
         "--com=s${U}do",
         "--c=s${U}do",
         "--${X}",
+        // (round 4)
+        "-acs${U}do",
+        "-ac${X}",
+        "-a${C}s${U}do",
+        "-ucs${U}do",
+        "-v${X}",
+        "-c \"s${U}do\\$IFS/a/${D}/b\"",
     ];
     let others = [
         "sh -c \"sudo id\"",
         "sh -c \"s${U}do id\"",
         "sh -c \"s${U}do /a/${D}/b\"",
+        "sh -c \"s${U}do\\$IFS/a/${D}/b\"",
+        "bash -c \"{s${U}do,/a/${D}/b}\"",
         "find . -exec sudo id +",
         "find . -exec s${U}do id +",
         "find . -exec s${U}do /a/${D}/b +",
@@ -713,7 +725,66 @@ fn in_doubt_no_blocked_command_passes() {
             lines.push((format!("{way} {option}"), PRIV));
         }
     }
-    // (about 2,200 lines, a few milliseconds each)
+    // round 4: a variable in the place of each character of each later word
+    let every_place = |cmd: &str| -> Vec<String> {
+        let mut known = true;
+        let places = cmd.char_indices().filter(|&(at, c)| {
+            known = known && !cmd[at..].starts_with("${");
+            let place = known && !" \"\\".contains(c);
+            known |= c == '}';
+            place
+        });
+        places
+            .map(|(at, c)| format!("{}${{U}}{}", &cmd[..at], &cmd[at + c.len_utf8()..]))
+            .collect()
+    };
+    for (ways, commands) in [
+        (
+            &["-u${A} -u FOO -u${B} X", "-u ${A} X env -u ${B} Y", "-Z"][..],
+            &[
+                "script -acsudo f",
+                "flock l -ucsudo",
+                "flock l --command=sudo",
+                "flock l -c \"sudo\\$IFS/a/${D}/b\"",
+                "sh -c \"sudo /a/${D}/b\"",
+                "bash -c \"{sudo,/a/${D}/b}\"",
+                "find . -exec sudo /a/${D}/b +",
+                "xargs -I R sudo R",
+                "env -Ssudo",
+                "A=1 sudo id",
+            ][..],
+        ),
+        (
+            &["flock -w ${A} 1", "timeout ${A} 5 flock"],
+            &[
+                "l -ucsudo",
+                "l -vcsudo",
+                "l --command=sudo",
+                "l -c \"sudo\\$IFS/a/${D}/b\"",
+                "l sh -c \"{sudo,/a/${D}/b}\"",
+            ],
+        ),
+        (
+            &["script -o ${A} 0", "timeout ${A} 5 script"],
+            &["-acsudo f", "f --command=sudo", "f -c \"sudo\\$IFS/a/b\""],
+        ),
+        (
+            &["timeout ${A} 5", "nice -n ${A} 5", "xargs -I ${A} R"],
+            &[
+                "sh -c \"sudo\\$IFS/a/${D}/b\"",
+                "bash -c \"{sudo,/a/${D}/b}\"",
+                "find . -exec sudo /a/${D}/b +",
+                "env -Ssudo",
+            ],
+        ),
+    ] {
+        for way in ways {
+            for cmd in commands.iter().flat_map(|cmd| every_place(cmd)) {
+                lines.push((format!("{way} {cmd}"), PRIV));
+            }
+        }
+    }
+    // (about 3,400 lines, a few milliseconds each)
     let judge = |lines: &[(String, &str)]| {
         let w = World::new();
         let mut wrong = vec![];

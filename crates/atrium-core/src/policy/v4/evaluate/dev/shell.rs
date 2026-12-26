@@ -2414,7 +2414,7 @@ fn wrapper_opts(name: &str) -> Option<Opts> {
             &[],
         ),
         "flock" => o(
-            "sexnuoFhV",
+            "sexnuoFvhV",
             "wE",
             &[
                 "--shared",
@@ -3746,11 +3746,9 @@ fn var_fills_a_name(w: &str) -> bool {
 /// denied, and one with the variable in the middle of the name still asks.
 const UNKNOWN_COMMAND_ASKS: bool = true;
 
-/// **The one rule for a word with a variable that may be the command.** Every
-/// word that a reading can't rule out goes through it: the one in the
-/// command's place, and once the reading is in doubt all that are left,
-/// behind `env` ([`read_env_options`]) and behind a wrapper
-/// ([`read_env_argv`]).
+/// **The rule for a word with a variable in the command's place**, behind
+/// `env` ([`read_env_options`]) and behind a wrapper ([`read_env_argv`]).
+/// (Once the reading is in doubt: [`asks_in_doubt`].)
 /// - A variable inside the name always makes the line ask.
 /// - A whole word (`${X}`), or the start of its path, does so too
 ///   (`UNKNOWN_COMMAND_ASKS`), but not in the `Unset` reading of `env`'s own
@@ -3759,8 +3757,7 @@ const UNKNOWN_COMMAND_ASKS: bool = true;
 ///   `/a/${V}/b /c/${W}/d ${X}`), and it passes like the shell's `$X`
 ///   (D-P003).
 ///
-/// (An assignment is no command, whatever its value. An option may carry
-/// one: the callers look at those.)
+/// (An assignment is no command, whatever its value.)
 fn unknown_command_asks(w: &str, unset: bool) -> bool {
     w.contains(VAR_AGAIN)
         || (w.contains(VAR)
@@ -3768,17 +3765,13 @@ fn unknown_command_asks(w: &str, unset: bool) -> bool {
             && (var_fills_a_name(w) || (UNKNOWN_COMMAND_ASKS && !unset && w.starts_with(VAR))))
 }
 
-/// Whether the option `w`, as far as it is known before its first variable,
-/// may be the one that gives `flock` or `script` a command: `-c`, also in a
-/// cluster, or `--command`, also shortened. (No other wrapper has one.)
-fn may_carry_a_command(w: &str) -> bool {
-    let before = w.split(VARS).next().unwrap_or("");
-    if let Some(long) = before.strip_prefix("--") {
-        return "command".starts_with(long.split('=').next().unwrap_or(""));
-    }
-    let mut flags = before.chars().skip(1).take_while(|c| *c != 'c');
-    let known = ["flock", "script"].map(|b| wrapper_opts(b).map_or("", |o| o.flags));
-    flags.all(|c| known.iter().any(|f| f.contains(c)))
+/// **The rule once a reading is in doubt.** Any word with a variable makes
+/// the line ask, whatever its form: it may be the command, a text that a
+/// shell reads, or an option that carries one. Only a whole `${X}` passes
+/// where [`unknown_command_asks`] lets it be the command.
+fn asks_in_doubt(w: &str, unset: bool) -> bool {
+    let passes = vanishes(w) && (unset || !UNKNOWN_COMMAND_ASKS);
+    w.contains(VAR_AGAIN) || (w.contains(VAR) && !passes)
 }
 
 /// Whether nothing is left of `w` when its variables are unset or empty.
@@ -3852,8 +3845,8 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///
 /// **In doubt** nothing is taken for sure any more, in either reading: no
 /// option takes a value, each `-S` is split, and every word left is looked
-/// at as a command, by the rules when it is plain and by
-/// [`unknown_command_asks`] when a variable is in it.
+/// at: by the rules when it is plain, and by [`asks_in_doubt`] when a
+/// variable is in it.
 fn read_env_argv(
     argv: &[String],
     depth: u8,
@@ -3984,14 +3977,13 @@ fn read_env_argv(
         .find(|&k| !stops_without_its_number(&out, &numbers, k));
     if let Some(first) = first {
         let later = &out[first + 1..];
-        // (an option may carry the command: `--command=s${U}do`, `-c${X}`)
+        // (these take a command in an option, no other wrapper does)
         let carried = out[from - 1..]
             .iter()
-            .any(|w| matches!(&*base(w, m), "flock" | "script"));
-        opaque |= later.iter().any(|w| match is_option(w) {
-            true => carried && w.contains(VARS) && may_carry_a_command(w),
-            false => unknown_command_asks(w, false),
-        });
+            .any(|w| matches!(&*base(w, m), "flock" | "script" | "env"));
+        opaque |= later
+            .iter()
+            .any(|w| (carried || !is_option(w)) && asks_in_doubt(w, false));
         let mut entry = vec!["env".to_string()];
         for (k, w) in words.iter().enumerate().skip(from) {
             if k < command && out[k].contains(VARS) {
@@ -4392,17 +4384,14 @@ fn read_env_options(
                 Some(long) => long.contains('='),
                 None => before.contains(['u', 'C', 'P', 'a', 'S', 'L', 'U']),
             };
-            // (`-S${X}`, `--split=${X}`: a text; in doubt also the one of a
-            // later `flock` or `script`, `--command=${X}`)
-            let text = before.starts_with("--s")
-                || (!long && before.contains('S'))
-                || (doubt && long && may_carry_a_command(&w));
-            opaque |= w.contains(VAR_AGAIN) || (option && (!value || text));
-            // in the place of the command, or of any word in doubt
-            opaque |= !option && unknown_command_asks(&w, unset);
-            // (or a text that a later `sh -c` or `flock -c` runs, where any
-            // variable may be in a name)
-            opaque |= doubt && w.contains(|c: char| c.is_whitespace() || ";|&<>()`".contains(c));
+            // (`-S${X}`, `--split=${X}`: a text)
+            let text = before.starts_with("--s") || (!long && before.contains('S'));
+            opaque |= match (doubt, option) {
+                (true, _) => asks_in_doubt(&w, unset),
+                (_, true) => w.contains(VAR_AGAIN) || !value || text,
+                // in the place of the command
+                _ => unknown_command_asks(&w, unset),
+            };
             if option && !doubt {
                 // `-u${X}`: the next word is its value when `X` is unset
                 if !long && vanishes(&w[before.len()..]) {
