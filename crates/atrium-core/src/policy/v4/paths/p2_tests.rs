@@ -12918,42 +12918,6 @@ fn issue122_a_second_reading_records_only_denies() {
     assert_eq!(home.verdict, PolicyVerdict::HardDeny { id });
 }
 
-/// Issue 122, round 4, finding 1: on macOS a name of up to 765 bytes may be
-/// there, unless it is ASCII. The units of the name as written don't tell:
-/// a decomposed one finds a file with fewer.
-#[test]
-fn issue122_the_longest_name() {
-    let mut budget = ComputeBudget::with_default_limits();
-    let mut too_long = |name: &[u8]| {
-        crate::policy::v4::paths::command::longer_than_a_name(name, &mut budget).unwrap()
-    };
-    // the most of each that may be a name, in at most 255 or 765 bytes
-    for (c, most) in [
-        ("a", 255),
-        ("é", 382),
-        ("e\u{301}", 255),
-        ("あ", 255),
-        ("😀", 191),
-    ] {
-        assert!(!too_long(c.repeat(most).as_bytes()), "{most} x {c}");
-        let more = most + 1;
-        assert!(too_long(c.repeat(more).as_bytes()), "{more} x {c}");
-    }
-    assert!(!too_long(format!("{}é", "a".repeat(254)).as_bytes()));
-    assert!(!too_long(&[0xff; 256]));
-    assert!(!too_long(&[0xff; 765]));
-    assert!(too_long(&[0xff; 766]));
-    // only a name between the limits is read, and charged for
-    let cost = |bytes: usize| {
-        let mut budget = ComputeBudget::with_default_limits();
-        let before = budget.remaining_units();
-        crate::policy::v4::paths::command::longer_than_a_name(&vec![b'a'; bytes], &mut budget)
-            .unwrap();
-        before - budget.remaining_units()
-    };
-    assert_eq!([255, 256, 765, 766].map(cost), [0, 256, 765, 0]);
-}
-
 /// Issue 122, round 3, finding 2: whatever shells a line nests, its two
 /// readings have one extra budget in all for the searches in doubt.
 #[test]

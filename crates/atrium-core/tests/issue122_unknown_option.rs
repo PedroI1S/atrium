@@ -927,6 +927,13 @@ fn long_words_leave_the_tree_its_share() {
         }
     }
 
+    // an end too long to be a name is not copied, 64 times for each word
+    let line = format!(
+        "git grep --no-index{} -.fsub/klink empty",
+        words[0].repeat(25)
+    );
+    assert_eq!(w.verdict(&w.proj, Setting::Full, &line), 'D', "git grep");
+
     // one word of up to 100 KB is read once, not once for each letter or
     // each row of `git`'s table
     for kb in [20, 60, 100] {
@@ -1182,8 +1189,7 @@ fn a_deny_rule_after_a_followed_cd() {
 
 /// macOS (APFS) lets a name have 255 UTF-16 units once composed, up to 765
 /// bytes: a tree or a file of such a name is read as any other, whichever way
-/// the line writes it. (Linux stops at 255 bytes, so it can't hold these;
-/// `issue122_the_longest_name` checks the rule there.)
+/// the line writes it. (Linux stops at 255 bytes, so it can't hold these.)
 #[cfg(target_os = "macos")]
 #[test]
 fn a_name_only_macos_allows() {
@@ -1223,13 +1229,11 @@ fn a_name_only_macos_allows() {
         );
         std::fs::remove_file(&dir).unwrap();
     }
-    // what the rule skips finds nothing, not even in another spelling: over
-    // 765 bytes, and in ASCII over 255
+    // an attached name over 765 bytes isn't looked up: it finds nothing, not
+    // even in another spelling
     for (stored, written, n) in [
         ("が", "か\u{3099}", 128),
         ("각", "\u{1100}\u{1161}\u{11a8}", 86),
-        ("ß", "ss", 128),
-        ("\u{fb03}", "ffi", 86),
     ] {
         let file = w.proj.join(stored.repeat(n));
         std::fs::write(&file, "x").unwrap();

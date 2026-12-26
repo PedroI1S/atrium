@@ -936,24 +936,11 @@ fn doubt_roots<'a>(
 }
 
 /// The most characters in a file's name. Linux counts bytes; macOS (APFS)
-/// UTF-16 units, after composing the name: `あ` × 255 is one.
+/// UTF-16 units, after composing the name: `e` and an accent, 200 times, are
+/// 400 units and find the file `é` × 200. So a longer name is looked up.
 const NAME_MAX: usize = 255;
 /// The most bytes in a name macOS looks up, in any spelling.
 const NAME_MAX_BYTES: usize = 3 * NAME_MAX;
-
-/// Whether `name` is too long for a file's name on any system. Between the
-/// two limits only an ASCII name is for sure: `e` and an accent, 200 times,
-/// are 400 units and find the file `é` × 200. Those are looked up.
-pub(super) fn longer_than_a_name(
-    name: &[u8],
-    budget: &mut ComputeBudget,
-) -> Result<bool, Exhausted> {
-    if name.len() <= NAME_MAX || name.len() > NAME_MAX_BYTES {
-        return Ok(name.len() > NAME_MAX_BYTES);
-    }
-    budget.charge(name.len() as u64)?;
-    Ok(name.is_ascii())
-}
 
 /// The names in a folder on the way to a protected name: none in most. Kept
 /// for the last folder asked about, since folding its path for every word of
@@ -991,9 +978,6 @@ fn may_name<'a>(
 ) -> Result<bool, Exhausted> {
     let bytes = word.literal_bytes();
     let first = bytes.split(|&b| b == b'/').next().unwrap_or(&[]);
-    if longer_than_a_name(first, &mut s.budget)? {
-        return Ok(false);
-    }
     match look_up_first_name(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {
         // the system refuses a name this long ("File name too long"), so it
         // can't look the whole path up either; no protected name has one
@@ -1013,15 +997,17 @@ fn may_name<'a>(
 
 /// The value of a [`Tail`](crate::policy::v4::tools::Tail) as a word of its
 /// own, its `~` a plain byte: `None` when it names nothing, being longer than
-/// a pathname, or in a word the shell reads as a glob.
+/// a pathname or a name, or in a word the shell reads as a glob.
 fn tail_word(
     word: &Word,
     from: usize,
     budget: &mut ComputeBudget,
 ) -> Result<Option<Word>, Exhausted> {
-    // a word far over a path's length has many such ends: they cost nothing
-    budget.charge(1)?;
-    if word.len() - from > SEARCH_MAX_PATH {
+    // a long word may have many such ends, so this comes before the copy
+    let end = &word.literal_bytes()[from..];
+    let name = &end[..end.len().min(NAME_MAX_BYTES + 1)];
+    budget.charge(name.len() as u64 + 1)?;
+    if end.len() > SEARCH_MAX_PATH || name.len() > NAME_MAX_BYTES && !name.contains(&b'/') {
         return Ok(None);
     }
     budget.charge(word.len() as u64)?;
