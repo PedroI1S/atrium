@@ -3842,9 +3842,8 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 /// `env` reads its words again after each `-S`, so its options are followed
 /// here word by word, the ones a text gives put in front of the rest:
 /// - options, also in clusters and shortened; `-L` and `-U` (FreeBSD) take a
-///   value. `--iSx` is `-iSx` on macOS, as measured, and an error in GNU's.
-///   One no build knows may take the next word: from there on every word is
-///   kept, and each `-S` split wherever it stands (`doubt`);
+///   value. One no build knows may take the next word: from there on every
+///   word is kept, and each `-S` split wherever it stands (`doubt`);
 /// - then a `-`, and every word with a `=`, whatever is before it (GNU and
 ///   macOS), also after `--`: the first of these ends the options, so
 ///   `--split-string=x` behind it is an assignment (`dev`'s own reading
@@ -3878,12 +3877,12 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 /// - but for an option that no build knows (`-Z`): no `env` gets to the
 ///   command behind it, and `dev` lets the line through (D-P003). That is
 ///   noted for the line, which asks if it has a variable ([`lex_as`]). A
-///   word that one build takes and another doesn't (`- -uA=1`) is no such
-///   option;
+///   word that one build takes and another doesn't (`- -uA=1`, `--iSx`:
+///   [`dash_is_a_flag`]) is no such option;
 /// - the `Unset` reading, which ordinary lines get to (`-u ${NAME} make ${X}
 ///   install ${Y}`), leaves every word as it is. It asks for a word with a
-///   variable unless it is a whole `${X}` ([`asks_in_doubt`]), and for a
-///   text that `env` would split into other words.
+///   variable unless it is a whole `${X}` ([`asks_in_doubt`]), for a text
+///   that `env` would split into other words, and for a word like `--iSx`.
 ///
 /// The second value: whether a variable may make other words the command
 /// (`Unit::moved`).
@@ -4287,10 +4286,11 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
             // (the name is ASCII when it matches)
             let name = rest.bytes().take(16).position(|b| b == b'=');
             name.filter(|n| *n > 2 && "--split-string".starts_with(&rest[..*n]))
-                .or_else(|| dashed_split(rest))
         } else if rest.starts_with('-') {
-            let ends = |c: char| c == 'S' || VARS.contains(&c) || (!doubt && "uCPaLU".contains(c));
-            rest.find(ends).filter(|n| rest[*n..].starts_with('S'))
+            // (not over a second `-`: [`dash_is_a_flag`])
+            let ends = |c: char| c == 'S' || VARS.contains(&c) || (!doubt && "-uCPaLU".contains(c));
+            let end = rest.char_indices().skip(1).find(|(_, c)| ends(*c));
+            end.filter(|(_, c)| *c == 'S').map(|(n, _)| n)
         } else {
             None
         };
@@ -4298,32 +4298,22 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
         if at + n + 1 == w.len() {
             break;
         }
-        unknown |= !rest.starts_with("--") && rest[1..n].contains(|c| !FLAGS.contains(c));
+        unknown |= !rest.starts_with("--") && rest[1..n].contains(|c| !"i0v".contains(c));
         at += n + 1;
     }
     (at, unknown)
 }
 
-/// The letters of `env`'s options that take no value. The `-` is one on
-/// macOS, as measured, so `--iSx` is a cluster there; it is none for GNU's.
-const FLAGS: &str = "-i0v";
-
-/// Where the `S` of a `--iSx` stands.
-fn dashed_split(w: &str) -> Option<usize> {
-    let at = w.find(|c| !FLAGS.contains(c))?;
-    w[at..].starts_with('S').then_some(at)
-}
-
-/// Where in a cluster of `env`'s options (`-iSx`) the first letter that takes
-/// a value stands, or a variable; the end if there is none.
-fn value_letter(w: &str) -> usize {
-    w.find(|c| "SuCPaLU".contains(c) || VARS.contains(&c))
-        .unwrap_or(w.len())
-}
-
-/// Whether a build knows every flag before that letter.
-fn flags_are_known(w: &str) -> bool {
-    !w[1..value_letter(w)].contains(|c| !FLAGS.contains(c))
+/// Whether `w` is a cluster with a `-` among its flags for macOS and FreeBSD
+/// (`---`, `--iSx`, `-i-C/`; as measured on macOS). GNU's knows no such flag:
+/// the word is an error there, if it is no long option (`--unset`).
+fn dash_is_a_flag(w: &str) -> bool {
+    let Some(cluster) = w.strip_prefix('-').filter(|c| *c != "-") else {
+        return false;
+    };
+    let rest = cluster.trim_start_matches(|c| "-i0v".contains(c));
+    cluster[..cluster.len() - rest.len()].contains('-')
+        && (rest.is_empty() || rest.starts_with(|c| "SuCPLU".contains(c) || VARS.contains(&c)))
 }
 
 /// The options and assignments of an `env`, for [`read_env_argv`]: takes
@@ -4501,13 +4491,15 @@ fn read_env_options(
                 continue;
             }
         }
+        // two builds read it as two things, and `dev` as neither
+        let differs = (doubt || !ended) && dash_is_a_flag(&w) && env_long(&w, m).is_none();
         if doubt {
+            opaque |= unset && differs;
             // where the text starts that `env` would split, if it is `env`'s
             let text_at = if w.starts_with("--") {
                 env_long(&w, m)
                     .filter(|full| full.starts_with("--split-string"))
                     .map(|_| w.find('=').map_or(w.len(), |at| at + 1))
-                    .or_else(|| dashed_split(&w).map(|at| at + 1))
             } else if is_option(&w) {
                 // (any letter before it may be a flag)
                 w.find(|c| c == 'S' || VARS.contains(&c))
@@ -4547,15 +4539,14 @@ fn read_env_options(
             dashed = true;
             continue;
         }
-        // an assignment for GNU's, an option on macOS
-        if dashed && !ended && w.starts_with('-') && w.contains('=') {
-            if !w.starts_with("--") || flags_are_known(&w[1..]) {
-                doubt!();
-                todo.push(w);
-                continue;
-            }
-            ended = true;
+        let assigns = dashed && !ended && w.starts_with('-') && w.contains('=');
+        // (an assignment for GNU's, an option on macOS)
+        if differs || (assigns && (!w.starts_with("--") || dash_is_a_flag(&w))) {
+            doubt!();
+            todo.push(w);
+            continue;
         }
+        ended |= assigns;
         if !ended && w == "--" {
             ended = true;
             continue;
@@ -4588,11 +4579,6 @@ fn read_env_options(
                     emit!(full.unwrap_or_default());
                 }
                 (n, None) if !n.is_empty() => {}
-                // `--iSx`: macOS reads the second `-` as one more flag
-                _ if flags_are_known(&w[1..]) => {
-                    w.remove(0);
-                    todo.push(w);
-                }
                 // no build knows it: read again, in doubt
                 _ => {
                     unknown!("-Z".to_string());
@@ -4602,8 +4588,11 @@ fn read_env_options(
             continue;
         }
         if !ended && is_option(&w) {
-            let at = value_letter(&w);
-            if !flags_are_known(&w) {
+            // the first letter that takes a value, or a variable
+            let at = w
+                .find(|c| "SuCPaLU".contains(c) || VARS.contains(&c))
+                .unwrap_or(w.len());
+            if w[1..at].contains(|c| !"i0v".contains(c)) {
                 if at == w.len() && !dashed {
                     // (`dev` doesn't know it either, so no other `-Z` takes
                     // one of the places `dev` has for words)
