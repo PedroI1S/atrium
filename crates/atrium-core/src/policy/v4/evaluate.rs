@@ -1222,9 +1222,6 @@ fn targets_behind_cd(
     for (unit, ..) in cwds.iter().chain(last_known) {
         read[unit.0] = true;
     }
-    if !read.contains(&true) {
-        return Ok(targets);
-    }
 
     let (mut value_paths, mut value_targets) = (Vec::new(), Vec::new());
     resolve_kv_hard_deny_aliases(

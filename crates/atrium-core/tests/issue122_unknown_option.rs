@@ -853,6 +853,14 @@ fn a_cd_in_a_shell_of_its_own() {
                 words(410, "k=/opt/none/x")
             ),
         ),
+        (
+            '!',
+            "paths",
+            format!(
+                "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
+                words(1100, "/x")
+            ),
+        ),
         // each shell is where its own `cd` led
         ('D', "", format!("{inside}; {cd}; cat sub/klink")),
         ('D', "", "sh -c 'cd proj; git --zz x; cat sub/klink'".into()),
@@ -879,9 +887,15 @@ fn a_second_reading_that_runs_out_says_nothing() {
     let words =
         |n: usize, word: &str| -> String { (0..n).map(|k| format!(" {word}{k}")).collect() };
     let cd = "cd proj && git --zz-unknown log";
+    // a chain of links only the new folder has, for the filesystem caps
+    symlink(w.proj.join("src"), w.proj.join("l9")).unwrap();
+    for k in 0..9 {
+        symlink(format!("l{}", k + 1), w.proj.join(format!("l{k}"))).unwrap();
+    }
     for (n, line) in [
         (650, format!("{cd}; cat{}", words(650, "w"))),
         (400, format!("{cd}; cat{}", words(400, "k=w"))),
+        (200, format!("{cd}; cat{}", words(200, "l0/x"))),
     ] {
         for setting in SETTINGS {
             let got = w.verdict(&w.t.home, setting, &line);
