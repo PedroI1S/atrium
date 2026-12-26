@@ -689,14 +689,33 @@ fn where_the_line_started() {
 #[test]
 fn a_long_line_loses_nothing() {
     let w = World::new();
-    let words: String = (0..1000).map(|k| format!("-e w{k} ")).collect();
-    for tail in ["-g klink .", "-L ."] {
-        for option in ["", "--zz "] {
-            let line = format!("rg {option}{words}{tail}");
-            for setting in [Setting::Home, Setting::Full] {
-                let got = w.verdict(&w.proj, setting, &line);
-                assert_eq!(got, 'D', "{setting:?} rg {option}... {tail}");
+    // the call's own pass gets to the end with a few, and a call has at most
+    // 4096 words (`MAX_USES`)
+    for n in [200, 500, 1000, 2000] {
+        let words: String = (0..n).map(|k| format!("-e w{k} ")).collect();
+        for tail in ["-g klink .", "-g 'k?ink' .", "-L ."] {
+            for option in ["", "--zz "] {
+                let line = format!("rg {option}{words}{tail}");
+                for setting in [Setting::Home, Setting::Full] {
+                    let got = w.verdict(&w.proj, setting, &line);
+                    assert_eq!(got, 'D', "{setting:?} rg {option}{n} words {tail}");
+                }
             }
         }
     }
+}
+
+/// `git --zz x grep` may search the whole home folder, and that asks under
+/// Full Access too (D-P003), as it does with an option of `grep`'s own.
+#[test]
+fn a_git_grep_of_the_whole_home() {
+    let w = World::new();
+    w.expect(
+        &w.t.home,
+        &[
+            ("UUUU", "git grep --no-index --zz foo"),
+            ("UUUU", "git --zz x grep --no-index foo"),
+            ("UUUA", "git --zz x log"),
+        ],
+    );
 }

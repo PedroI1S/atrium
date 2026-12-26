@@ -12873,7 +12873,13 @@ fn issue122_d_p011_has_less_after_a_costly_unit() {
     .unwrap();
     let ran_out = out.outcomes.iter().any(|r| {
         matches!(r.outcome, PartOutcome::Exhausted(_))
-            && matches!(r.part, PartId::Operand { unit: UnitIndex(1), .. })
+            && matches!(
+                r.part,
+                PartId::Operand {
+                    unit: UnitIndex(1),
+                    ..
+                }
+            )
     });
     assert!(ran_out, "{:?}", out.outcomes);
 }
