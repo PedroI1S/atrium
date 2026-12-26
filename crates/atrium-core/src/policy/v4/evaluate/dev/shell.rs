@@ -4290,6 +4290,8 @@ fn read_env_options(
     // behind a lone `-`: only macOS reads options there
     let mut dashed = false;
     let mut doubt = false;
+    // where in `out` this `env`'s own words begin
+    let own_from = out.len();
     // the next word is a text that was split into itself
     let mut as_split = false;
     macro_rules! emit {
@@ -4357,16 +4359,23 @@ fn read_env_options(
             }
         };
     }
-    macro_rules! split {
-        ($text:expr) => {{
-            let text: String = $text;
-            let words = split_env_text(&text, std::mem::take(folders), m);
-            as_split = matches!(&words[..], [one] if *one == text);
-            for w in words.into_iter().rev() {
+    // the words of a text, to be read next (`same`: it was split into itself)
+    macro_rules! put {
+        ($words:expr, $same:expr) => {{
+            as_split = $same;
+            for w in $words.into_iter().rev() {
                 if push_grown(todo, w, m) {
                     return opaque;
                 }
             }
+        }};
+    }
+    macro_rules! split {
+        ($text:expr) => {{
+            let text: String = $text;
+            let words = split_env_text(&text, std::mem::take(folders), m);
+            let same = matches!(&words[..], [one] if *one == text);
+            put!(words, same);
         }};
     }
     while let Some(mut w) = todo.pop() {
@@ -4443,30 +4452,38 @@ fn read_env_options(
                 continue;
             };
             let in_next = at == w.len() && !w.ends_with('=');
-            let text = own(&w[at..], m);
+            let glued = own(&w[at..], m);
             emit!(w);
-            // (a text that is one plain word: both ways to read it are the
-            // same words)
-            if in_next
-                && let Some(v) = todo.last()
-                && !v.contains(VARS)
-                && matches!(&split_env_text(v, false, m)[..], [one] if one == v)
-            {
-                *folders = false;
+            let Some(text) = (if in_next { text!() } else { Some(glued) }) else {
+                continue;
+            };
+            let words = split_env_text(&text, std::mem::take(folders), m);
+            let same = matches!(&words[..], [one] if *one == text);
+            if same && in_next {
+                // (split or not, the words are the same)
+                todo.push(text);
                 continue;
             }
-            // The words behind it as they are, then those of the text and
-            // the same ones again. (With more words than `dev` tries, the
-            // order says nothing any more: once is enough.)
-            if out.len() <= MAX_UNKNOWN_STARTS {
+            if same && !text.starts_with('-') && !text.contains('=') {
+                // (`-Sx`: `dev` reads the `x` and what follows too)
+                continue;
+            }
+            // First the words behind it as they are, then those of the text
+            // and the same ones again. When these are more than `dev` tries,
+            // the words of the text stand between the others, where they may
+            // hide something: the line asks.
+            let again = 2 * todo.len() + words.len() + usize::from(in_next);
+            let fits = out.len() - own_from + again < MAX_UNKNOWN_STARTS;
+            if in_next {
+                emit!(text);
+            }
+            if fits {
                 for v in todo.iter().rev().filter(|v| !(unset && vanishes(v))) {
                     emit!(own(v, m));
                 }
             }
-            let text = if in_next { text!() } else { Some(text) };
-            if let Some(text) = text {
-                split!(text);
-            }
+            opaque |= !fits;
+            put!(words, same);
             continue;
         }
         if w == "-" && !assigned {

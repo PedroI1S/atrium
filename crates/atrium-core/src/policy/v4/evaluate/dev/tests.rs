@@ -1973,12 +1973,13 @@ fn i48_an_empty_reading_takes_no_place_at_the_limit() {
             assert_eq!((readings.len(), r_out), ((s + 1).min(32), left_out));
             assert!(readings.iter().all(|r| !r.is_empty()), "{line}");
             assert_eq!((payloads.len(), p_out), (s, false), "{line}");
+            // (`dev`'s own reading. The one of issue 109 asks for every `-S`
+            // behind an option that no `env` knows.)
+            let (read, _) = shell::lex_as(&line, EnvRead::AsBefore, &mut m);
+            let noted = !read.unbounded_unknown_words.is_empty();
+            assert_eq!(noted, left_out, "{line}");
             for (preset, v) in i48_verdicts(&line) {
-                let ok = if preset == Preset::FullAccess && !left_out {
-                    matches!(v, PolicyVerdict::Allow { .. })
-                } else {
-                    matches!(v, PolicyVerdict::Ask)
-                };
+                let ok = matches!(v, PolicyVerdict::Ask);
                 assert!(ok, "{line} [{preset:?}]: {v:?}");
             }
         }
@@ -2406,8 +2407,27 @@ fn i109_the_split_words_take_the_place_of_the_text() {
             "nohup env nice env a b",
         ),
         (r#"env -L me -S '"a"'"#, "env a"),
-        // no build knows `-Z`: every word stays, and every text is split
-        (r#"env -Z x -S '"a b" -rf' -r"#, "env -Z x a b -rf -r"),
+        // no build knows `-Z`: every word stays as it is, behind one more
+        // `-Z`, and what a text is split into comes after all of them
+        (
+            r#"env -Z x -S '"a b" -rf' -r"#,
+            r#"env -Z -Z x -S "a b" -rf -r a b -rf -r"#,
+        ),
+        (
+            r#"env -Zi --c d --v -cS'x "a b"' y"#,
+            r#"env -Z -Zi --c d --v -cSx "a b" y x a b y"#,
+        ),
+        // (a text of one plain word is the next word itself, and `dev` reads
+        // a glued one)
+        (
+            "env -Z -S x -S -r y -Sc --s=d z",
+            "env -Z -Z -S x -S -r y -Sc --s=d z",
+        ),
+        // with too many words for both, the text's own stand between them
+        (
+            "env -Z -S'x y' a b c d e f g h i j",
+            "env -Z -Z -Sx y x y a b c d e f g h i j",
+        ),
         // an unknown variable, as written
         ("env -S 'a${X}b -u'", "env a${X}b -u"),
     ] {
@@ -2420,6 +2440,10 @@ fn i109_the_split_words_take_the_place_of_the_text() {
     // word that may be there or not, every word left is kept, behind a `-Z`.
     for (line, words) in [
         ("env -S '-u ${X} N a${X}b ${X}'", "env -u N -Z ab"),
+        (
+            r#"env -S '-u ${X} N ${X} -S"c d" "a b" ${X}'"#,
+            "env -u N -Z -Sc d a b c d a b",
+        ),
         ("env -S '-u N a${X}b ${X}'", "env -u N ab ${X}"),
         ("env -S '-u ${X} N ab ${X}'", "env -u N ab ${X}"),
         (
@@ -2445,6 +2469,12 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
         }),
         ("glued, long", |n| format!("env {}x", "--s=".repeat(n))),
         ("glued, doubted", |n| format!("env -Z {}x", "-uS".repeat(n))),
+        ("glued, ended, doubted", |n| {
+            format!("env -S '-- ${{A}} ${{B}} {}x'", "-S".repeat(n))
+        }),
+        ("in a row, doubted", |n| {
+            format!("env -Z {}x", "-S 'x y' ".repeat(n))
+        }),
         ("one text", |n| format!("env -S '{}'", "\"a\" ".repeat(n))),
         ("nested", |n| {
             format!("env -S '-S \"-S \\\"x {}\\\"\"'", "a\\\\_".repeat(n))

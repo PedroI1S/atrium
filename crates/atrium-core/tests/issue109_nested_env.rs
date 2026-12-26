@@ -789,13 +789,19 @@ fn in_doubt_no_blocked_command_passes() {
         }
     }
     // (about 3,000 lines, a few milliseconds each)
+    check_texts(&lines, true);
+}
+
+/// Each text in an `env -S '…'` is denied with its id under Full Access, or
+/// at least (`or_asks`) asks.
+fn check_texts(lines: &[(String, &str)], or_asks: bool) {
     let judge = |lines: &[(String, &str)]| {
         let w = World::new();
         let mut wrong = vec![];
         for (text, id) in lines {
             let v = w.verdict(Preset::FullAccess, &format!("env -S '{text}'"));
-            if v != *id && v != ASK {
-                wrong.push(format!("{v}, not {id} or {ASK}: {text}"));
+            if v != *id && !(or_asks && v == ASK) {
+                wrong.push(format!("{v}, not {id}: {text}"));
             }
         }
         wrong
@@ -806,6 +812,140 @@ fn in_doubt_no_blocked_command_passes() {
         parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
     });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Three ways into doubt: the reading with the variables, the one without
+/// them (the other one stops at `make`), and an option that no `env` knows.
+const DOUBTS: [&str; 3] = ["-u${A} -u FOO -u${B} X", "-u ${A} make ${B}", "-Z"];
+
+/// Words that `env` could take for its own options, or for texts that end
+/// early, and that could as well be another command's.
+const LIKE_ENV: [&str; 25] = [
+    "-S",
+    "-S x",
+    "-S \"x y\"",
+    "-Sx",
+    "-S \\\\c",
+    "-S\\\\c",
+    "-S \"#\"",
+    "-S\"# x\"",
+    "-iS",
+    "-uS",
+    "-cS",
+    "-u",
+    "-C",
+    "-P",
+    "-a",
+    "-i",
+    "-v",
+    "--",
+    "--s",
+    "--s=x",
+    "--split-string=\\\\c",
+    "--c",
+    "--u",
+    "--v",
+    "--deb",
+];
+
+/// Review round 5: in doubt no word is cut, renamed or dropped, and the text
+/// that `env` might split is read in addition. So a blocked command is denied
+/// there like anywhere else, whatever is in front of it and in its options.
+#[test]
+fn in_doubt_a_blocked_command_is_still_denied() {
+    let commands = [
+        ("flock l -c\": S\\\\c;sudo id\"", PRIV),
+        ("script f -c\": S\\\\c;rm -rf /\"", RM),
+        ("flock l -c\": S\\\\c;cat ${HOME}/.ssh/id_rsa\"", CRED),
+        ("flock l -cSUDO", PRIV),
+        ("flock l -Sc sudo", PRIV),
+        ("script f --c \"rm -rf /\"", RM),
+        ("script f --c=sudo", PRIV),
+        ("script --v -c sudo f", PRIV),
+        ("bash --s -c \"sudo id\"", PRIV),
+        ("bash --v --c -c \"sudo id\"", PRIV),
+        ("bash -Sc \"sudo id\"", PRIV),
+        ("bash -Sc -x \"sudo id\"", PRIV),
+        ("bash -cS \"sudo id #\\\\c\"", PRIV),
+        ("bash -c -Sx \"sudo id\"", PRIV),
+        ("sudo -uSx id", PRIV),
+        ("rm -S -rf /", RM),
+        ("rm -rfS /", RM),
+        ("rm --re --f /", RM),
+        ("git push -S -f", PUSH),
+        ("find . -S -exec sudo id +", PRIV),
+        ("tar -cSf /dev/sda x", DISK),
+        ("sort -So/dev/sda -o/dev/sda x", DISK),
+        ("cat -S ${HOME}/.ssh/id_rsa", CRED),
+    ];
+    let mut lines = vec![];
+    for (cmd, id) in commands {
+        // (denied with no doubt, so it has to be denied with it)
+        lines.push((cmd.to_string(), id));
+        for way in DOUBTS {
+            lines.push((format!("{way} {cmd}"), id));
+            for front in LIKE_ENV {
+                lines.push((format!("{way} {front} {cmd}"), id));
+            }
+        }
+    }
+    // the review's lines
+    let way = "-u${PATH} -u FOO -u${NOPE} X";
+    lines.extend([
+        (format!("{way} script f --c=sudo"), PRIV),
+        ("-S \"-Z\\_script\\_f\\_--c=sudo\"".into(), PRIV),
+        ("-S \"-Z\\_script\\_f\\_--c\\_sudo\"".into(), PRIV),
+        ("-S \"--foo\\_flock\\_l\\_-cSUDO\"".into(), PRIV),
+    ]);
+    // (about 1,800 lines)
+    check_texts(&lines, false);
+    // many wrappers before the `env` are none of the words `dev` tries
+    let nohup = "nohup ".repeat(21);
+    let line = format!("{nohup}env -S '-u ${{A}} make ${{B}} bash -Sc -x \"sudo id\"'");
+    check_all([(line.as_str(), PRIV)]);
+}
+
+/// Review round 5: with more such words than `dev` tries every one of, or
+/// some behind the command, the line at least asks.
+#[test]
+fn in_doubt_no_row_of_options_hides_a_blocked_command() {
+    let mut lines = vec![];
+    for way in DOUBTS {
+        for one in LIKE_ENV {
+            for two in LIKE_ENV {
+                lines.push((format!("{way} {one} {two} bash -Sc -x \"sudo id\""), PRIV));
+            }
+            for behind in ["", "a b c d e f g h", "a b c d e f g h i j k l m n o p q"] {
+                for cmd in ["sudo id", "bash -c \"sudo id\"", "bash -Sc -x \"sudo id\""] {
+                    lines.push((format!("{way} {one} {behind} {cmd} {one}"), PRIV));
+                    lines.push((format!("{way} {one} {cmd} {behind} {one}"), PRIV));
+                }
+            }
+        }
+    }
+    // (about 3,200 lines)
+    check_texts(&lines, true);
+}
+
+/// Review round 5: once the reading with the variables is in doubt, the line
+/// asks, whatever follows. (Behind an option that no `env` knows too, where
+/// every `env` stops with an error.)
+#[test]
+fn the_reading_with_the_variables_asks_in_doubt() {
+    let mut lines = vec![];
+    for way in [
+        "-u${A} -u${B}",
+        "-u ${A} -u FOO -u ${B}",
+        "-u ${A} /opt/${B}/node",
+        "-Z",
+        "--foo",
+        "- -uA=1",
+    ] {
+        for cmd in ["node x.js", "make", "make ${X}", "make -S x", "git log -Sx"] {
+            lines.push((format!("{way} {cmd}"), ASK));
+        }
+    }
+    check_texts(&lines, false);
 }
 
 /// Review round 2: a variable inside a word that may be the command's name
@@ -828,7 +968,9 @@ fn a_variable_that_may_be_a_part_of_the_name_asks() {
         "env -S '-u ${NAME} node ${DIR}/x.js'",
         "env -S '-u ${NAME} node src/${DIR}/x.js'",
         "env -S '-u ${NAME} make V=x${Y}'",
-        "env -S '-u${A} -u${B} node x.js'",
+        // (in doubt without the variables only)
+        "env -S '-u ${NAME} make ${X} -S x install -Sy ${Y}'",
+        "env -S '-u ${NAME} git ${X} log -S \"a b\" --stat'",
     ]);
 }
 
