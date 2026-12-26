@@ -81,6 +81,11 @@ impl World {
             Setting::Any => (Preset::Home, allow(RuleMatcher::Any)),
             Setting::Full => (Preset::FullAccess, vec![]),
         };
+        self.judge(cwd, (preset, rules), line)
+    }
+
+    /// The same letter for a preset and rules of the test's own.
+    fn judge(&self, cwd: &Path, (preset, rules): (Preset, Vec<Rule>), line: &str) -> char {
         let store: Arc<MemStore> = Arc::default();
         {
             let mut g = store.0.lock().unwrap();
@@ -792,36 +797,135 @@ fn a_long_line_loses_nothing() {
     }
 }
 
-/// The values after a followed `cd` are looked up in both folders. The one
-/// before the `cd` comes first, and the other never takes the write targets
-/// from the checks after it, nor reads the commands before the `cd` again.
+/// A followed `cd` costs a second reading of what is behind it. It comes
+/// last, so a long line keeps every deny of the folder it started in: each
+/// length here is about halfway between the one where a reading that comes
+/// first loses the deny and the one where a single reading does.
 #[test]
-fn a_long_line_of_values_in_two_folders() {
+fn a_long_line_after_a_followed_cd() {
     let w = World::new();
     let home = w.t.home.clone();
+    symlink("/dev/sda", home.join("devlink")).unwrap();
     symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
     symlink(home.join(".ssh/id_rsa"), home.join("homelink")).unwrap();
-    let words = |n: usize| -> String { (0..n).map(|k| format!(" k=w{k}")).collect() };
-    let doubt = "cd proj && git --zz-unknown log";
-    let full = |line: &str| w.verdict(&home, Setting::Full, line);
-    // the first length at which the second look runs out: it depends on the
-    // length of the temp folder's path
-    let n = (100..1500)
-        .step_by(20)
-        .find(|&n| full(&format!("{doubt}; cat{} k=sub/klink", words(n))) != 'D')
-        .expect("a length the second look can't read");
-    // before the `cd` more of them fit, as nothing reads those twice
-    let (after, before) = (words(n), words(n + n / 2));
-    for (want, line, what) in [
-        ('D', format!("{doubt}; cat{after} k=homelink"), "first"),
+    let words =
+        |n: usize, word: &str| -> String { (0..n).map(|k| format!(" {word}{k}")).collect() };
+    let cd = "cd proj && git --zz-unknown log";
+    for (want, n, line) in [
+        (
+            'D',
+            850,
+            format!("{cd}; cat{}; cat homelink", words(850, "k=w")),
+        ),
+        ('D', 900, format!("{cd}; cat{} homelink", words(900, "w"))),
+        ('D', 900, format!("{cd}; cat{} k=homelink", words(900, "w"))),
+        (
+            'D',
+            500,
+            format!("{cd}; cat{} k=homelink", words(500, "k=w")),
+        ),
         (
             '!',
-            format!("{doubt}; cat{after}; echo x > sub/devlink"),
-            "write",
+            850,
+            format!("{cd}; cat{}; echo x > devlink", words(850, "w")),
         ),
-        ('U', format!("cat{before}; {doubt}; cat x"), "earlier"),
+        // the new folder's denies need the room of two readings
+        (
+            'D',
+            150,
+            format!("{cd}; cat{} k=sub/klink", words(150, "k=w")),
+        ),
+        (
+            '!',
+            150,
+            format!("{cd}; cat{}; echo x > sub/devlink", words(150, "k=w")),
+        ),
+        // what stands before the `cd` is read once
+        (
+            'D',
+            700,
+            format!("cat{}; {cd}; cat sub/klink", words(700, "w")),
+        ),
+        (
+            '!',
+            700,
+            format!("cat{}; {cd}; echo x > sub/devlink", words(700, "w")),
+        ),
     ] {
-        assert_eq!(full(&line), want, "{what}, {n} words");
+        let end: String = line
+            .chars()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(
+            w.verdict(&home, Setting::Full, &line),
+            want,
+            "{n} words, ... {end}"
+        );
+    }
+}
+
+/// The user's Deny rules see the paths behind a followed `cd` as well. One
+/// with a path scope still needs every path of the call inside it.
+#[test]
+fn a_deny_rule_after_a_followed_cd() {
+    let w = World::new();
+    w.t.write("note", "x");
+    let home = w.t.home.clone();
+    let inside = format!("{}/**", home.display());
+    let deny = |matcher: RuleMatcher, scope: Option<&String>| {
+        let decision = RuleDecision::Deny;
+        let mut r = rule(RuleScope::Global, ToolKind::Execute, matcher, decision, "d");
+        r.path_scope = scope.cloned();
+        r
+    };
+    let sources = deny(
+        RuleMatcher::PathGlob {
+            glob: format!("{}/src/**", w.proj.display()),
+        },
+        None,
+    );
+    let scoped = deny(RuleMatcher::Any, Some(&inside));
+    let cd = "cd proj && cd sub && git --zz-unknown log";
+    let out = "/opt/none/note";
+    for (want, rule, line) in [
+        ('!', &sources, format!("{cd}; cat ../src/main.rs")),
+        ('!', &sources, format!("{cd}; cat k=../src/main.rs")),
+        ('U', &sources, format!("{cd}; cat ../README.md")),
+        ('!', &scoped, format!("{cd}; cat ../README.md ../../note")),
+        (
+            'U',
+            &scoped,
+            format!("{cd}; cat ../README.md ../../../note"),
+        ),
+        ('U', &scoped, format!("cat {out}; {cd}; cat ../README.md")),
+        ('U', &scoped, format!("cat k={out}; {cd}; cat ../README.md")),
+        ('U', &scoped, format!("{cd}; cat ../README.md; cat k={out}")),
+    ] {
+        for preset in [Preset::Home, Preset::FullAccess] {
+            let got = w.judge(&home, (preset, vec![rule.clone()]), &line);
+            assert_eq!(got, want, "{preset:?} {line}");
+        }
+    }
+}
+
+/// A path attached to an option behind an unknown letter needs no file to
+/// be there: a credential's own name is enough.
+#[test]
+fn an_attached_path_that_is_not_there() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    let many = "k".repeat(100);
+    for tool in ["rg", "grep"] {
+        for cluster in ["k", "k.", many.as_str()] {
+            for name in [".netrc", ".kube/config"] {
+                let line = format!("cd ~ && {tool} -{cluster}f{name} foo /dev/null");
+                assert_eq!(w.verdict(&home, Setting::Full, &line), 'D', "{line}");
+            }
+        }
     }
 }
 
