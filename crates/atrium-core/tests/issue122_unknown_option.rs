@@ -427,6 +427,22 @@ fn an_ordinary_search_keeps_its_verdict() {
     );
 }
 
+/// A filter that is sure to be one still narrows the links a cluster in
+/// doubt may follow.
+#[test]
+fn a_sure_filter_narrows_the_doubt() {
+    let w = World::new();
+    w.expect(
+        &w.proj,
+        &[
+            ("UUUA", "rg -g '*.rs' -L foo ."),
+            ("UUUA", "rg -g '*.rs' -.L foo ."),
+            ("DDDD", "rg -g '*link' -.L foo ."),
+            ("DDDD", "rg -.L foo ."),
+        ],
+    );
+}
+
 /// `n` source files in `big` below `dir`, a hundred to a folder.
 fn big_tree(dir: &Path, n: usize) {
     for k in 0..n {
