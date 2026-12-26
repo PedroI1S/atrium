@@ -2360,22 +2360,18 @@ fn i109_a_text_is_split_as_env_splits_it() {
         ("$X ${X", &["$X", "${X"]),
     ] {
         let mut m = budget();
-        assert_eq!(
-            shell::split_env_text(text, [true; 2], &mut m),
-            words,
-            "{text}"
-        );
+        assert_eq!(shell::split_env_text(text, true, &mut m), words, "{text}");
         assert!(!m.is_exhausted());
     }
-    // Any other is marked: also `HOME` when the line may set it, and inside
+    // Any other is marked: also `HOME` when it may have been set, and inside
     // a word or as a whole one, where an empty value changes the word.
     for (text, known) in [
-        ("a${X}b", [true; 2]),
-        ("${HOME}/b", [false, true]),
-        ("${PWD}/b", [true, false]),
-        ("a${HOME}/b", [true; 2]),
-        ("${HOME}", [true; 2]),
-        ("${SHELL}", [true; 2]),
+        ("a${X}b", true),
+        ("${HOME}/b", false),
+        ("${PWD}/b", false),
+        ("a${HOME}/b", true),
+        ("${HOME}", true),
+        ("${SHELL}", true),
     ] {
         let words = shell::split_env_text(text, known, &mut budget());
         assert_eq!(words.len(), 1);

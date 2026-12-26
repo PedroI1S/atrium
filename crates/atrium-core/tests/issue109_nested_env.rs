@@ -429,8 +429,8 @@ fn an_assignment_ends_the_options() {
     );
 }
 
-/// Review round 1, finding 4: `HOME` and `PWD` are known where they start a
-/// path, unless the line may have changed them.
+/// Review round 1, finding 4: `HOME` and `PWD` are known only where they
+/// start a path.
 #[test]
 fn a_known_folder_is_known_only_where_a_path_starts() {
     check_all([
@@ -441,35 +441,90 @@ fn a_known_folder_is_known_only_where_a_path_starts() {
         ("env -S 'r${HOME}m -rf /'", RM),
         ("env -S 's${PWD}udo id'", PRIV),
         ("A=HO; unset ${A}ME; env -S 's${HOME}udo id'", PRIV),
-        ("env -i -S '${HOME}/bin/tool x'", ASK),
-        ("env -S '-i env -S \"\\${HOME}/bin/tool\"'", ASK),
-        (r"export $'H\x4fME'=sudo; env -S '${HOME}/x id'", ASK),
-        ("A=HO; export ${A}ME='-Sx '; env -S '${HOME}/x'", ASK),
-        ("export HO{ME,}=x; env -S '${HOME}/x'", ASK),
-        ("read $N; env -S '${HOME}/x'", ASK),
-        // (round 2: ways to set it that can't be read)
-        ("eval \"$X$Y\"; env -S '${HOME}/x'", ASK),
-        ("trap \"$X\" DEBUG; env -S '${HOME}/x'", ASK),
-        ("source /tmp/s; env -S '${HOME}/x'", ASK),
-        (". /tmp/s; env -S '${HOME}/x'", ASK),
-        ("if ! . /tmp/s; then env -S '${HOME}/x'; fi", ASK),
-        ("(A=1 command . /tmp/s; env -S '${HOME}/x')", ASK),
-        ("case $X in a) . /tmp/s;; esac; env -S '${HOME}/x'", ASK),
-        ("printf -v${X}ME %s x; env -S '${HOME}/x'", ASK),
-        ("declare -n r=${X}ME; r=x; env -S '${HOME}/x'", ASK),
-        ("typeset -xn r=$X; r=x; env -S '${HOME}/x'", ASK),
-        (": ${(P)N::=x}; env -S '${HOME}/x'", ASK),
     ]);
     full_access_allows([
-        "find . -name x; env -S '${HOME}/bin/tool .'",
-        "docker run -v$PWD:/x y; env -S '${HOME}/bin/tool x'",
-        "node --eval x; env -S '${HOME}/bin/tool x'",
-        "declare -r A=$B; env -S '${HOME}/bin/tool x'",
         "env -S '${HOME}/bin/tool README_HOME.md'",
         "env -S '${HOME}/bin/tool ${OLDPWD}'",
-        "PWD=/x env -S '${HOME}/bin/tool x'",
         "env -S '-u ${NAME} ${HOME}/bin/tool x'",
-        "export A=$B; env -S '${HOME}/bin/tool --x=$C'",
+    ]);
+}
+
+/// Review round 3: they are known only when nothing in the line can have
+/// changed them, whatever the ways are: in the first text of the `env` that
+/// is the line's first command.
+#[test]
+fn a_folder_is_known_only_in_the_first_command() {
+    let x = "env -S '${HOME}/x'";
+    let mut lines: Vec<String> = [
+        // not the first command (each of these can set it, or could)
+        "X=HOxME; export ${X/x/}='-Ssudo id #'; @",
+        "X=HO; print -rv ${X}ME '-Ssudo id #'; @",
+        "X=HO; print -rv${X}ME '-Ssudo id #'; @",
+        "printf -v${X}ME %s x; @",
+        "</dev/null . /tmp/s; @",
+        "2>/dev/null . /tmp/s; @",
+        "command -p . /tmp/s; @",
+        "builtin -- . /tmp/s && @",
+        "source /tmp/s\n@",
+        "eval \"$X$Y\"; @",
+        "trap \"$X\" DEBUG; @",
+        "declare -n r=${X}ME; r=x; @",
+        "read $N; @",
+        "export HO{ME,}=x; @",
+        "HOME=x; @",
+        "echo a; @",
+        "env -S '${HOME}/x'; export \"$X\"; @",
+        // it may run again, or later
+        "while @; do export \"$X\"; done",
+        "f() { @; }; export \"$X\"; f",
+        "for HOME in '-Ssudo id #'; @",
+        "case x in x) @;; esac",
+        "{ @; }",
+        // the command's own assignment
+        "HOME=x @",
+        // what the shell expands in the command, also behind the text
+        "@ \"${(P)N::=x}\"",
+        "@ \"${(e)Y}\"",
+        "@ $~Y",
+        "@ *(e:'eval $Y':)",
+        "@ > \"${(P)N::=x}\"",
+        // the words before the text
+        "xargs -I OME @",
+        "nohup xargs -I OME @",
+        "arch -e HOME=x @",
+        "env HOME=x @",
+        "env ${X/x/}=x @",
+        "env -i @",
+    ]
+    .map(|l| l.replace('@', x))
+    .to_vec();
+    lines.extend(
+        [
+            "env -i -S '${HOME}/x'",
+            "env -iS '${HOME}/x'",
+            "env - -S '${HOME}/x'",
+            "env -S 'HOME=x env' -S '${HOME}/x'",
+            // a later text
+            "env -S 'HOME=x env -S \"\\${HOME}/x\"'",
+            "env -S '-i env -S \"\\${HOME}/x\"'",
+            // a text of another shell
+            "sh -c 'export \"$1\"; env -S \"\\${HOME}/x\"' sh \"$X\"",
+        ]
+        .map(str::to_string),
+    );
+    check_all(lines.iter().map(|l| (l.as_str(), ASK)));
+    full_access_allows([
+        "env -S'${HOME}/bin/tool x'",
+        "env -vS '${PWD}/bin/tool x'",
+        "env --split-string '${HOME}/bin/tool x'",
+        "env --split-string='${HOME}/bin/tool x'",
+        "nohup nice -n 5 /usr/bin/env -S '${HOME}/bin/tool x' &",
+        "timeout 5 env -S '${HOME}/bin/tool x'",
+        "env -S '${HOME}/bin/tool --config=${HOME}/c' $Y \"${Z}\" 'a$'",
+        "env -S '${HOME}/bin/tool x' > out.txt 2>&1 && echo $?",
+        "env -S '${HOME}/bin/tool x' | grep y; export A=$B",
+        // (as an argument it needn't be known)
+        "export A=$B; env -S 'node ${HOME}/x.js'",
     ]);
 }
 
@@ -505,6 +560,12 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         "env -S 'xargs -n ${N} git status'",
         "env -S 'xargs -n ${N} -P ${M} node x.js'",
         "env -S 'xargs -I ${R} node x.js'",
+        // an option that carries no command
+        "env -S 'timeout ${T} 5 make -j${J}'",
+        "env -S 'timeout ${T} 5 node --config=${P}'",
+        "env -S 'timeout ${T} 5 head -n${N} f'",
+        "env -S 'flock ${L} make -j${J}'",
+        "env -S '-u${A} -u${B} node --config=${X}'",
     ]);
 }
 
@@ -593,7 +654,66 @@ fn in_doubt_no_blocked_command_passes() {
             }
         }
     }
-    // (about 1,800 lines, a few milliseconds each)
+    // round 3: what carries a command in an option or a text
+    let doubts = [
+        "timeout ${A} 5",
+        "timeout ${A} KILL 5",
+        "nice -n ${A} 5",
+        "xargs -I ${A} R",
+        "-u ${A} X timeout ${B} KILL 5",
+        "-u${A} -u FOO -u${B} X",
+    ];
+    let carriers = [
+        "-c \"sudo id\"",
+        "-csudo",
+        "-qc sudo",
+        "--command=sudo",
+        "--command sudo",
+        "--com=sudo",
+        "-c \"s${U}do id\"",
+        "-c \"s${U}do /a/${D}/b\"",
+        "-cs${U}do",
+        "-c${X}",
+        "-ncs${U}do",
+        "-${X}s${U}do",
+        "--command=s${U}do",
+        "--command=${X}",
+        "--command s${U}do",
+        "--command=\"s${U}do /a/${D}/b\"",
+        "--com=s${U}do",
+        "--c=s${U}do",
+        "--${X}",
+    ];
+    let others = [
+        "sh -c \"sudo id\"",
+        "sh -c \"s${U}do id\"",
+        "sh -c \"s${U}do /a/${D}/b\"",
+        "find . -exec sudo id +",
+        "find . -exec s${U}do id +",
+        "find . -exec s${U}do /a/${D}/b +",
+        "xargs -I R sudo R",
+        "xargs -I R s${U}do R",
+    ];
+    for way in doubts {
+        for cmd in &others {
+            lines.push((format!("{way} {cmd}"), PRIV));
+        }
+        for option in &carriers {
+            lines.push((format!("{way} flock l {option}"), PRIV));
+            lines.push((format!("{way} script f {option}"), PRIV));
+        }
+    }
+    for option in &carriers {
+        for way in [
+            "flock -w ${A} 1 l",
+            "flock -w${A} 1 l",
+            "flock ${A} l",
+            "script -o ${A} 0 f",
+        ] {
+            lines.push((format!("{way} {option}"), PRIV));
+        }
+    }
+    // (about 2,200 lines, a few milliseconds each)
     let judge = |lines: &[(String, &str)]| {
         let w = World::new();
         let mut wrong = vec![];
