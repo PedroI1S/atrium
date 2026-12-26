@@ -4335,11 +4335,14 @@ fn read_env_options(
     // is one (here, or among the words of the wrappers before).
     macro_rules! doubt {
         () => {
+            doubt!("-Z".to_string())
+        };
+        ($unknown:expr) => {
             if !std::mem::replace(&mut doubt, true) {
                 if !unset && !spent(m, strings_bytes(out)) {
                     opaque |= cache.env_vars || out.iter().any(|w| w.contains(VARS));
                 }
-                emit!("-Z".to_string());
+                emit!($unknown);
             }
         };
     }
@@ -4563,8 +4566,14 @@ fn read_env_options(
                 .find(|c| "SuCPaLU".contains(c) || VARS.contains(&c))
                 .unwrap_or(w.len());
             if w[1..at].contains(|c| !"i0v".contains(c)) {
-                doubt!();
-                todo.push(w);
+                if at == w.len() {
+                    // (`dev` doesn't know it either, so no other `-Z` takes
+                    // one of the places `dev` has for words)
+                    doubt!(w);
+                } else {
+                    doubt!();
+                    todo.push(w);
+                }
                 continue;
             }
             // (a variable is noted above)

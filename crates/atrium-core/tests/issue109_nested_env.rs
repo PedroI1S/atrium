@@ -907,7 +907,14 @@ fn in_doubt_a_blocked_command_is_still_denied() {
         ("-S \"-Z\\_script\\_f\\_--c\\_sudo\"".into(), PRIV),
         ("-S \"--foo\\_flock\\_l\\_-cSUDO\"".into(), PRIV),
     ]);
-    // (about 1,800 lines)
+    // as many words as `dev` tries: the reading adds none of its own
+    let many = "-Z a b c d e f g h i j k l m n o p q r s";
+    lines.extend([
+        (format!("{many} bash -c \"sudo id\""), PRIV),
+        (format!("{many} sh -c \"rm -rf /\""), RM),
+        (format!("{many} t -S \"sudo\\\\_id\""), PRIV),
+    ]);
+    // (about 3,000 lines)
     check_texts(&lines, false);
     // many wrappers before the `env` are none of the words `dev` tries
     let nohup = "nohup ".repeat(21);
@@ -962,7 +969,7 @@ fn in_doubt_no_row_of_options_hides_a_blocked_command() {
             }
         }
     }
-    // (about 3,200 lines)
+    // (about 5,400 lines)
     check_texts(&lines, true);
 }
 

@@ -2414,23 +2414,26 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         let before = i109_argvs(line, EnvRead::AsBefore);
         assert!(before[0].iter().any(|w| w.contains('S')), "{line}");
     }
-    // In doubt every word stays as it is, behind a `-Z`; a text that `env`
-    // might split is split in a reading of its own. (No build knows `-Z`.)
+    // In doubt every word stays as it is, behind a `-Z` or an option like it;
+    // a text that `env` might split is split in a reading of its own. (No
+    // build knows `-Z`.)
     for (line, words, split) in [
         (
             r#"env -Z x -S '"a b" -rf' -r"#,
-            r#"env -Z -Z x -S "a b" -rf -r"#,
-            Some("env -Z -Z x a b -rf -r"),
+            r#"env -Z x -S "a b" -rf -r"#,
+            Some("env -Z x a b -rf -r"),
         ),
         (
             r#"env -Zi --c d --v -cS'x "a b"' y"#,
-            r#"env -Z -Zi --c d --v -cSx "a b" y"#,
-            Some("env -Z -Zi --c d --v x a b y"),
+            r#"env -Zi --c d --v -cSx "a b" y"#,
+            Some("env -Zi --c d --v x a b y"),
         ),
+        ("env -Zu x -Sy", "env -Z -Zu x -Sy", None),
+        ("env --foo x -Sy", "env -Z --foo x -Sy", None),
         // (a plain word is the same in both)
         (
             "env -Z -S x -S -r y -Sc --s=d z -S",
-            "env -Z -Z -S x -S -r y -Sc --s=d z -S",
+            "env -Z -S x -S -r y -Sc --s=d z -S",
             None,
         ),
     ] {
