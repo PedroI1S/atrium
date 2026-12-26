@@ -1043,6 +1043,11 @@ fn a_deny_rule_after_a_followed_cd() {
             assert_eq!(got, want, "{preset:?} {line}");
         }
     }
+    // the paths are read, though the budget is out before all is checked
+    let words: String = (0..940).map(|k| format!(" w{k}")).collect();
+    let line = format!("cat{words}; cd proj && git --zz-unknown log; cat src/main.rs");
+    let got = w.judge(&home, (Preset::Home, vec![sources]), &line);
+    assert_eq!(got, '!', "a long line");
 }
 
 /// A path attached to an option behind an unknown letter needs no file to
