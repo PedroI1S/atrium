@@ -23,10 +23,17 @@ prompt="$(cat "$prompt_file")"
 case "$provider" in
   codex)
     # Codex's own sandbox confines writes to the worktree; network is needed
-    # for crate/npm downloads.
+    # for crate/npm downloads. Optional: CODEX_EFFORT=<low|medium|high|xhigh|…>
+    # sets the reasoning effort, and CODEX_SANDBOX=read-only runs a review that
+    # can't write (default: workspace-write).
+    extra=()
+    if [[ -n "${CODEX_EFFORT:-}" ]]; then
+      extra+=(-c "model_reasoning_effort=\"$CODEX_EFFORT\"")
+    fi
+    # ${extra[@]+…}: an empty array is an error under `set -u` in bash 3.2 (macOS).
     exec codex exec -m "$model" -C "$worktree" \
-      -s workspace-write -c sandbox_workspace_write.network_access=true \
-      --json -o "$logs/$log.last.md" "$prompt" \
+      -s "${CODEX_SANDBOX:-workspace-write}" -c sandbox_workspace_write.network_access=true \
+      ${extra[@]+"${extra[@]}"} --json -o "$logs/$log.last.md" "$prompt" \
       > "$logs/$log.jsonl" 2> "$logs/$log.err" < /dev/null
     ;;
   agy)
