@@ -2567,6 +2567,67 @@ fn i109_the_new_reading_never_takes_the_budget_of_a_hit() {
     );
 }
 
+/// Issue 109 (review round 2): a call that no `env` reads costs what the pass
+/// from before costs, and gets its answer, whatever is left of the budget.
+#[test]
+fn i109_a_line_without_env_costs_what_it_did() {
+    let protected = protected();
+    let hooks = Hooks::default();
+    let cwd = path_of(&protected.cwd);
+    let run = |lines: &[String], new: bool, m: &mut ComputeBudget| {
+        let mut out = vec![];
+        let r = if new {
+            let kind = ToolKind::Execute;
+            check_command(lines, &[], b"/h/u", kind, &protected, &hooks, m, &mut out)
+        } else {
+            let home = path_of(&protected.home);
+            let start = path_of(b"/h/u");
+            let s = deny::Sensitive::new(&protected, m);
+            let facts = deny::CallFacts {
+                kind: ToolKind::Execute,
+                cwd: &cwd,
+                home: &home,
+                search: None,
+                hooks: &hooks,
+            };
+            let (checked, texts) = (&mut vec![], &mut vec![]);
+            check_as_before(
+                lines,
+                &[],
+                &start,
+                &facts,
+                &s,
+                m,
+                &mut out,
+                None,
+                checked,
+                texts,
+            )
+        };
+        let left = (m.remaining_units(), m.remaining_alloc_bytes());
+        (format!("{r:?} {out:?}"), left)
+    };
+    for line in [
+        format!("node --flag {}", "f.js ".repeat(300)),
+        "cat ~/.ssh/id_rsa; sudo id".to_string(),
+        // (what `-S`, `--` and `a.b=1` are behind is no `env`)
+        "echo $(date) -- a.b=1 -S x --split-string".to_string(),
+        "$(which node) --stack-size=1 -- x.js".to_string(),
+    ] {
+        let lines = [line];
+        let mut m = budget();
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        let (_, left) = run(&lines, false, &mut m);
+        let (units, alloc) = (units - left.0, alloc - left.1);
+        // (just enough of both, then less and more)
+        for units in [units, units - 1, units / 2, units + 1, units * 2] {
+            let was = run(&lines, false, &mut ComputeBudget::new(units, alloc));
+            let is = run(&lines, true, &mut ComputeBudget::new(units, alloc));
+            assert_eq!(was, is, "{units} {lines:?}");
+        }
+    }
+}
+
 /// Issue 109: a call that spent its budget is read once more on what the
 /// reserve has left, so a nested command is still denied.
 #[test]

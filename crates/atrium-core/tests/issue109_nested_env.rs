@@ -447,8 +447,23 @@ fn a_known_folder_is_known_only_where_a_path_starts() {
         ("A=HO; export ${A}ME='-Sx '; env -S '${HOME}/x'", ASK),
         ("export HO{ME,}=x; env -S '${HOME}/x'", ASK),
         ("read $N; env -S '${HOME}/x'", ASK),
+        // (round 2: ways to set it that can't be read)
+        ("eval \"$X$Y\"; env -S '${HOME}/x'", ASK),
+        ("trap \"$X\" DEBUG; env -S '${HOME}/x'", ASK),
+        ("source /tmp/s; env -S '${HOME}/x'", ASK),
+        (". /tmp/s; env -S '${HOME}/x'", ASK),
+        ("if ! . /tmp/s; then env -S '${HOME}/x'; fi", ASK),
+        ("(A=1 command . /tmp/s; env -S '${HOME}/x')", ASK),
+        ("case $X in a) . /tmp/s;; esac; env -S '${HOME}/x'", ASK),
+        ("printf -v${X}ME %s x; env -S '${HOME}/x'", ASK),
+        ("declare -n r=${X}ME; r=x; env -S '${HOME}/x'", ASK),
+        ("typeset -xn r=$X; r=x; env -S '${HOME}/x'", ASK),
     ]);
     full_access_allows([
+        "find . -name x; env -S '${HOME}/bin/tool .'",
+        "docker run -v$PWD:/x y; env -S '${HOME}/bin/tool x'",
+        "node --eval x; env -S '${HOME}/bin/tool x'",
+        "declare -r A=$B; env -S '${HOME}/bin/tool x'",
         "env -S '${HOME}/bin/tool README_HOME.md'",
         "env -S '${HOME}/bin/tool ${OLDPWD}'",
         "PWD=/x env -S '${HOME}/bin/tool x'",
@@ -482,9 +497,109 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         "env -S 'timeout ${T} git commit -m ${MSG}'",
         "env -S 'timeout ${T} ${HOME}/bin/tool x'",
         "env -S 'timeout ${T} node ${X}'",
-        "env -S 'timeout ${T} 5 make ${X}'",
+        "env -S 'timeout ${T} node x${X}.js'",
+        "env -S 'timeout ${T} 5 make'",
         "env -S 'nice -n ${N} git status'",
+        "env -S 'nice -n ${N} timeout ${T} git status'",
+        "env -S 'xargs -n ${N} git status'",
+        "env -S 'xargs -n ${N} -P ${M} node x.js'",
+        "env -S 'xargs -I ${R} node x.js'",
     ]);
+}
+
+/// Review round 2: every way found into doubt, before a blocked command that
+/// is written plainly, has a variable inside its name, or stands in a later
+/// `-S`. The variables have values that make `env` run that command, on macOS
+/// or GNU (`A` empty, `-s`, `a=`, `5`; `U` the letters left out), so none may
+/// pass. Two ways, one after the other, are doubt too.
+#[test]
+fn in_doubt_no_blocked_command_passes() {
+    // `env` still reads its options after these
+    let options = [
+        "-u ${A} X",
+        "-u${A} X",
+        "-iu${A} X",
+        "--unset ${A} X",
+        "--argv0 ${A} X",
+        "-P ${A} X",
+        "-u ${A} -u FOO -u ${B} X",
+        "-u${A} -u FOO -u${B} X",
+        "-u${A} -u FOO -u${B} --unset",
+        "-u${A} -u FOO -u${B} --argv0",
+        "-u${A} -u FOO -u${B} --chdir",
+        "-u${A} -u FOO -u${B} -u",
+        "-u ${A} X -S \"-u ${B}\" X",
+        "-S \"-u ${A}\" X",
+        "-Z",
+        "-u ${A} X env -u ${B} Y",
+    ];
+    // and here a command comes next
+    let commands = [
+        "/opt/${A}/bin/node",
+        "${A}/bin/x",
+        "-u ${A} X /opt/${B}/bin/node",
+        "xargs -I ${A} R",
+        "xargs -I${A} R",
+        "xargs -I ${A} -P 5 R",
+        "timeout ${A} 5",
+        "timeout ${A} KILL 5",
+        "timeout ${A} KILL \\n5",
+        "timeout ${A} KILL \\v5",
+        "timeout ${A} KILL \\f5",
+        "timeout -k ${A} 3 5",
+        "nice ${A} 5",
+        "nice -n ${A} 5",
+        "-u ${A} X nice -n ${B}",
+        "-u ${A} X nice ${B} 5",
+        "-u ${A} X timeout ${B}",
+        "-u ${A} X timeout ${B} KILL 5",
+        "timeout ${B} env -u ${A} X",
+        "nice -n ${B} env -u ${A} X xargs -n ${B}",
+    ];
+    let plain = [("sudo id", PRIV), ("rm -rf /", RM), ("git push -f", PUSH)];
+    let filled = [
+        ("s${U}do id", PRIV),
+        ("/usr/bin/s${U}do id", PRIV),
+        ("${U}udo id", PRIV),
+        ("r${U} -rf /", RM),
+        ("g${U}t push -f", PUSH),
+    ];
+    let texts = [
+        (r#"-S "sudo\\_id""#, PRIV),
+        (r#"-S "\\_rm -rf /""#, RM),
+        (r#"--split-string="sudo\\_id""#, PRIV),
+        (r#"--split-string "sudo\\_id""#, PRIV),
+        (r#"-S s${U}do id"#, PRIV),
+        (r#"-S "s${U}do\\_id""#, PRIV),
+        (r#"-S"s${U}do\\_id""#, PRIV),
+    ];
+    let mut lines = vec![];
+    for (ways, behind) in [(&options[..], ""), (&commands[..], "env ")] {
+        for way in ways {
+            for (cmd, id) in plain.iter().chain(&filled) {
+                lines.push((format!("{way} {cmd}"), *id));
+            }
+            for (cmd, id) in &texts {
+                lines.push((format!("{way} {behind}{cmd}"), *id));
+            }
+        }
+    }
+    for first in &options {
+        for second in options.iter().chain(&commands) {
+            for cmd in ["sudo id", "s${U}do id"] {
+                lines.push((format!("{first} {second} {cmd}"), PRIV));
+            }
+        }
+    }
+    let w = World::new();
+    let mut wrong = vec![];
+    for (text, id) in lines {
+        let v = w.verdict(Preset::FullAccess, &format!("env -S '{text}'"));
+        if v != id && v != ASK {
+            wrong.push(format!("{v}, not {id} or {ASK}: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Review round 1, finding 6: with two words that may be there or not, one

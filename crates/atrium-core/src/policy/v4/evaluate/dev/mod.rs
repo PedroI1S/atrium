@@ -378,16 +378,29 @@ pub(super) fn check_command_noting_cd(
         &mut checked,
         &mut texts,
     )?;
+    // Which lines are read again. The look has a budget of its own (one look at
+    // each word the pass above read), so a call without such a line costs
+    // what it did before issue 109 and gets the same answer, with nothing
+    // left too (round 2). A look that spends it all counts as a yes.
+    let mut look = ComputeBudget::with_default_limits();
+    let looked_from = look.remaining_units();
+    let again: Vec<bool> = checked
+        .iter()
+        .map(|a| shell::env_reads_more(&a.units, &mut look) || look.is_exhausted())
+        .collect();
+    if !again.contains(&true) {
+        return Ok(());
+    }
     // The user's rules are matched after this pass, on what it leaves, so
     // the second reading has a budget of its own: a Deny rule's answer is
     // never lost to it (issue 109, round 1).
     let bytes = texts.iter().fold(0usize, |n, l| n.saturating_add(l.len()));
     let mut second = budget_beside_the_rules(&texts, bytes, m);
     let (units_given, alloc_given) = (second.remaining_units(), second.remaining_alloc_bytes());
-    // (its words were counted for that)
-    let mut read = second.charge(bytes as u64);
-    for (line, a) in texts.into_iter().zip(checked) {
-        if read.is_ok() && shell::env_reads_more(&a.units, &mut second) {
+    // (its words were counted for that, and the look is paid for here)
+    let mut read = second.charge(bytes as u64 + (looked_from - look.remaining_units()));
+    for (line, again) in texts.into_iter().zip(again) {
+        if read.is_ok() && again {
             let cd = changes_dir.as_deref_mut();
             read = check_env_texts(line, &start, &facts, &s, &mut second, out, cd);
         }
