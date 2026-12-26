@@ -679,9 +679,12 @@ pub(super) struct LexCache {
     /// The next command's first `env -S` text finds `HOME` and `PWD` as they
     /// were before the line (`folders_are_known`).
     folders: bool,
-    /// An unknown variable was read at or before a command's name: the
-    /// `Unset` reading may differ from the `Kept` one.
-    env_vars: bool,
+    /// How many words with an unknown variable were read at or before a
+    /// command's name, or in doubt: with one, the `Unset` reading may differ
+    /// from the `Kept` one.
+    env_vars: usize,
+    /// How many `env` were read in doubt (`read_env_argv`).
+    env_doubts: usize,
     /// How many texts were read that `env` may split or not: with one, the
     /// two readings `EnvRead` has for it differ.
     env_texts: usize,
@@ -729,7 +732,7 @@ pub(super) fn lex_as(line: &str, env: EnvRead, m: &mut ComputeBudget) -> (Lexed,
     let l = lex_depth_uncached(line, 0, false, &mut cache, m);
     let next = match env {
         EnvRead::Kept if cache.env_texts > 0 => Some(EnvRead::KeptSplit),
-        EnvRead::Kept | EnvRead::KeptSplit if cache.env_vars => Some(EnvRead::Unset),
+        EnvRead::Kept | EnvRead::KeptSplit if cache.env_vars > 0 => Some(EnvRead::Unset),
         EnvRead::Unset if cache.env_texts > 0 => Some(EnvRead::UnsetSplit),
         _ => None,
     };
@@ -3890,7 +3893,7 @@ fn read_env_argv(
     }
     let mut folders = std::mem::take(&mut cache.folders);
     let unset = cache.env.unset();
-    let texts = cache.env_texts;
+    let (texts, vars, doubts) = (cache.env_texts, cache.env_vars, cache.env_doubts);
     if !argv
         .iter()
         .any(|w| has_command_substitution(w, m) || base(w, m) == "env")
@@ -3959,6 +3962,8 @@ fn read_env_argv(
     // Two readings do for one text in the line that `env` may split or not.
     // With more of them, one may have to be split and the other not.
     opaque |= cache.env_texts > texts.max(1);
+    // In doubt, with a variable in this command, before the doubt or behind.
+    opaque |= !unset && cache.env_doubts > doubts && cache.env_vars > vars;
     if unset && moved {
         // This reading has the variables of the wrappers empty too. With one
         // of an `env` empty and theirs not, other words are read, so none of
@@ -3982,7 +3987,7 @@ fn read_env_argv(
         }
         return Some(words);
     };
-    cache.env_vars = true;
+    cache.env_vars += 1;
     if spent_alloc(m, strings_bytes(&out)) {
         return None;
     }
@@ -4331,15 +4336,14 @@ fn read_env_options(
         }};
     }
     // every word from here on may be the command: `dev` tries each word
-    // behind an unknown option. The reading with the variables asks if one
-    // came before. (One among a wrapper's words: `read_env_argv` asks.)
+    // behind an unknown option
     macro_rules! doubt {
         () => {
             doubt!("-Z".to_string())
         };
         ($unknown:expr) => {
             if !std::mem::replace(&mut doubt, true) {
-                opaque |= !unset && cache.env_vars;
+                cache.env_doubts += 1;
                 emit!($unknown);
             }
         };
@@ -4371,7 +4375,7 @@ fn read_env_options(
                 if !v.contains(VARS) {
                     break Some(v);
                 }
-                cache.env_vars = true;
+                cache.env_vars += 1;
                 opaque |= v.contains(VAR_AGAIN);
                 if vanishes(&v) {
                     moves!();
@@ -4420,7 +4424,7 @@ fn read_env_options(
             }
         }
         if w.contains(VARS) {
-            cache.env_vars = true;
+            cache.env_vars += 1;
             // where the variable stands, and what is surely before it
             let before = w.split(VARS).next().unwrap_or("");
             let option = !ended && before.starts_with('-');
@@ -4434,7 +4438,7 @@ fn read_env_options(
             // (`-S${X}`, `--split=${X}`: a text)
             let text = before.starts_with("--s") || (!long && before.contains('S'));
             opaque |= match (doubt, option) {
-                (true, _) => !unset || asks_in_doubt(&w),
+                (true, _) => asks_in_doubt(&w),
                 (_, true) => w.contains(VAR_AGAIN) || !value || text,
                 // in the place of the command
                 _ => unknown_command_asks(&w, unset),

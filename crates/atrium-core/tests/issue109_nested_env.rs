@@ -1022,6 +1022,8 @@ fn an_unknown_option_asks_only_with_a_variable() {
         "env -Z -S 'node x.js'",
         "env --foo -S 'node x.js' y",
         "env - -S'node --a=b' x.js",
+        // (the variable is another command's)
+        "env -S '-u ${N} make' && env -Z -S 'node x.js'",
     ]);
 }
 
