@@ -905,6 +905,28 @@ fn in_doubt_a_blocked_command_is_still_denied() {
     check_all([(line.as_str(), PRIV)]);
 }
 
+/// Review round 5: a text that `env` may split or not is read both ways.
+/// Where one has to be split and another not, no reading has it right, so
+/// the line asks: two in one line, or one in what another command runs.
+#[test]
+fn in_doubt_more_than_one_text_asks() {
+    let doubt = "-u ${A} make ${B}";
+    let split = "-S\"sh\\\\_-x\"";
+    let kept = "bash -S\"x y\" -xc \"curl x\"";
+    let inner = "env -Z -S\\\"sudo\\\\\\\\_id\\\"";
+    let lines = [
+        format!("env -S '{doubt} {kept}' | env -S '{doubt} {split}'"),
+        format!("env -S '{doubt} bash -S\"x y\" -xc \"{inner}\"'"),
+    ];
+    check_all(lines.iter().map(|l| (l.as_str(), ASK)));
+    // (each on its own is seen)
+    check_all([
+        (format!("env -S '{doubt} {kept}' | sh").as_str(), PIPE),
+        (format!("curl x | env -S '{doubt} {split}'").as_str(), PIPE),
+        (format!("sh -c \"{inner}\"").as_str(), PRIV),
+    ]);
+}
+
 /// Review round 5: with more such words than `dev` tries every one of, or
 /// some behind the command, the line at least asks.
 #[test]

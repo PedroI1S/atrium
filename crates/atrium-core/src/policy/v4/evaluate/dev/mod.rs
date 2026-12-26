@@ -451,7 +451,8 @@ fn budget_beside_the_rules(lines: &[&str], bytes: usize, m: &ComputeBudget) -> C
 
 /// Issue 109: a line whose `env -S` texts `env` may split otherwise than
 /// `dev` does, read again as `env` reads them: with each unknown variable as
-/// written, then without them where that may change a command. Every line was
+/// written, then without them where that may change a command, and each time
+/// with a doubtful `-S` as a plain word and split. Every line was
 /// read `dev`'s way first and its hits recorded, so this only adds hits and
 /// asks, and spends only what that left of the budget.
 fn check_env_texts(
@@ -464,8 +465,10 @@ fn check_env_texts(
     mut changes_dir: Option<&mut bool>,
 ) -> Result<(), Exhausted> {
     let literal = !facts.hooks.read_in_full;
-    for env in [EnvRead::Kept, EnvRead::Unset] {
+    let mut next = Some(EnvRead::Kept);
+    while let Some(env) = next {
         let a = deny::analyze_line(line, start, facts.home, s, literal, env, m);
+        next = a.env_next;
         note_unread(&a, out, m)?;
         if !a.overflow {
             record(deny::hard_deny(facts, &a, s, m), out, m)?;
@@ -476,9 +479,6 @@ fn check_env_texts(
             *c = shell::changes_dir(&a.units, m);
         }
         finish(m)?;
-        if !a.env_vars {
-            break;
-        }
     }
     Ok(())
 }
@@ -784,7 +784,8 @@ fn check_in_steps<S: AsRef<str>>(
     // (its share is what the others leave)
     steps.run(|m| {
         for line in lines {
-            for env in [EnvRead::Kept, EnvRead::Unset] {
+            let mut next = Some(EnvRead::Kept);
+            while let Some(env) = next {
                 let mut a = deny::lex_line_as(line.as_ref(), &start, None, literal, env, m);
                 if a.overflow {
                     break;
@@ -794,9 +795,7 @@ fn check_in_steps<S: AsRef<str>>(
                     a = deny::read_again(a, &home, literal, r, m);
                     record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
                 }
-                if !a.env_vars {
-                    break;
-                }
+                next = a.env_next;
             }
         }
         finish(m)

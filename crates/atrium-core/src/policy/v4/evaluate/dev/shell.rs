@@ -658,6 +658,17 @@ pub(super) enum EnvRead {
     Kept,
     /// The same, with those variables unset up to the command's name.
     Unset,
+    /// These two again, for a line where a `-S` may be `env`'s or another
+    /// command's option (`read_env_argv`, in doubt): above it stays a word
+    /// like any other, here its text is split.
+    KeptSplit,
+    UnsetSplit,
+}
+
+impl EnvRead {
+    fn unset(self) -> bool {
+        matches!(self, Self::Unset | Self::UnsetSplit)
+    }
 }
 
 /// The texts lexed so far, and how `env -S` is read in them.
@@ -671,6 +682,9 @@ pub(super) struct LexCache {
     /// An unknown variable was read at or before a command's name: the
     /// `Unset` reading may differ from the `Kept` one.
     env_vars: bool,
+    /// How many texts were read that `env` may split or not: with one, the
+    /// two readings `EnvRead` has for it differ.
+    env_texts: usize,
 }
 
 fn refresh_ids(l: &mut Lexed, m: &mut ComputeBudget) {
@@ -705,15 +719,21 @@ pub(super) fn lex(line: &str, m: &mut ComputeBudget) -> Lexed {
     lex_as(line, EnvRead::AsBefore, m).0
 }
 
-/// [`lex`] with `env -S` read as `env` says, and whether an unknown variable
-/// may change a command (`LexCache::env_vars`).
-pub(super) fn lex_as(line: &str, env: EnvRead, m: &mut ComputeBudget) -> (Lexed, bool) {
+/// [`lex`] with `env -S` read as `env` says, and the next reading the line
+/// needs after this one, if any (the first is `EnvRead::Kept`).
+pub(super) fn lex_as(line: &str, env: EnvRead, m: &mut ComputeBudget) -> (Lexed, Option<EnvRead>) {
     let mut cache = LexCache {
         env,
         ..LexCache::default()
     };
     let l = lex_depth_uncached(line, 0, false, &mut cache, m);
-    (l, cache.env_vars)
+    let next = match env {
+        EnvRead::Kept if cache.env_texts > 0 => Some(EnvRead::KeptSplit),
+        EnvRead::Kept | EnvRead::KeptSplit if cache.env_vars => Some(EnvRead::Unset),
+        EnvRead::Unset if cache.env_texts > 0 => Some(EnvRead::UnsetSplit),
+        _ => None,
+    };
+    (l, next)
 }
 
 fn lex_depth_cached(
@@ -3850,8 +3870,9 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///   to (`-u ${NAME} make ${X} install ${Y}`), asks for a word with a
 ///   variable ([`asks_in_doubt`]);
 /// - in both, every word stays exactly as it is, for the rules to look at.
-///   What `env` would split is read in addition, behind all of them, never
-///   in their place.
+///   What `env` might split is split in a reading of its own
+///   (`EnvRead::KeptSplit`, `UnsetSplit`), so that neither hides the other
+///   and the words don't grow in number.
 fn read_env_argv(
     argv: &[String],
     depth: u8,
@@ -3864,7 +3885,8 @@ fn read_env_argv(
         return None;
     }
     let mut folders = std::mem::take(&mut cache.folders);
-    let unset = cache.env == EnvRead::Unset;
+    let unset = cache.env.unset();
+    let texts = cache.env_texts;
     if !argv
         .iter()
         .any(|w| has_command_substitution(w, m) || base(w, m) == "env")
@@ -3930,6 +3952,10 @@ fn read_env_argv(
     if !any_env {
         return None;
     }
+    // Two readings tell one text that `env` may split or not apart, when it
+    // is written in the line itself. With more of them, or one in a text
+    // that another command runs, one may have to be split and the other not.
+    opaque |= cache.env_texts > texts && (cache.env_texts > 1 || depth > 0);
     if unset && moved {
         // This reading has the variables of the wrappers empty too. With one
         // of an `env` empty and theirs not, other words are read, so none of
@@ -4283,15 +4309,13 @@ fn read_env_options(
     cache: &mut LexCache,
     m: &mut ComputeBudget,
 ) -> bool {
-    let unset = env == EnvRead::Unset;
+    let unset = env.unset();
     let mut opaque = false;
     let mut ended = false;
     let mut assigned = false;
     // behind a lone `-`: only macOS reads options there
     let mut dashed = false;
     let mut doubt = false;
-    // where in `out` this `env`'s own words begin
-    let own_from = out.len();
     // the next word is a text that was split into itself
     let mut as_split = false;
     macro_rules! emit {
@@ -4359,23 +4383,22 @@ fn read_env_options(
             }
         };
     }
-    // the words of a text, to be read next (`same`: it was split into itself)
+    // the words of a text, to be read next
     macro_rules! put {
-        ($words:expr, $same:expr) => {{
-            as_split = $same;
+        ($words:expr) => {
             for w in $words.into_iter().rev() {
                 if push_grown(todo, w, m) {
                     return opaque;
                 }
             }
-        }};
+        };
     }
     macro_rules! split {
         ($text:expr) => {{
             let text: String = $text;
             let words = split_env_text(&text, std::mem::take(folders), m);
-            let same = matches!(&words[..], [one] if *one == text);
-            put!(words, same);
+            as_split = matches!(&words[..], [one] if *one == text);
+            put!(words);
         }};
     }
     while let Some(mut w) = todo.pop() {
@@ -4452,38 +4475,28 @@ fn read_env_options(
                 continue;
             };
             let in_next = at == w.len() && !w.ends_with('=');
-            let glued = own(&w[at..], m);
-            emit!(w);
-            let Some(text) = (if in_next { text!() } else { Some(glued) }) else {
-                continue;
+            let text = match in_next {
+                true => w_of(todo),
+                false => &w[at..],
             };
-            let words = split_env_text(&text, std::mem::take(folders), m);
-            let same = matches!(&words[..], [one] if *one == text);
-            if same && in_next {
-                // (split or not, the words are the same)
-                todo.push(text);
+            // (a variable in it is split again)
+            opaque |= text.contains(VARS);
+            let words = split_env_text(text, std::mem::take(folders), m);
+            let same = matches!(&words[..], [one] if one == text);
+            // Split or not, a plain word is the same. (`-Sx`: `dev` tries
+            // the `x` too, with all that follows.)
+            let plain = text.is_empty()
+                || (same && (in_next || !(text.starts_with('-') || text.contains('='))));
+            cache.env_texts += usize::from(!plain);
+            if plain || matches!(env, EnvRead::Kept | EnvRead::Unset) {
+                emit!(w);
                 continue;
             }
-            if same && !text.starts_with('-') && !text.contains('=') {
-                // (`-Sx`: `dev` reads the `x` and what follows too)
-                continue;
-            }
-            // First the words behind it as they are, then those of the text
-            // and the same ones again. When these are more than `dev` tries,
-            // the words of the text stand between the others, where they may
-            // hide something: the line asks.
-            let again = 2 * todo.len() + words.len() + usize::from(in_next);
-            let fits = out.len() - own_from + again < MAX_UNKNOWN_STARTS;
             if in_next {
-                emit!(text);
+                todo.pop();
             }
-            if fits {
-                for v in todo.iter().rev().filter(|v| !(unset && vanishes(v))) {
-                    emit!(own(v, m));
-                }
-            }
-            opaque |= !fits;
-            put!(words, same);
+            as_split = same;
+            put!(words);
             continue;
         }
         if w == "-" && !assigned {
