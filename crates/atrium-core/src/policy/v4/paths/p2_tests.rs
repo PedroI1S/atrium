@@ -12886,6 +12886,12 @@ fn issue122_two_readings_share_the_extra_budget() {
     assert!(runs_out(&first, true));
     let second = format!("cd src; git --zz log; {search}");
     assert!(runs_out(&second, false));
+
+    // the second one leaves a search in front of the `cd` to the first
+    let words: String = (0..3200).map(|k| format!(" -e /x/w{k}")).collect();
+    let front = format!("rg --zz{words} src; cd src; git --zz log; cat x");
+    assert!(runs_out(&front, true));
+    assert!(!runs_out(&front, false));
 }
 
 /// Issue 122, round 1, finding 6: D-P011's budget shrinks for good to an
