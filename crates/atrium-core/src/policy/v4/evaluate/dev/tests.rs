@@ -2451,6 +2451,9 @@ fn i109_the_split_words_take_the_place_of_the_text() {
             r#"env -S '-u ${X} N ${X} -S"c d" "a b" ${X}'"#,
             "env -u N -Z -Sc d a b",
         ),
+        ("env -S '-u ${X} N -iu ${X} y'", "env -u N -Z -u y"),
+        ("env -S '-u ${X} N --uns ${X} y'", "env -u N -Z --unset y"),
+        ("env -S '-u ${X} N -L ${X} y'", "env -u N -Z -L y"),
         ("env -S '-u N a${X}b ${X}'", "env -u N ab ${X}"),
         ("env -S '-u ${X} N ab ${X}'", "env -u N ab ${X}"),
         (
