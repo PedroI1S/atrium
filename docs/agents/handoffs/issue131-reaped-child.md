@@ -4,7 +4,7 @@ Worker: Claude Opus 5.6 · Branch `agent/opus/issue131-reaped-child` · Status: 
 
 ## Done
 **`crates/atrium-checks/tests/m2s1_checks.rs`**
-- `process_state(pid)` looks where it looked before (`/proc/<pid>/stat` on Linux, `/bin/ps` on macOS) and now also gives the start time. It still panics on an error that says nothing about the process.
+- `process_state(pid)` looks where it looked before (`/proc/<pid>/stat` on Linux, `/bin/ps` on macOS) and now also gives the start time. On Linux the process's name may be any bytes (round 1). It still panics on an error that says nothing about the process.
 - `is_unreaped(identity)`: some process has the pid, in any state, and it started when the recorded child did. `Recorder::clear` and `dropped_runtime_terminates_child_and_keeps_recovery_record` use it.
 - New test `a_child_is_unreaped_until_it_is_waited_for`: a living child, a zombie, a reaped one, and an identity with another start time while the pid is alive and while it is a zombie.
 
@@ -18,7 +18,7 @@ The review proposed `identify`, then `ps` with the parent's pid. `ps` alone does
 - `lstart` has whole seconds, so on macOS the start times are compared in seconds. A wrong match needs the pid to come back within the second in which the child started, after all the other pids were used.
 - `/bin/date` turns `lstart` into seconds, with `TZ=UTC0` and `LC_ALL=C`. It runs only when `ps` found a process.
 - macOS may hide an exiting process for an instant, before it is a zombie (`proc_refdrain`, see `supervise.rs`). If `ps` misses it then, `dev` missed it too: it asked the same `ps`. Nothing is lost, but this is not closed.
-- Linux with `/proc` mounted `hidepid=1`: another user's process with the pid makes the test panic with "could not inspect process", as on `dev`. It is loud, and only on such a mount.
+- Linux with `/proc` mounted `hidepid=1` refuses the stat of another user's process. The owner of `/proc/<pid>` then tells that it isn't our child; if the owner is ours or can't be told, the test panics. (On `dev`, `Recorder::clear` panicked there, and `dropped_runtime_...` failed because `/proc/<pid>` existed.) The owner is the effective user, so on such a mount a child of ours that became another user (a setuid program) would be missed. No test here starts one. This path was only type-checked: such a mount needs root.
 - `dropped_runtime_...` still runs on Linux only, as on `dev`.
 - The Linux code was type-checked on the Mac by swapping the cfgs for a moment; they are restored.
 

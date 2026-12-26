@@ -577,21 +577,35 @@ const START_TIME_UNIT: u64 = 1;
 const START_TIME_UNIT: u64 = 1_000_000;
 
 /// The state of the process that has `pid` now, zombies included, and when it
-/// started. `None` only if there is none; panics if that can't be told.
+/// started. `None` only if there is none, or if it is another user's and hidden
+/// from us; panics if that can't be told.
 #[cfg(target_os = "linux")]
 fn process_state(pid: u32) -> Option<(u8, u64)> {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    use std::io::{Error, ErrorKind};
+    let gone = |e: &Error| e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH);
+    let owner = |who: &str| {
+        std::fs::metadata(format!("/proc/{who}"))
+            .map(|folder| std::os::unix::fs::MetadataExt::uid(&folder))
+    };
+    match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => {
-            // From field 3, the state, on; the start time is field 22.
-            let fields = stat.rsplit_once(") ").unwrap().1;
+            // From field 3, the state, on; the start time is field 22. The name
+            // before them may be any bytes.
+            let name_end = stat.iter().rposition(|&b| b == b')').unwrap();
+            let fields = std::str::from_utf8(&stat[name_end + 1..]).unwrap();
+            let fields = fields.trim_start();
             let started = fields.split_whitespace().nth(19).unwrap();
             Some((fields.as_bytes()[0], started.parse().unwrap()))
         }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                || e.raw_os_error() == Some(libc::ESRCH) =>
-        {
-            None
+        Err(e) if gone(&e) => None,
+        // A `/proc` with `hidepid=1` refuses it for other users' processes, but
+        // still shows whose they are.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            match (owner(&pid.to_string()), owner("self")) {
+                (Ok(theirs), Ok(ours)) if theirs != ours => None,
+                (Err(ended), _) if gone(&ended) => process_state(pid),
+                _ => panic!("could not inspect process {pid}: {e}"),
+            }
         }
         Err(e) => panic!("could not inspect process {pid}: {e}"),
     }
