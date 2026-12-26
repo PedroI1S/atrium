@@ -427,6 +427,82 @@ fn an_ordinary_search_keeps_its_verdict() {
     );
 }
 
+/// The short options of each search that take a value. `f` and git's `O` name
+/// a file.
+const SHORT_VALUES: [(&str, &str); 6] = [
+    ("rg", "efgtTmABCdjMEr"),
+    ("grep", "efmABCdD"),
+    ("egrep", "ef"),
+    ("zgrep", "ef"),
+    ("rgrep", "ef"),
+    ("git grep --no-index", "efmABCO"),
+];
+
+/// A value attached behind an unknown option in one cluster (`-kfsub/klink`)
+/// is what it is without that option: every option that takes a value, with
+/// `=` too, behind a letter, a digit or any other character. After a `cd`
+/// the best-effort pass, which reads every end of a word at the folder the
+/// call starts in, doesn't hide what is lost. (The `é` is quoted, since §3
+/// reads no line with a bare one.)
+#[test]
+fn a_value_attached_behind_an_unknown_letter() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    let mut lost: Vec<String> = Vec::new();
+    let mut denied = [0usize; 4];
+    // no filter but `g` selects the link in `.`
+    for (value, place) in [
+        ("sub/klink", "empty"),
+        ("=sub/klink", "empty"),
+        ("klink", "."),
+    ] {
+        for (tool, letters) in SHORT_VALUES {
+            for letter in letters.chars() {
+                for (n, setting) in SETTINGS.into_iter().enumerate() {
+                    let line = |unknown: &str| {
+                        format!("cd proj && {tool} -{unknown}{letter}{value} {place}")
+                    };
+                    if w.verdict(&home, setting, &line("")) != 'D' {
+                        continue;
+                    }
+                    denied[n] += 1;
+                    for unknown in ["k", "kn", "n.", "5%", "'\u{e9}'"] {
+                        let got = w.verdict(&home, setting, &line(unknown));
+                        if got != 'D' {
+                            lost.push(format!("{setting:?} {got} {}", line(unknown)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{} lost\n{}", lost.len(), lost.join("\n"));
+    // every value in the three presets; under Full Access the files (`f` in
+    // six tools and `O`, with `=` and without) and the filter `g`
+    assert!(
+        denied[..3].iter().all(|&n| n >= 68) && denied[3] >= 15,
+        "{denied:?} denied without the unknown letter"
+    );
+
+    let many = "k".repeat(100);
+    w.expect(
+        &w.proj,
+        &[
+            // a value in a folder that isn't there yet, and one that names
+            // nothing
+            ("DDDD", "rg -.f../.aws/credentials foo"),
+            ("UUUA", "rg -.fnothing foo"),
+        ],
+    );
+    w.expect(
+        &home,
+        &[
+            ("DDDD", "cd proj && rg -.f../.aws/credentials foo"),
+            ("DDDD", &format!("cd proj && rg -{many}fsub/klink empty")),
+        ],
+    );
+}
+
 /// A filter that is sure to be one still narrows the links a cluster in
 /// doubt may follow.
 #[test]
@@ -719,6 +795,67 @@ fn a_long_line_loses_nothing() {
             }
         }
     }
+}
+
+/// The values after a followed `cd` are looked up in both folders. The one
+/// before the `cd` comes first, and the other never takes the write targets
+/// from the checks after it, nor reads what doesn't depend on the folder.
+#[test]
+fn a_long_line_of_values_in_two_folders() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
+    symlink(home.join(".ssh/id_rsa"), home.join("homelink")).unwrap();
+    let words =
+        |n: usize, value: &str| -> String { (0..n).map(|k| format!(" k={value}w{k}")).collect() };
+    let doubt = "cd proj && git --zz-unknown log";
+    let full = |line: &str| w.verdict(&home, Setting::Full, line);
+    // the first length at which the second look runs out: it depends on the
+    // length of the temp folder's path
+    let n = (100..1500)
+        .step_by(20)
+        .find(|&n| full(&format!("{doubt}; cat{} k=sub/klink", words(n, ""))) != 'D')
+        .expect("a length the second look can't read");
+    let (relative, absolute) = (words(n, ""), words(n, "/"));
+    for (want, line, what) in [
+        ('D', format!("{doubt}; cat{relative} k=homelink"), "before"),
+        (
+            '!',
+            format!("{doubt}; cat{relative}; echo x > sub/devlink"),
+            "write",
+        ),
+        ('U', format!("{doubt}; cat{absolute}"), "absolute"),
+        ('U', format!("cat{relative}; {doubt}; cat x"), "earlier"),
+    ] {
+        assert_eq!(full(&line), want, "{what}, {n} words");
+    }
+}
+
+/// A `key=value` a glob names is looked up in the folder the glob was
+/// expanded in, when both folders are only the last known ones.
+#[test]
+fn a_globbed_value_in_its_own_folder() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    let key = home.join(".ssh/id_rsa");
+    for (dir, name) in [(&home, "h"), (&w.proj, "p")] {
+        // `if=h1` names a link here, `if=h2` one that is in the other folder
+        std::fs::write(dir.join(format!("if={name}1")), "x").unwrap();
+        std::fs::write(dir.join(format!("if={name}2")), "x").unwrap();
+        symlink(&key, dir.join(format!("{name}1"))).unwrap();
+    }
+    symlink(&key, home.join("p2")).unwrap();
+    symlink(&key, w.proj.join("h2")).unwrap();
+    let doubt = "cd proj && git --zz-unknown log; cd -";
+    w.expect(
+        &home,
+        &[
+            ("DDDD", &format!("{doubt}; dd i*h1")),
+            ("DDDD", &format!("{doubt}; dd i*p1")),
+            ("UUUU", &format!("{doubt}; dd i*h2")),
+            ("UUUU", &format!("{doubt}; dd i*p2")),
+        ],
+    );
 }
 
 /// `git --zz x grep` may search the whole home folder, and that asks under
