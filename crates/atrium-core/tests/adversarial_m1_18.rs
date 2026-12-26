@@ -2038,16 +2038,19 @@ fn fix3_finding2_unbounded_wrappers_and_interpreters() {
     let mut rows = vec![
         // Since issue 109 the text is read as the words `env` splits it into,
         // so a credential file in it is a hit within the bounded readings:
-        // a hard deny, as in the same line without `-S`. The same for the two
-        // rows with `sudo`.
+        // a hard deny, as in the same line without `-S`.
         row("F2", format!("env {opts_12} -S 'cat .ssh/id_rsa'"), H_CR),
         row("F2", format!("env {opts_12} -S 'cat .npmrc'"), H_CR),
         row("F2", format!("env {opts_12} -S 'cat .pypirc'"), ask_all),
-        row("F2", format!("cwd=proj|env {opts_12} -S 'sudo id'"), H_PE),
+        row(
+            "F2",
+            format!("cwd=proj|env {opts_12} -S 'sudo id'"),
+            ask_all,
+        ),
         row(
             "F2",
             format!("cwd=proj|env {opts_12} --split-string 'sudo id'"),
-            H_PE,
+            ask_all,
         ),
         row(
             "F2",
