@@ -3952,10 +3952,9 @@ fn read_env_argv(
     if !any_env {
         return None;
     }
-    // Two readings tell one text that `env` may split or not apart, when it
-    // is written in the line itself. With more of them, or one in a text
-    // that another command runs, one may have to be split and the other not.
-    opaque |= cache.env_texts > texts && (cache.env_texts > 1 || depth > 0);
+    // Two readings do for one text in the line that `env` may split or not.
+    // With more of them, one may have to be split and the other not.
+    opaque |= cache.env_texts > texts.max(1);
     if unset && moved {
         // This reading has the variables of the wrappers empty too. With one
         // of an `env` empty and theirs not, other words are read, so none of
@@ -4484,9 +4483,9 @@ fn read_env_options(
             let words = split_env_text(text, std::mem::take(folders), m);
             let same = matches!(&words[..], [one] if one == text);
             // Split or not, a plain word is the same. (`-Sx`: `dev` tries
-            // the `x` too, with all that follows.)
-            let plain = text.is_empty()
-                || (same && (in_next || !(text.starts_with('-') || text.contains('='))));
+            // the `x` too, with all that follows. Not `-S-S 'a b'`: the
+            // second one splits the next word.)
+            let plain = text.is_empty() || (same && (in_next || !text.starts_with('-')));
             cache.env_texts += usize::from(!plain);
             if plain || matches!(env, EnvRead::Kept | EnvRead::Unset) {
                 emit!(w);

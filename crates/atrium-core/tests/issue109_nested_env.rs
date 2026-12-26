@@ -546,6 +546,7 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         ("env -S 'timeout ${T} kill 5 g${X}it push -f'", ASK),
         // (round 4: no word with a variable is taken for harmless)
         ("env -S 'flock ${L} make -j${J}'", ASK),
+        ("env -S 'flock ${L} make -C ${D}'", ASK),
         ("env -S '-u${A} -u${B} node --config=${X}'", ASK),
         // (`flock` knows `-v`)
         ("flock l -vcsudo", PRIV),
@@ -902,12 +903,19 @@ fn in_doubt_a_blocked_command_is_still_denied() {
     // many wrappers before the `env` are none of the words `dev` tries
     let nohup = "nohup ".repeat(21);
     let line = format!("{nohup}env -S '-u ${{A}} make ${{B}} bash -Sc -x \"sudo id\"'");
-    check_all([(line.as_str(), PRIV)]);
+    check_all([
+        (line.as_str(), PRIV),
+        // glued ones
+        (r#"env -S '-u ${A} make ${B} -S-S "sudo\\_id"'"#, PRIV),
+        (r#"env -S '-u ${A} make ${B} -S-iS-Sx sudo id'"#, PRIV),
+        // (a variable in the text may be the whole command)
+        ("env -S '-u ${A} make ${B} -S ${X}'", ASK),
+    ]);
 }
 
 /// Review round 5: a text that `env` may split or not is read both ways.
 /// Where one has to be split and another not, no reading has it right, so
-/// the line asks: two in one line, or one in what another command runs.
+/// the line asks, also when one of them is in what another command runs.
 #[test]
 fn in_doubt_more_than_one_text_asks() {
     let doubt = "-u ${A} make ${B}";
