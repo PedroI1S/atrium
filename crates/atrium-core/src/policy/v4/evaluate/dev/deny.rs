@@ -77,10 +77,10 @@ pub(super) struct Analysis {
     /// directory, read before they were dropped (M1-57 round 2, review
     /// round 1, finding 2).
     pub(super) units_change_dir: bool,
-    /// How the texts of `env -S` were read, and the next way to read them,
-    /// if the line needs one (issue 109).
+    /// How the texts of `env -S` were read, and whether an unknown variable
+    /// in one may change a command (issue 109).
     pub(super) env: EnvRead,
-    pub(super) env_next: Option<EnvRead>,
+    pub(super) env_vars: bool,
 }
 
 /// The call facts `dev`'s checks read from its `PolicyInput`.
@@ -1042,8 +1042,8 @@ pub(super) fn lex_line_as(
         a.overflow = true;
         return a;
     }
-    let (l, env_next) = shell::lex_as(line, env, m);
-    a.env_next = env_next;
+    let (l, env_vars) = shell::lex_as(line, env, m);
+    a.env_vars = env_vars;
     if let Some((home, s)) = unknown
         && !l.unbounded_unknown_words.is_empty()
     {
@@ -1117,7 +1117,7 @@ pub(super) fn read_again(
         units: a.units,
         start: a.start,
         env: a.env,
-        env_next: a.env_next,
+        env_vars: a.env_vars,
         ..Analysis::default()
     };
     a.fixed_cwd = matches!(r, Reading::Commands | Reading::Words);
@@ -4906,8 +4906,13 @@ impl<'a> Ctx<'a> {
                 hits.push("recursive-delete-outside-cwd", m);
             }
             // pipe-to-shell
-            if DOWNLOADERS.contains(&&*b) && u.pipe != 0 {
-                // in any reading of its wrappers (M1-18, K1)
+            // (either side in any reading of its wrappers: M1-18, K1)
+            if u.pipe != 0
+                && u.readings().any(|e| {
+                    e.first()
+                        .is_some_and(|w| DOWNLOADERS.contains(&&*base(w, m)))
+                })
+            {
                 if spent(m, a.units.len()) {
                     return hits.ids;
                 }

@@ -2414,36 +2414,35 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         let before = i109_argvs(line, EnvRead::AsBefore);
         assert!(before[0].iter().any(|w| w.contains('S')), "{line}");
     }
-    // In doubt every word stays as it is, behind a `-Z` or an option like it;
-    // a text that `env` might split is split in a reading of its own. (No
-    // build knows `-Z`.)
-    for (line, words, split) in [
-        (
-            r#"env -Z x -S '"a b" -rf' -r"#,
-            r#"env -Z x -S "a b" -rf -r"#,
-            Some("env -Z x a b -rf -r"),
-        ),
+    // In doubt every word stays as it is, behind a `-Z` or an option like it,
+    // but for a text that `env` would split into other words. (No build knows
+    // `-Z`.)
+    for (line, words) in [
+        (r#"env -Z x -S '"a b" -rf' -r"#, "env -Z x a b -rf -r"),
         (
             r#"env -Zi --c d --v -cS'x "a b"' y"#,
-            r#"env -Zi --c d --v -cSx "a b" y"#,
-            Some("env -Zi --c d --v x a b y"),
+            "env -Zi --c d --v x a b y",
         ),
-        ("env -Zu x -Sy", "env -Z -Zu x -Sy", None),
-        ("env --foo x -Sy", "env -Z --foo x -Sy", None),
-        // (a plain word is the same in both)
+        ("env -Zu x -Sy", "env -Z -Zu x -Sy"),
+        ("env --foo x -Sy", "env -Z --foo x -Sy"),
         (
             "env -Z -S x -S -r y -Sc --s=d z -S",
             "env -Z -S x -S -r y -Sc --s=d z -S",
-            None,
         ),
     ] {
-        let mut m = budget();
-        let next = shell::lex_as(line, EnvRead::Kept, &mut m).1;
-        assert_eq!(next, split.map(|_| EnvRead::KeptSplit), "{line}");
         let argv = i109_argvs(line, EnvRead::Kept);
         assert_eq!(argv[0].join(" "), words, "{line}");
-        let argv = i109_argvs(line, EnvRead::KeptSplit);
-        assert_eq!(argv[0].join(" "), split.unwrap_or(words), "{line}");
+    }
+    // The other reading runs whenever a text has an unknown variable.
+    for (line, vars) in [
+        ("env -S 'a \"b\"'", false),
+        ("env -S 'a $X'", false),
+        ("env -S 'a ${X}'", true),
+        ("env -Z -S 'a ${X}'", true),
+        ("sh -c 'env -S \"\\${X}\"'", true),
+    ] {
+        let (_, more) = shell::lex_as(line, EnvRead::Kept, &mut budget());
+        assert_eq!(more, vars, "{line}");
     }
     // Without the unknown variables, up to the command's name. At the second
     // word that may be there or not, every word left is kept, behind a `-Z`.
@@ -2481,6 +2480,9 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
         }),
         ("glued, long", |n| format!("env {}x", "--s=".repeat(n))),
         ("glued, doubted", |n| format!("env -Z {}x", "-uS".repeat(n))),
+        ("a pipe", |n| {
+            format!("env -S '-u ${{A}} x'{}", " | env -S '-u ${B} y'".repeat(n))
+        }),
         ("glued, ended, doubted", |n| {
             format!("env -S '-- ${{A}} ${{B}} {}x'", "-S".repeat(n))
         }),
@@ -2512,12 +2514,7 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
 #[test]
 fn i109_the_cost_grows_with_the_line() {
     for (name, line) in i109_shapes() {
-        for env in [
-            EnvRead::Kept,
-            EnvRead::KeptSplit,
-            EnvRead::Unset,
-            EnvRead::UnsetSplit,
-        ] {
+        for env in [EnvRead::Kept, EnvRead::Unset] {
             let cost = |n: usize| {
                 let line = line(n);
                 i48_cost(|m| {

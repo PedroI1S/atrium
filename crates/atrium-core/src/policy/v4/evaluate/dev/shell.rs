@@ -101,6 +101,9 @@ pub(super) struct Unit {
     /// own path words (`words::walk`) and targets (`deny`'s
     /// `tilde_readings`) consult it.
     pub(super) tilde: TildeMarks,
+    /// An unknown variable in an `env -S` text may make other words the
+    /// command (issue 109). On one unit only for each command.
+    pub(super) moved: bool,
 }
 
 impl Unit {
@@ -658,17 +661,6 @@ pub(super) enum EnvRead {
     Kept,
     /// The same, with those variables unset up to the command's name.
     Unset,
-    /// These two again, for a line where a `-S` may be `env`'s or another
-    /// command's option (`read_env_argv`, in doubt): above it stays a word
-    /// like any other, here its text is split.
-    KeptSplit,
-    UnsetSplit,
-}
-
-impl EnvRead {
-    fn unset(self) -> bool {
-        matches!(self, Self::Unset | Self::UnsetSplit)
-    }
 }
 
 /// The texts lexed so far, and how `env -S` is read in them.
@@ -679,15 +671,13 @@ pub(super) struct LexCache {
     /// The next command's first `env -S` text finds `HOME` and `PWD` as they
     /// were before the line (`folders_are_known`).
     folders: bool,
-    /// How many words with an unknown variable were read at or before a
-    /// command's name, or in doubt: with one, the `Unset` reading may differ
-    /// from the `Kept` one.
-    env_vars: usize,
-    /// How many `env` were read in doubt (`read_env_argv`).
-    env_doubts: usize,
-    /// How many texts were read that `env` may split or not: with one, the
-    /// two readings `EnvRead` has for it differ.
-    env_texts: usize,
+    /// Whether an unknown variable was read in an `env -S` text, so that the
+    /// `Unset` reading may differ from the `Kept` one. For the whole line, and
+    /// never cleared: once is enough, so a text that comes from `texts` the
+    /// second time needn't set it again. The same goes for the next one.
+    env_vars: bool,
+    /// Whether an `env` has an option that no build knows (`read_env_argv`).
+    env_unknown: bool,
 }
 
 fn refresh_ids(l: &mut Lexed, m: &mut ComputeBudget) {
@@ -722,21 +712,32 @@ pub(super) fn lex(line: &str, m: &mut ComputeBudget) -> Lexed {
     lex_as(line, EnvRead::AsBefore, m).0
 }
 
-/// [`lex`] with `env -S` read as `env` says, and the next reading the line
-/// needs after this one, if any (the first is `EnvRead::Kept`).
-pub(super) fn lex_as(line: &str, env: EnvRead, m: &mut ComputeBudget) -> (Lexed, Option<EnvRead>) {
+/// [`lex`] with `env -S` read as `env` says, and whether an unknown variable
+/// is in one of its texts (`LexCache::env_vars`). What can only be told of
+/// the whole line is noted here:
+/// - an option that no build of `env` knows, and a variable anywhere in the
+///   line, also in a word that wasn't read as a text;
+/// - two commands with a variable that may move the command (`Unit::moved`),
+///   in a pipe or one inside another: each reading has both variables set or
+///   both empty, and what runs may need one of each.
+pub(super) fn lex_as(line: &str, env: EnvRead, m: &mut ComputeBudget) -> (Lexed, bool) {
     let mut cache = LexCache {
         env,
         ..LexCache::default()
     };
-    let l = lex_depth_uncached(line, 0, false, &mut cache, m);
-    let next = match env {
-        EnvRead::Kept if cache.env_texts > 0 => Some(EnvRead::KeptSplit),
-        EnvRead::Kept | EnvRead::KeptSplit if cache.env_vars > 0 => Some(EnvRead::Unset),
-        EnvRead::Unset if cache.env_texts > 0 => Some(EnvRead::UnsetSplit),
-        _ => None,
-    };
-    (l, next)
+    let mut l = lex_depth_uncached(line, 0, false, &mut cache, m);
+    if env == EnvRead::AsBefore || spent(m, line.len() + l.units.len()) {
+        return (l, false);
+    }
+    let unknown = env == EnvRead::Kept && cache.env_unknown;
+    let moved = l.units.iter().filter(|u| u.moved);
+    if (unknown && (cache.env_vars || line.contains("${")))
+        || (moved.clone().count() > 1 && moved.clone().any(|u| u.pipe != 0 || u.level > 0))
+    {
+        let left_out = &mut l.unbounded_unknown_words;
+        note_left_out(left_out, vec!["env".into(), "${}".into()], false, m);
+    }
+    (l, cache.env_vars)
 }
 
 fn lex_depth_cached(
@@ -1668,12 +1669,12 @@ fn lex_depth_uncached(
         // the words `env -S` splits take the place of its text (issue 109):
         // what the exact model and the marks say is about other words
         let left_out = &mut out.unbounded_unknown_words;
-        let argv = match read_env_argv(&argv, depth, cache, piped, left_out, m) {
-            Some(words) => {
+        let (argv, moved) = match read_env_argv(&argv, depth, cache, piped, left_out, m) {
+            Some(read) => {
                 (start, tilde) = (None, vec![]);
-                words
+                read
             }
-            None => argv,
+            None => (argv, false),
         };
         // this text's own place for the unit; the caller nests it in the
         // origin of the shell unit whose `-c` script the text is
@@ -1839,6 +1840,7 @@ fn lex_depth_uncached(
             alt: other_readings.iter().map(|r| own_vec(r, m)).collect(),
             origin,
             tilde,
+            moved,
         };
         let mut readings: Vec<Unit> = vec![];
         for e in other_readings {
@@ -1858,6 +1860,7 @@ fn lex_depth_uncached(
                 close_join: None,
                 alt: vec![],
                 origin: None,
+                moved: false,
                 ..unit.clone()
             });
         }
@@ -3825,7 +3828,7 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
         argv[at + 1..].iter().any(|w| {
             w.starts_with("--s")
                 || w == "--"
-                || (w.starts_with('-') && !w.starts_with("--") && w.contains('S'))
+                || (w.starts_with('-') && w.contains('S'))
                 || (w.contains('=') && !w.starts_with("--") && !is_assignment_word(w))
         })
     })
@@ -3839,8 +3842,9 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 /// `env` reads its words again after each `-S`, so its options are followed
 /// here word by word, the ones a text gives put in front of the rest:
 /// - options, also in clusters and shortened; `-L` and `-U` (FreeBSD) take a
-///   value. One no build knows may take the next word: from there on every
-///   word is kept, and each `-S` split wherever it stands (`doubt`);
+///   value. `--iSx` is `-iSx` on macOS, as measured, and an error in GNU's.
+///   One no build knows may take the next word: from there on every word is
+///   kept, and each `-S` split wherever it stands (`doubt`);
 /// - then a `-`, and every word with a `=`, whatever is before it (GNU and
 ///   macOS), also after `--`: the first of these ends the options, so
 ///   `--split-string=x` behind it is an assignment (`dev`'s own reading
@@ -3868,18 +3872,21 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///
 /// **In doubt** every word left may be `env`'s, the command or one of the
 /// command's words, so a mistake here must never let a line through:
-/// - the `Kept` reading makes the line ask as soon as there is a variable,
-///   in whatever word, before the doubt or behind it. It reads on only to
-///   find a hard deny. The `Unset` reading, which ordinary lines get to
-///   (`-u ${NAME} make ${X} install ${Y}`), asks for a word with a variable
-///   unless it is a whole `${X}` ([`asks_in_doubt`]);
-/// - an option that no build knows (`-Z`), without any variable, doesn't
-///   ask by itself: no `env` runs such a line, and `dev` lets it through
-///   (D-P003). There only the hard denies stop a blocked command;
-/// - in both, every word stays exactly as it is, for the rules to look at.
-///   What `env` might split is split in a reading of its own
-///   (`EnvRead::KeptSplit`, `UnsetSplit`), so that neither hides the other
-///   and the words don't grow in number.
+/// - the `Kept` reading makes the line ask, whatever follows, and reads on
+///   only to find a hard deny: it splits every `-S`, and leaves the other
+///   words exactly as they are;
+/// - but for an option that no build knows (`-Z`): no `env` gets to the
+///   command behind it, and `dev` lets the line through (D-P003). That is
+///   noted for the line, which asks if it has a variable ([`lex_as`]). A
+///   word that one build takes and another doesn't (`- -uA=1`) is no such
+///   option;
+/// - the `Unset` reading, which ordinary lines get to (`-u ${NAME} make ${X}
+///   install ${Y}`), leaves every word as it is. It asks for a word with a
+///   variable unless it is a whole `${X}` ([`asks_in_doubt`]), and for a
+///   text that `env` would split into other words.
+///
+/// The second value: whether a variable may make other words the command
+/// (`Unit::moved`).
 fn read_env_argv(
     argv: &[String],
     depth: u8,
@@ -3887,13 +3894,12 @@ fn read_env_argv(
     piped: bool,
     left_out: &mut Vec<UnboundedUnknown>,
     m: &mut ComputeBudget,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     if cache.env == EnvRead::AsBefore {
         return None;
     }
     let mut folders = std::mem::take(&mut cache.folders);
-    let unset = cache.env.unset();
-    let (texts, vars, doubts) = (cache.env_texts, cache.env_vars, cache.env_doubts);
+    let unset = cache.env == EnvRead::Unset;
     if !argv
         .iter()
         .any(|w| has_command_substitution(w, m) || base(w, m) == "env")
@@ -3959,11 +3965,6 @@ fn read_env_argv(
     if !any_env {
         return None;
     }
-    // Two readings do for one text in the line that `env` may split or not.
-    // With more of them, one may have to be split and the other not.
-    opaque |= cache.env_texts > texts.max(1);
-    // In doubt, with a variable in this command, before the doubt or behind.
-    opaque |= !unset && cache.env_doubts > doubts && cache.env_vars > vars;
     if unset && moved {
         // This reading has the variables of the wrappers empty too. With one
         // of an `env` empty and theirs not, other words are read, so none of
@@ -3985,9 +3986,8 @@ fn read_env_argv(
         if opaque {
             note_left_out(left_out, vec!["env".into(), "${}".into()], piped, m);
         }
-        return Some(words);
+        return Some((words, moved));
     };
-    cache.env_vars += 1;
     if spent_alloc(m, strings_bytes(&out)) {
         return None;
     }
@@ -4011,9 +4011,12 @@ fn read_env_argv(
     // One that may be there or not, or be an option that takes the next
     // word, puts the rest in doubt. (Not one with something before it:
     // `5${T}` is always one word.)
-    let first = filled()
+    let mut movable = filled()
         .filter(|&k| out[k].starts_with(VAR) || (is_option(&out[k]) && !out[k].contains('=')))
-        .find(|&k| !stops_without_its_number(&out, &numbers, k));
+        .peekable();
+    // (also a number: `nice -n ${N} sh` runs `sh` only when it is there)
+    moved |= movable.peek().is_some();
+    let first = movable.find(|&k| !stops_without_its_number(&out, &numbers, k));
     if let Some(first) = first {
         let later = &out[first + 1..];
         // (these take a command in an option; of the others only `env` does,
@@ -4048,7 +4051,7 @@ fn read_env_argv(
         note_left_out(left_out, vec!["env".into(), "${}".into()], piped, m);
     }
     if !unset {
-        return Some(words);
+        return Some((words, moved));
     }
     // without the variables: those that are whole words of the wrappers' are
     // gone, and the command's name is what is left of it
@@ -4064,7 +4067,7 @@ fn read_env_argv(
             kept.push(show_vars(w, true, m));
         }
     }
-    Some(kept)
+    Some((kept, moved))
 }
 
 /// Where in the words of [`read_env_argv`] a wrapper's number stands, and
@@ -4300,6 +4303,18 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
     (at, unknown)
 }
 
+/// Where in a cluster of `env`'s options (`-iSx`) the first letter that takes
+/// a value stands, or a variable; the end if there is none.
+fn value_letter(w: &str) -> usize {
+    w.find(|c| "SuCPaLU".contains(c) || VARS.contains(&c))
+        .unwrap_or(w.len())
+}
+
+/// Whether a build knows every flag before that letter.
+fn flags_are_known(w: &str) -> bool {
+    !w[1..value_letter(w)].contains(|c| !"i0v".contains(c))
+}
+
 /// The options and assignments of an `env`, for [`read_env_argv`]: takes
 /// them off `todo` (its next word last), and leaves the command there. What
 /// `dev` needs of them goes to `out` as it reads them: the options but its
@@ -4317,7 +4332,7 @@ fn read_env_options(
     cache: &mut LexCache,
     m: &mut ComputeBudget,
 ) -> bool {
-    let unset = env.unset();
+    let unset = env == EnvRead::Unset;
     let mut opaque = false;
     let mut ended = false;
     let mut assigned = false;
@@ -4336,15 +4351,24 @@ fn read_env_options(
         }};
     }
     // every word from here on may be the command: `dev` tries each word
-    // behind an unknown option
+    // behind an unknown option (`-Z`)
     macro_rules! doubt {
         () => {
-            doubt!("-Z".to_string())
-        };
-        ($unknown:expr) => {
             if !std::mem::replace(&mut doubt, true) {
-                cache.env_doubts += 1;
-                emit!($unknown);
+                opaque |= !unset;
+                emit!("-Z".to_string());
+            }
+        };
+    }
+    // the same for an option that no build knows (not behind a lone `-`,
+    // where it is the command for GNU's)
+    macro_rules! unknown {
+        ($word:expr) => {
+            if dashed {
+                doubt!();
+            } else if !std::mem::replace(&mut doubt, true) {
+                cache.env_unknown = true;
+                emit!($word);
             }
         };
     }
@@ -4375,7 +4399,6 @@ fn read_env_options(
                 if !v.contains(VARS) {
                     break Some(v);
                 }
-                cache.env_vars += 1;
                 opaque |= v.contains(VAR_AGAIN);
                 if vanishes(&v) {
                     moves!();
@@ -4398,6 +4421,7 @@ fn read_env_options(
     macro_rules! put {
         ($words:expr) => {
             for w in $words.into_iter().rev() {
+                cache.env_vars |= w.contains(VARS);
                 if push_grown(todo, w, m) {
                     return opaque;
                 }
@@ -4420,11 +4444,10 @@ fn read_env_options(
             let (at, unknown) = glued_splits(&w, doubt);
             w.drain(..at);
             if unknown {
-                doubt!();
+                unknown!("-Z".to_string());
             }
         }
         if w.contains(VARS) {
-            cache.env_vars += 1;
             // where the variable stands, and what is surely before it
             let before = w.split(VARS).next().unwrap_or("");
             let option = !ended && before.starts_with('-');
@@ -4490,15 +4513,14 @@ fn read_env_options(
                 true => w_of(todo),
                 false => &w[at..],
             };
-            // (a variable in it is split again: the reading that splits asks)
             let words = split_env_text(text, std::mem::take(folders), m);
             let same = matches!(&words[..], [one] if one == text);
             // Split or not, a plain word is the same. (`-Sx`: `dev` tries
             // the `x` too, with all that follows. Not `-S-S 'a b'`: the
             // second one splits the next word.)
             let plain = text.is_empty() || (same && (in_next || !text.starts_with('-')));
-            cache.env_texts += usize::from(!plain);
-            if plain || matches!(env, EnvRead::Kept | EnvRead::Unset) {
+            opaque |= unset && !plain;
+            if plain || unset {
                 emit!(w);
                 continue;
             }
@@ -4513,14 +4535,14 @@ fn read_env_options(
             dashed = true;
             continue;
         }
-        if dashed && !ended && w.contains('=') {
-            if w.starts_with("--") {
-                ended = true;
-            } else if w.starts_with('-') {
+        // an assignment for GNU's, an option on macOS
+        if dashed && !ended && w.starts_with('-') && w.contains('=') {
+            if !w.starts_with("--") || flags_are_known(&w[1..]) {
                 doubt!();
                 todo.push(w);
                 continue;
             }
+            ended = true;
         }
         if !ended && w == "--" {
             ended = true;
@@ -4554,26 +4576,28 @@ fn read_env_options(
                     emit!(full.unwrap_or_default());
                 }
                 (n, None) if !n.is_empty() => {}
+                // `--iSx`: macOS reads the second `-` as one more flag
+                _ if flags_are_known(&w[1..]) => {
+                    w.remove(0);
+                    todo.push(w);
+                }
                 // no build knows it: read again, in doubt
                 _ => {
-                    doubt!();
+                    unknown!("-Z".to_string());
                     todo.push(w);
                 }
             }
             continue;
         }
         if !ended && is_option(&w) {
-            // the first letter that takes a value, or a variable
-            let at = w
-                .find(|c| "SuCPaLU".contains(c) || VARS.contains(&c))
-                .unwrap_or(w.len());
-            if w[1..at].contains(|c| !"i0v".contains(c)) {
-                if at == w.len() {
+            let at = value_letter(&w);
+            if !flags_are_known(&w) {
+                if at == w.len() && !dashed {
                     // (`dev` doesn't know it either, so no other `-Z` takes
                     // one of the places `dev` has for words)
-                    doubt!(w);
+                    unknown!(w);
                 } else {
-                    doubt!();
+                    unknown!("-Z".to_string());
                     todo.push(w);
                 }
                 continue;
@@ -6494,7 +6518,7 @@ fn find_exec_units(
             let left_out = &mut out.unbounded_unknown_words;
             let split = read_env_argv(&argv, level, cache, false, left_out, m);
             let as_written = split.is_none();
-            let argv = split.unwrap_or(argv);
+            let (argv, moved) = split.unwrap_or((argv, false));
             // the command's words' marks, by index in its argv (each mark
             // read once per command; the copy charged first)
             let mut tilde: TildeMarks = vec![];
@@ -6536,7 +6560,7 @@ fn find_exec_units(
                 &mut out.unbounded_unknown_words,
                 m,
             );
-            for e in &effs {
+            for (k, e) in effs.iter().enumerate() {
                 if spent(m, 1)
                     || spent_alloc(
                         m,
@@ -6574,6 +6598,7 @@ fn find_exec_units(
                     alt: vec![],
                     origin: None,
                     tilde: tilde.clone(),
+                    moved: moved && k == 0,
                 };
                 let nested = level < MAX_DEPTH && e.first().is_some_and(|f| base(f, m) == "find");
                 let inner = if nested { unit.eff_marks(e, m) } else { vec![] };
