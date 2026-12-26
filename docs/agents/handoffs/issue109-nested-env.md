@@ -71,7 +71,7 @@ With the proposed `ended = true`, `env - -S '-S "rm -rf /"'` became Allow under 
 
 **Weaker than round 0, but not than `dev`:** `env -S 'A=1 -S"rm -rf /"'` and `env A=1 -S 's${X}udo id'` are Allow under Full Access again. No build reads `-S` after an assignment; `env` looks for a program of that name and fails.
 
-**Still open:** four rows of `fix3_finding2_unbounded_wrappers_and_interpreters` in `tests/adversarial_m1_18.rs` now get a Deny instead of an Ask. I didn't touch that file. They change once #123 is in this branch.
+**Another older test changed:** two rows of `fix3_finding2_unbounded_wrappers_and_interpreters` in `tests/adversarial_m1_18.rs` (`cat .ssh/id_rsa` and `cat .npmrc` in a `-S` text behind 13 unknown options) now expect the credential-read Deny in all four settings, not an Ask. The same line without `-S` was measured for `.ssh/id_rsa` and is denied too.
 
 ## How a text is read
 Sources: GNU coreutils `src/env.c` (`parse_split_string`, `build_argv`, `main`), and FreeBSD's `usr.bin/env/envopts.c` with Apple's copy in `shell_cmds/env`. "Run" means that I also ran it on this Mac with `printf` or `echo`. No GNU `env` is installed here, so GNU's side is read from source only.

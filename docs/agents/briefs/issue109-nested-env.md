@@ -11,6 +11,7 @@ A line that `env` runs as a blocked command gets the same hard deny as the comma
 - `crates/atrium-core/src/policy/v4/evaluate/dev/deny.rs`, except `GREP_BOOL_L`, `GREP_VAL_L` and `grep_recursive` (#28 owns them)
 - `crates/atrium-core/src/policy/v4/lex/best_effort.rs`, `crates/atrium-core/src/policy/v4/lex/tests.rs`
 - `crates/atrium-core/tests/issue109_nested_env.rs` (new)
+- `crates/atrium-core/tests/adversarial_m1_18.rs`, only `fix3_finding2_unbounded_wrappers_and_interpreters` (since #123 is on `dev`)
 - `docs/agents/handoffs/issue109-nested-env.md`
 
 ## What must hold
