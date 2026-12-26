@@ -548,10 +548,6 @@ impl InDoubt<'_> {
         let most = self.eighth;
         let mut words = SearchWords::new(most, self.caps.fresh());
         let on = (self.protected, self.resolver);
-        // what cutting the values out of their words may cost
-        let units = most.0.min(self.left.remaining_units());
-        let alloc = most.1.min(self.left.remaining_alloc_bytes());
-        let mut cuts = ComputeBudget::new(units, alloc);
         for s in searches {
             // a word with any other role is checked by `check_search_word`,
             // which doesn't reach the values behind an unknown letter
@@ -567,7 +563,7 @@ impl InDoubt<'_> {
                 let mut word = &s.unit.argv[i];
                 let tail;
                 if from > 0 {
-                    match tail_word(word, from, &mut cuts) {
+                    match tail_word(word, from, &mut self.left) {
                         Ok(Some(cut)) => tail = cut,
                         Ok(None) => continue,
                         Err(e) => {
@@ -589,8 +585,6 @@ impl InDoubt<'_> {
                 self.spend_alloc(alloc);
             }
         }
-        self.spend(units - cuts.remaining_units());
-        self.spend_alloc(alloc - cuts.remaining_alloc_bytes());
         self.exhausted = self.exhausted.or(words.exhausted.map(|(_, reason)| reason));
         self.keep(words.outcomes);
     }
