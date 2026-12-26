@@ -487,17 +487,12 @@ fn a_value_attached_behind_an_unknown_letter() {
     let many = "k".repeat(100);
     w.expect(
         &w.proj,
-        &[
-            // a value in a folder that isn't there yet, and one that names
-            // nothing
-            ("DDDD", "rg -.f../.aws/credentials foo"),
-            ("UUUA", "rg -.fnothing foo"),
-        ],
+        &[("DDDD", "cd .. && rg -.f.aws/credentials foo proj/empty")],
     );
     w.expect(
         &home,
         &[
-            ("DDDD", "cd proj && rg -.f../.aws/credentials foo"),
+            ("UUUU", "cd proj && rg -.fnothing foo empty"),
             ("DDDD", &format!("cd proj && rg -{many}fsub/klink empty")),
         ],
     );

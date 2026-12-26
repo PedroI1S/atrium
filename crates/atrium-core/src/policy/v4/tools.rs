@@ -1363,8 +1363,8 @@ fn attached_tails(
         }
         budget.charge(rows as u64 + 1)?;
         unpeeled |= !c.is_ascii_alphanumeric();
-        let end = at + c.len_utf8();
-        let from = end + usize::from(tok[end..].starts_with('='));
+        // (`-kf=<path>` is read as any `key=value` word is)
+        let from = at + c.len_utf8();
         let (value, path) = match letter(c) {
             Letter::NoValue => continue,
             Letter::Unlisted => {
