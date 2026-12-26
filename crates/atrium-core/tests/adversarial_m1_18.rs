@@ -874,6 +874,42 @@ fn eval_subject(r: &SubjectRow, rules: &[Rule], preset: Preset) -> PolicyVerdict
     env.eval_check(&r.check, rules, preset)
 }
 
+/// The bytes a check may spend before its Deny rules are read past its
+/// budget: `limits::COMPUTE_BUDGET_ALLOC_BYTES` less the eighth kept for them.
+const CHECK_BYTES: usize = 7 * 1024 * 1024;
+
+/// How much of its budget a check spends, in bytes and to within 32 KiB: work
+/// that is counted, so a busy machine changes nothing. `None` over 6 MiB.
+///
+/// The rules are read last. Reading a Deny rule costs the length of its id,
+/// so a first rule with an id of `w` bytes leaves the second one, which denies
+/// everything, unread unless the check left `w` bytes. (Under 1 MiB the part
+/// kept for Deny rules would pay for it.)
+fn bytes_spent(kind: ToolKind, check: impl Fn(&[Rule]) -> PolicyVerdict) -> Option<usize> {
+    let deny = |matcher, id: &str| rule(RuleScope::Global, kind, matcher, RuleDecision::Deny, id);
+    let leaves = |w: usize| {
+        let rules = [
+            deny(exact(&["no-such-command"]), &"w".repeat(w)),
+            deny(RuleMatcher::Any, "read"),
+        ];
+        matches!(check(&rules), PolicyVerdict::Deny { rule: Some(id), .. } if id.0 == "read")
+    };
+    let (mut left, mut over) = (1024 * 1024, CHECK_BYTES);
+    assert!(!leaves(over), "a rule's id is no longer counted");
+    if !leaves(left) {
+        return None;
+    }
+    while over - left > 32 * 1024 {
+        let w = left.midpoint(over);
+        if leaves(w) {
+            left = w;
+        } else {
+            over = w;
+        }
+    }
+    Some(CHECK_BYTES - left)
+}
+
 fn run_subjects(item_prefix: &str) {
     let mut failures = vec![];
     for r in subject_rows()
@@ -1748,7 +1784,6 @@ fn fix2_nested_env_split_string_is_linear() {
         let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
         cmd = format!("env -Z X -S \"{escaped}\"");
     }
-    let start = std::time::Instant::now();
     for (_, rules, preset) in engine_settings(ToolKind::Execute) {
         let v = eval_line(&cmd, &rules, preset);
         assert!(
@@ -1756,10 +1791,14 @@ fn fix2_nested_env_split_string_is_linear() {
             "unexpected verdict {v:?} on nested harmless env -S"
         );
     }
-    let elapsed = start.elapsed();
+    // Reading each level again for every reading of the one around it costs
+    // many times the budget.
+    let spent = bytes_spent(ToolKind::Execute, |rules| {
+        eval_line(&cmd, rules, Preset::Home)
+    });
     assert!(
-        elapsed.as_millis() < 200,
-        "nested env -S took too long: {elapsed:?}"
+        spent.is_some_and(|s| s < CHECK_BYTES / 2),
+        "nested env -S spent too much of its budget: {spent:?} bytes (None: over 6 MiB)"
     );
 }
 
@@ -2075,25 +2114,36 @@ fn fix3_finding2_unbounded_wrappers_and_interpreters() {
     run_rows(&rows);
 }
 
-/// Finding 3, fix round 3: variant cap fails closed and finishes well under 50 ms.
+/// A worst-case glob asks in every setting, and costs less than half of the
+/// check's budget. The verdict alone doesn't show the cost: a glob that spends
+/// the whole budget asks too.
+fn worst_case_glob_is_cheap(glob: &str) {
+    let new_row = || {
+        subject(
+            "F3",
+            ToolKind::Search,
+            &["~/proj"],
+            Some(glob),
+            true,
+            ["Ask", "Ask", "Ask"],
+        )
+    };
+    run_subject_list(vec![new_row()]);
+    let row = new_row();
+    let spent = bytes_spent(ToolKind::Search, |rules| {
+        eval_subject(&row, rules, Preset::Home)
+    });
+    assert!(
+        spent.is_some_and(|s| s < CHECK_BYTES / 2),
+        "worst-case glob spent too much of its budget: {spent:?} bytes (None: over 6 MiB)"
+    );
+}
+
+/// Finding 3, fix round 3: the variant cap fails closed and keeps the work
+/// small.
 #[test]
 fn fix3_finding3_glob_variant_cap_performance() {
-    use ToolKind::Search;
-    let row = subject(
-        "F3",
-        Search,
-        &["~/proj"],
-        Some("{1..64}{a,b,c,d}/[a-z]/$VAR/**/../**/../**/../**/../*.rs"),
-        true,
-        ["Ask", "Ask", "Ask"],
-    );
-    let start = std::time::Instant::now();
-    run_subject_list(vec![row]);
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed.as_millis() < 150,
-        "worst-case glob took too long (>50 ms per evaluate across 3 evaluations): {elapsed:?}"
-    );
+    worst_case_glob_is_cheap("{1..64}{a,b,c,d}/[a-z]/$VAR/**/../**/../**/../**/../*.rs");
 }
 
 /// Finding 4, fix round 3: `git log -L` forms and `[,-0]` glob class.
@@ -2423,41 +2473,26 @@ fn fix4_finding2_env_split_string_separate_arg() {
 
 /// Finding 3, fix round 4: total normalized variant cap across all
 /// candidates in `escape_from_cands`/`check_escape_variant` plus cached
-/// `a.glob_search` in `ask_search_glob_hit` stays well under 50 ms.
+/// `a.glob_search` in `ask_search_glob_hit` keep the work small.
 #[test]
 fn fix4_finding3_glob_escape_total_variant_cap_performance() {
-    use ToolKind::Search;
-    let row = subject(
-        "F3",
-        Search,
-        &["~/proj"],
-        Some(concat!(
-            "{1..64}{a,b,c,d}/x1*/",
-            "..",
-            "/x2*/",
-            "..",
-            "/x3*/",
-            "..",
-            "/x4*/",
-            "..",
-            "/x5*/",
-            "..",
-            "/x6*/",
-            "..",
-            "/x7*/",
-            "..",
-            "/*.rs"
-        )),
-        true,
-        ["Ask", "Ask", "Ask"],
-    );
-    let start = std::time::Instant::now();
-    run_subject_list(vec![row]);
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed.as_millis() < 150,
-        "worst-case glob took too long (>50 ms per evaluate across 3 evaluations): {elapsed:?}"
-    );
+    worst_case_glob_is_cheap(concat!(
+        "{1..64}{a,b,c,d}/x1*/",
+        "..",
+        "/x2*/",
+        "..",
+        "/x3*/",
+        "..",
+        "/x4*/",
+        "..",
+        "/x5*/",
+        "..",
+        "/x6*/",
+        "..",
+        "/x7*/",
+        "..",
+        "/*.rs"
+    ));
 }
 
 /// Fix round 4 ordinary lines: keep `dev`'s verdicts.

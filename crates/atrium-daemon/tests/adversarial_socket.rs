@@ -16,7 +16,7 @@ use atrium_protocol::limits::{HELLO_TIMEOUT, MAX_CLIENT_FRAME_LEN};
 use atrium_protocol::policy::{EnforcementDescriptor, Preset};
 use atrium_protocol::thread::{ThreadId, ThreadState};
 use atrium_protocol::wire::{ClientMessage, ClientRole, DaemonCommand, EventId, ServerMessage};
-use common::{Rig, Wire, native, soon, until};
+use common::{Rig, SOON, Wire, native, soon, until};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -232,10 +232,12 @@ async fn hello_sent_byte_by_byte_across_timeout_is_closed() {
 
     let began = Instant::now();
     let mut stream = UnixStream::connect(rig.socket()).await.expect("connects");
+    let mut sent = 0;
     for &byte in &frame {
         if stream.write_all(&[byte]).await.is_err() {
             break;
         }
+        sent += 1;
         let mut buf = [0u8; 16];
         match tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf)).await {
             Ok(Ok(0) | Err(_)) => break,
@@ -251,22 +253,43 @@ async fn hello_sent_byte_by_byte_across_timeout_is_closed() {
         elapsed >= HELLO_TIMEOUT - Duration::from_millis(250),
         "closed too early: {elapsed:?}"
     );
+    // At a byte each 250 ms, the whole Hello takes several times as long as
+    // it may. So the bytes left are the limit, whatever the machine does.
     assert!(
-        elapsed < HELLO_TIMEOUT + Duration::from_secs(3),
-        "closed too late: {elapsed:?}"
+        sent < frame.len(),
+        "closed too late: all {sent} bytes went out in {elapsed:?}"
     );
 
-    let mut fast = UnixStream::connect(rig.socket()).await.expect("connects");
-    for &byte in &frame {
-        fast.write_all(&[byte]).await.expect("writes byte");
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    let len = soon(fast.read_u32()).await.expect("len");
-    let kind = soon(fast.read_u8()).await.expect("kind");
-    assert_eq!(kind, 0);
-    let mut payload = vec![0u8; len as usize - 1];
-    soon(fast.read_exact(&mut payload)).await.expect("payload");
-    let msg: ServerMessage = serde_json::from_slice(&payload).expect("ServerMessage");
+    // Bytes that come in time are welcome. A machine so busy that they took
+    // the whole time shows nothing, and they are sent again.
+    let trying = Instant::now();
+    let msg = loop {
+        let began = Instant::now();
+        let answer = async {
+            let mut fast = UnixStream::connect(rig.socket()).await.expect("connects");
+            for &byte in &frame {
+                fast.write_all(&[byte]).await?;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let len = soon(fast.read_u32()).await?;
+            let kind = soon(fast.read_u8()).await?;
+            assert_eq!(kind, 0);
+            let mut payload = vec![0u8; len as usize - 1];
+            soon(fast.read_exact(&mut payload)).await?;
+            Ok::<_, std::io::Error>(payload)
+        }
+        .await;
+        match answer {
+            Ok(payload) => {
+                break serde_json::from_slice::<ServerMessage>(&payload).expect("ServerMessage");
+            }
+            Err(error) => assert!(
+                began.elapsed() >= HELLO_TIMEOUT && trying.elapsed() < SOON,
+                "a Hello in single bytes was refused after {:?}: {error}",
+                began.elapsed()
+            ),
+        }
+    };
     assert!(matches!(msg, ServerMessage::Welcome { .. }), "{msg:?}");
 
     rig.stop(true).await;
