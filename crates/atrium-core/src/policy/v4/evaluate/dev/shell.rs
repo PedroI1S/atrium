@@ -3766,13 +3766,12 @@ fn unknown_command_asks(w: &str, unset: bool) -> bool {
             && (var_fills_a_name(w) || (UNKNOWN_COMMAND_ASKS && !unset && w.starts_with(VAR))))
 }
 
-/// **The rule once a reading is in doubt.** Any word with a variable makes
-/// the line ask, whatever its form: it may be the command, a text that a
-/// shell reads, or an option that carries one. Only a whole `${X}` passes
-/// where [`unknown_command_asks`] lets it be the command.
-fn asks_in_doubt(w: &str, unset: bool) -> bool {
-    let passes = vanishes(w) && (unset || !UNKNOWN_COMMAND_ASKS);
-    w.contains(VAR_AGAIN) || (w.contains(VAR) && !passes)
+/// **The rule for a word with a variable in doubt** ([`read_env_argv`]): it
+/// makes the line ask, whatever its form, as it may be the command, a text
+/// that a shell reads, or an option that carries one. Only a whole `${X}`
+/// passes, like the shell's `$X` (D-P003).
+fn asks_in_doubt(w: &str) -> bool {
+    w.contains(VAR_AGAIN) || (w.contains(VAR) && !vanishes(w))
 }
 
 /// Whether nothing is left of `w` when its variables are unset or empty.
@@ -3844,10 +3843,15 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 /// `env` or a later one, every word left may be the command (`doubt`).
 /// After the command's name it is a word like the shell's `$X`.
 ///
-/// **In doubt** nothing is taken for sure any more, in either reading: no
-/// option takes a value, each `-S` is split, and every word left is looked
-/// at: by the rules when it is plain, and by [`asks_in_doubt`] when a
-/// variable is in it.
+/// **In doubt** every word left may be `env`'s, the command or one of the
+/// command's words, so a mistake here must never let a line through:
+/// - the `Kept` reading makes the line ask, whatever follows. It reads on
+///   only to find a hard deny. The `Unset` reading, which ordinary lines get
+///   to (`-u ${NAME} make ${X} install ${Y}`), asks for a word with a
+///   variable ([`asks_in_doubt`]);
+/// - in both, every word stays exactly as it is, for the rules to look at.
+///   What `env` would split is read in addition, behind all of them, never
+///   in their place.
 fn read_env_argv(
     argv: &[String],
     depth: u8,
@@ -3984,7 +3988,7 @@ fn read_env_argv(
             .iter()
             .any(|w| matches!(&*base(w, m), "flock" | "script"));
         opaque |= later.iter().any(|w| match carried {
-            true => asks_in_doubt(w, false),
+            true => asks_in_doubt(w) || (UNKNOWN_COMMAND_ASKS && w.contains(VAR)),
             false => !is_option(w) && unknown_command_asks(w, false),
         });
         let mut entry = vec!["env".to_string()];
@@ -4297,10 +4301,12 @@ fn read_env_options(
             out.push(w);
         }};
     }
-    // every word from here on may be the command
+    // every word from here on may be the command: the reading with the
+    // variables asks, and `dev` tries each word behind an unknown option
     macro_rules! doubt {
         () => {
             if !std::mem::replace(&mut doubt, true) {
+                opaque |= !unset;
                 emit!("-Z".to_string());
             }
         };
@@ -4335,10 +4341,9 @@ fn read_env_options(
                 cache.env_vars = true;
                 opaque |= v.contains(VAR_AGAIN);
                 if vanishes(&v) {
-                    // with the first one gone, this one may be the command
-                    opaque |= *moved && unknown_command_asks(&v, unset);
                     moves!();
                     if unset && doubt {
+                        // (the next word stays to be read on its own)
                         break None;
                     }
                 }
@@ -4368,7 +4373,7 @@ fn read_env_options(
         if spent(m, w.len().saturating_mul(3)) {
             return opaque;
         }
-        if std::mem::take(&mut as_split) && !ended {
+        if std::mem::take(&mut as_split) && (doubt || !ended) {
             let (at, unknown) = glued_splits(&w, doubt);
             w.drain(..at);
             if unknown {
@@ -4390,7 +4395,7 @@ fn read_env_options(
             // (`-S${X}`, `--split=${X}`: a text)
             let text = before.starts_with("--s") || (!long && before.contains('S'));
             opaque |= match (doubt, option) {
-                (true, _) => asks_in_doubt(&w, unset),
+                (true, _) => asks_in_doubt(&w),
                 (_, true) => w.contains(VAR_AGAIN) || !value || text,
                 // in the place of the command
                 _ => unknown_command_asks(&w, unset),
@@ -4419,23 +4424,66 @@ fn read_env_options(
                 continue;
             }
         }
-        if w == "-" && !doubt && !assigned {
+        if doubt {
+            // where the text starts that `env` would split, if it is `env`'s
+            let text_at = if w.starts_with("--") {
+                env_long(&w, m)
+                    .filter(|full| full.starts_with("--split-string"))
+                    .map(|_| w.find('=').map_or(w.len(), |at| at + 1))
+            } else if is_option(&w) {
+                // (any letter before it may be a flag)
+                w.find(|c| c == 'S' || VARS.contains(&c))
+                    .filter(|at| w[*at..].starts_with('S'))
+                    .map(|at| at + 1)
+            } else {
+                None
+            };
+            let Some(at) = text_at else {
+                emit!(w);
+                continue;
+            };
+            let in_next = at == w.len() && !w.ends_with('=');
+            let text = own(&w[at..], m);
+            emit!(w);
+            // (a text that is one plain word: both ways to read it are the
+            // same words)
+            if in_next
+                && let Some(v) = todo.last()
+                && !v.contains(VARS)
+                && matches!(&split_env_text(v, false, m)[..], [one] if one == v)
+            {
+                *folders = false;
+                continue;
+            }
+            // The words behind it as they are, then those of the text and
+            // the same ones again. (With more words than `dev` tries, the
+            // order says nothing any more: once is enough.)
+            if out.len() <= MAX_UNKNOWN_STARTS {
+                for v in todo.iter().rev().filter(|v| !(unset && vanishes(v))) {
+                    emit!(own(v, m));
+                }
+            }
+            let text = if in_next { text!() } else { Some(text) };
+            if let Some(text) = text {
+                split!(text);
+            }
+            continue;
+        }
+        if w == "-" && !assigned {
             dashed = true;
             continue;
         }
-        if dashed && !ended && !doubt && w.contains('=') {
+        if dashed && !ended && w.contains('=') {
             if w.starts_with("--") {
                 ended = true;
             } else if w.starts_with('-') {
                 doubt!();
+                todo.push(w);
+                continue;
             }
         }
         if !ended && w == "--" {
-            if doubt {
-                emit!(w);
-            } else {
-                ended = true;
-            }
+            ended = true;
             continue;
         }
         if !ended && w.starts_with("--") {
@@ -4451,15 +4499,13 @@ fn read_env_options(
                         split!(v);
                     }
                 }
-                // (in doubt no option takes a value: the next word may be one
-                // itself, or the command)
-                ("--unset" | "--chdir" | "--argv0", None) if doubt => {
-                    emit!(own(name, m));
-                }
                 ("--unset" | "--chdir" | "--argv0", None) => {
                     let name = own(name, m);
-                    if let Some(v) = value!() {
+                    let v = value!();
+                    if v.is_some() || doubt {
                         emit!(name);
+                    }
+                    if let Some(v) = v {
                         emit!(v);
                     }
                 }
@@ -4468,101 +4514,58 @@ fn read_env_options(
                     emit!(full.unwrap_or_default());
                 }
                 (n, None) if !n.is_empty() => {}
+                // no build knows it: read again, in doubt
                 _ => {
-                    doubt = true;
-                    emit!(w);
+                    doubt!();
+                    todo.push(w);
                 }
-            }
-            continue;
-        }
-        if doubt && is_option(&w) {
-            // an option of `env`'s or of the command
-            let text_at = w
-                .find(|c| c == 'S' || VARS.contains(&c))
-                .filter(|at| w[*at..].starts_with('S'));
-            match text_at.map(|at| (&w[..at], &w[at + 1..])) {
-                Some((before, text)) => {
-                    let text = if text.is_empty() {
-                        text!()
-                    } else {
-                        Some(own(text, m))
-                    };
-                    if before.len() > 1 {
-                        emit!(own(before, m));
-                    }
-                    if let Some(t) = text {
-                        split!(t);
-                    }
-                }
-                None => emit!(w),
             }
             continue;
         }
         if !ended && is_option(&w) {
-            let mut k = 1;
-            let mut unknown = false;
-            while let Some(c) = w[k..].chars().next() {
-                k += c.len_utf8();
-                match c {
-                    'i' | '0' | 'v' => {}
-                    'S' => {
-                        let text = if k < w.len() {
-                            Some(own(&w[k..], m))
-                        } else {
-                            text!()
-                        };
-                        if let Some(t) = text {
-                            split!(t);
-                        }
-                        break;
-                    }
-                    'u' | 'C' | 'P' | 'a' | 'L' | 'U' => {
-                        let v = if k < w.len() {
-                            Some(own(&w[k..], m))
-                        } else {
-                            value!()
-                        };
-                        // (`dev` doesn't know `-L` and `-U`)
-                        if let Some(v) = v
-                            && !matches!(c, 'L' | 'U')
-                        {
-                            emit!(format!("-{c}"));
-                            emit!(v);
-                        }
-                        break;
-                    }
-                    // (noted above)
-                    VAR | VAR_AGAIN => break,
-                    _ => unknown = true,
-                }
-            }
-            if unknown {
+            // the first letter that takes a value, or a variable
+            let at = w
+                .find(|c| "SuCPaLU".contains(c) || VARS.contains(&c))
+                .unwrap_or(w.len());
+            if w[1..at].contains(|c| !"i0v".contains(c)) {
                 doubt!();
+                todo.push(w);
+                continue;
+            }
+            // (a variable is noted above)
+            let Some(letter) = w[at..].chars().next().filter(|c| !VARS.contains(c)) else {
+                continue;
+            };
+            let glued = (at + 1 < w.len()).then(|| own(&w[at + 1..], m));
+            if letter == 'S' {
+                let text = if glued.is_some() { glued } else { text!() };
+                if let Some(text) = text {
+                    split!(text);
+                }
+                continue;
+            }
+            let v = if glued.is_some() { glued } else { value!() };
+            // (`dev` doesn't know `-L` and `-U`)
+            if doubt || (v.is_some() && !matches!(letter, 'L' | 'U')) {
+                emit!(format!("-{letter}"));
+                if let Some(v) = v {
+                    emit!(v);
+                }
             }
             continue;
         }
         if let Some((name, val)) = w.split_once('=') {
-            // (in doubt it may be another command's word)
-            if !doubt {
-                ended = true;
-                assigned = true;
-            }
+            ended = true;
+            assigned = true;
             if is_name(name) {
                 emit!(w);
-            } else if !doubt {
+            } else {
                 if spent_alloc(m, w.len() + 2) {
                     return opaque;
                 }
                 let name = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
                 emit!(format!("_{name}={val}"));
-            } else {
-                emit!(w);
             }
-            continue;
-        }
-        if doubt {
-            // the command, or the value of the unknown option
-            emit!(w);
             continue;
         }
         // the command
