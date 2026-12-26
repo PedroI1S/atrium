@@ -1155,6 +1155,8 @@ fn an_unknown_option_asks_only_with_a_variable() {
         // (the variable is another command's, before or behind)
         ("env -S '-u ${N} make' && env -Z -S 'node x.js'", ASK),
         ("env -Z make && env -S '-u ${N} make'", ASK),
+        // (only the text of the `-S` shows that it is one)
+        (r"env -Z -S 'node $'\{'X}'", ASK),
     ]);
 }
 

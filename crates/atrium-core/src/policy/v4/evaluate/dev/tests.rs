@@ -2444,6 +2444,18 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         let (_, more) = shell::lex_as(line, EnvRead::Kept, &mut budget());
         assert_eq!(more, vars, "{line}");
     }
+    // With an option that no build knows, an unknown variable anywhere in the
+    // line leaves something out: read in a text, or only written in the line.
+    for (line, asks) in [
+        ("env -Z -S 'a \"b\"'", false),
+        ("env -Z -S 'a $X'", false),
+        (r"env -Z -S 'a $'\{'X}'", true),
+        ("env -Z a; b ${X}", true),
+        ("env -S 'a ${X}'", false),
+    ] {
+        let (l, _) = shell::lex_as(line, EnvRead::Kept, &mut budget());
+        assert_eq!(!l.unbounded_unknown_words.is_empty(), asks, "{line}");
+    }
     // Without the unknown variables, up to the command's name. At the second
     // word that may be there or not, every word left is kept, behind a `-Z`.
     for (line, words) in [
