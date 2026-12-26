@@ -1,6 +1,47 @@
-# issue122-unknown-option handoff (rework round 3)
+# issue122-unknown-option handoff (rework round 4)
 
 Verdicts are written as four letters: Home, Home with a prefix rule on the tool, Home with an Any rule, Full Access. `D` = credential hard deny, `!` = another hard deny (Atrium's own data, disk wipe), `A` = Allow, `U` = Ask because the call is Unread, `X` = Ask because a budget ran out. "Before" is `dev` as merged in `5bb616f1`.
+
+## Rework round 4
+Review: `docs/agents/reviews/issue122-unknown-option-round4.md`. Both findings are right, and fixed.
+
+| # | What it was | Done | Test |
+|---|---|---|---|
+| 1 | Right: `may_name` skipped every name over 255 bytes, and macOS allows more. | `longer_than_a_name` skips a name over 765 bytes, and an ASCII one over 255. Any other is looked up. | `a_name_only_macos_allows` (macOS only), `p2_tests::issue122_the_longest_name`, `a_long_name_that_is_not_there` |
+| 2 | Right: a D-P011 hit of the second reading was recorded under Full Access, where it denies nothing. | `hard_deny_in` says whether a hit denies in a preset, for `decide_clear` and `read_behind_cd` alike. In `decide_clear` only the condition moved. | `p2_tests::issue122_a_second_reading_records_only_denies` |
+
+**Finding 1 is not quite the rule that was asked for.** The coordinator's rule also skipped a UTF-8 name of 256 to 765 bytes with more than 255 UTF-16 units. Measured on this Mac (APFS, macOS 27.0.1), such a name can find a file:
+
+| File on disk | Looked up as | Units as written | Found |
+|---|---|---|---|
+| `é` × 200 | `e` and U+0301, × 200 | 400 | yes |
+| `é` × 255 | the same, × 255 (765 bytes) | 510 | yes |
+| `が` × 128 | `か` and U+3099, × 128 (768 bytes) | 256 | no, "File name too long" |
+| `ß` × 128 | `ss` × 128 (256 bytes, ASCII) | 256 | no, "File name too long" |
+
+macOS counts the units after composing the name, and refuses any spelling over 765 bytes. So the units as written don't tell, and with that rule `rg --zz -g klink foo '<e and U+0301, 255 times>'` was still an Allow. An ASCII name can't get shorter by composing, so it is safe to skip. A name the system refuses is looked up in vain, which costs a little and changes nothing.
+
+**Cost.** Long words of such names, up to the longest line (2,304 lines: 12 kinds of name, as operand, `-.f<name>` and `-e <name>`, with 4 filters, with and without a `cd`):
+- None is weaker than on `dev`. 971 that ask there and 387 that `dev` allows are a hard deny.
+- Against round 3, 93 lines go from `D` to `X`. All have 80 or more such names (40 still deny), and `dev` says `X` for each. None is an Allow.
+
+**Other length limits in the new code:** `SEARCH_MAX_PATH` (4,096 bytes for a whole path) is Linux's; macOS stops at 1,024, so it skips nothing that can be opened. `TAIL_MAX_LETTERS` counts letters, not bytes, and isn't about names. `SEARCH_MAX_NAME` is now only used by D-P011's `search_word_hits`, as on `dev`, and goes to the new issue.
+
+**Verdicts with D-P011 words** (655 lines in four settings: 5 first commands × 17 searches × 3 kinds of `cd` in 2 folders, plus long lines): the same as round 3, line by line. Against `dev`: denies, and the known new ask of `git --zz x grep` in the home folder. I found no line whose notice finding 2 had changed; the test compares the records.
+
+**The tests' home is now 100 bytes long everywhere.** In round 3 I wrote that the long lines also passed with other temp paths. That was wrong: I had set `TMPDIR`, which these tests don't use. With a build folder 71 bytes longer, five of them failed, because a lookup costs its path's length. It is a fault of the tests, not of the gate. `World` now gives its home a fixed length, the word counts are set again by where each verdict changes on this branch, `d133b502`, `4fe43799` and `dev`, and the closest one looks for its length itself. They pass with a build folder of 20 and of 68 bytes, and on one thread. Above about 70 bytes they can fail again.
+
+| Change | Fails |
+|---|---|
+| Every name over 255 bytes skipped (round 3) | `a_name_only_macos_allows`, `issue122_the_longest_name` |
+| The units of the name as written counted | the same two |
+| Long ASCII names looked up | `issue122_the_longest_name` |
+| Names over 765 bytes looked up | the same, `long_words_leave_the_tree_its_share` |
+| Reading a name not charged | `issue122_the_longest_name` |
+| Every hit of the second reading handed on | `issue122_a_second_reading_records_only_denies` |
+| A D-P011 word denies under Full Access too | the same, and five of `the_lines_of_the_issue` and its like |
+
+With the new word counts I also took out again the six rules of round 3 whose tests depend on a length (values, hooks, budget, caps, only denies kept, Deny rules when the checks ran out). Each still fails its test.
 
 ## Rework round 3
 Review: `docs/agents/reviews/issue122-unknown-option-round3.md`. All three findings are right, and fixed.
@@ -13,7 +54,7 @@ Review: `docs/agents/reviews/issue122-unknown-option-round3.md`. All three findi
 
 **Finding 1, the two other places.** With 25 words of `-`, 64 dots and 4,000 `a`, stage 1 ran out while the search was still being read, so stages 3 and 4 had no tree at all to look at. On `d133b502`, `-g klink .` asked (`X`) from 6 such words on, or from 3 behind a followed `cd`. `-L .` was `D` there and on `dev` for these words, because the call's own pass finds the link; for one of the 5 kinds of long words it was `X` on both, and is `D` now.
 - `search_in_doubt` and `attached_tails` looked at every row of the option table for each letter of a word, about 180 units a letter. The table is now set up by letter once per search (`by_letter`), and a letter costs one step.
-- `may_name` joined and folded names of 4,000 bytes. A first name longer than `NAME_MAX` names nothing, and is now skipped, as D-P011 does.
+- `may_name` joined and folded names of 4,000 bytes. A first name that is too long to be one is now skipped (the limit is round 4's).
 
 `dev` asks (`X`) for all these lines with `-g`, so this was no deny `dev` has. The hard deny now holds for 5 kinds of such words up to the longest line there is.
 
@@ -265,7 +306,7 @@ The `grep` line is a search, but `--inc` is an option `grep` knows and Atrium re
 **Now right through `evaluate.rs`:** the lines after a `cd` with `sed`, `find`, `git diff`, `log`, `add` and `archive` that were a gap in round 0 (`a_second_command_after_the_cd`).
 
 ## Tests and the change that makes each fail
-`tests/issue122_unknown_option.rs` has 28 tests on the real gate, Full Access asked directly. The changes of round 3 and of the step before it are in the tables at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
+`tests/issue122_unknown_option.rs` has 30 tests on the real gate (one for macOS only), Full Access asked directly. The changes of rounds 3 and 4 and of the step before them are in the tables at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
 
 **Round 2**, each change made alone, on that round's `src` (the rows about the second look are gone with it):
 
@@ -316,12 +357,12 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo clippy --locked -j 3 -p atrium-core --all-targets -- -D warnings
 cargo fmt --all --check
 ```
-I ran the first (28 pass, about 10 s), the unit tests of `policy::v4::paths` (135), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
+I ran the first (30 pass, about 7 s), the unit tests of `policy::v4::paths` (137), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
 
 ## Not checked, and doubts
 - **Not run:** the full suite, any other integration test, anything on Linux, a release build. The times under "Cost" are from round 1.
-- `a_long_line_after_a_followed_cd` has fixed lengths, about halfway between the one where `4fe43799` lost the deny and the one where `dev` does. A longer temp path moves both; it also passed with one 64 bytes longer. A shorter one, as on Linux, only leaves more room.
-- The three tests of round 3 with long lines, and the long line in `a_deny_rule_after_a_followed_cd`, have fixed lengths too. They also passed with a longer and a shorter temp path (`TMPDIR`).
+- `a_long_line_after_a_followed_cd` has fixed lengths, about halfway between the one where `4fe43799` lost the deny and the one where `dev` does. The other long lines have fixed lengths too. The tests' home has a fixed length for that (round 4).
+- On Linux, a non-ASCII name of 256 to 765 bytes gets "File name too long" from the lookup. I expect no change of verdict from it, and `a_long_name_that_is_not_there` checks it there, but I could only run it on macOS.
 - The file counts above come from the budget's units, not from time, so they don't depend on the machine's speed. They do change with the length of the paths. I didn't measure them again in round 3; the trees of 200 to 3,000 files give the same verdicts as before it.
 - `a_big_tree_asks_as_without_the_option` needs 3,000 files to run the budget out. If the budget grows, it needs a bigger tree.
 - When the call's own pass runs out in one command, the commands after it aren't visited, and so not read in doubt either. The call asks (`X`), as on `dev`.
