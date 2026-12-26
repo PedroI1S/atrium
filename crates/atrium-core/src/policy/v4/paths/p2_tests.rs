@@ -12852,48 +12852,110 @@ fn issue122_the_second_reading_repeats_nothing() {
     assert_eq!(hits.count(), 1);
 }
 
+/// The whole evaluation of `line` at `/h/u`, which decides whether there is a
+/// second reading.
+fn issue122_evaluate(
+    fs: &FakeFs,
+    preset: atrium_protocol::policy::Preset,
+    line: &str,
+) -> crate::policy::model::CallEvaluation {
+    use std::path::Path;
+
+    let check = atrium_agents::ToolCheck {
+        call_id: None,
+        kind: atrium_protocol::agent::ToolKind::Execute,
+        name: "Bash".into(),
+        title: None,
+        input: serde_json::json!({ "command": line }),
+        subject: atrium_protocol::policy::ToolSubject::Command {
+            line: line.into(),
+            cwd: None,
+        },
+        turn: 1,
+    };
+    let input = crate::PolicyInput {
+        check: &check,
+        thread: &atrium_protocol::thread::ThreadId("t1".into()),
+        provider: atrium_protocol::agent::Provider::Claude,
+        preset,
+        cwd: Path::new("/h/u"),
+        home: Path::new("/h/u"),
+        atrium_data_paths: &[],
+        atrium_protected_paths: &[],
+        resolved_paths: &[],
+        folder: None,
+        git_dirs: &[],
+        workspace_id: None,
+    };
+    crate::policy::v4::evaluate::evaluate_call(&input, &[], &default_protected(fs), fs)
+}
+
+/// Issue 122, round 4, finding 2: what the second reading finds is recorded
+/// only when it denies in the call's preset. The first one doesn't know the
+/// folder of `sub/klink`, so it records the same whatever is there.
+#[test]
+fn issue122_a_second_reading_records_only_denies() {
+    use crate::PolicyVerdict;
+    use crate::policy::model::CallOutcome;
+    use atrium_protocol::policy::Preset;
+
+    let at = |link: &[u8]| {
+        let mut fs = FakeFs::new();
+        fs.add_file(b"/h/u/.ssh/id_rsa");
+        fs.add_file(b"/h/u/proj/README.md");
+        fs.add_symlink(b"/h/u/proj/sub/klink", link);
+        fs
+    };
+    let (key, harmless) = (at(b"/h/u/.ssh/id_rsa"), at(b"/h/u/proj/README.md"));
+    let line = "cd proj && git --zz-unknown log; rg sub/klink README.md";
+    let first: CallOutcome = issue122_evaluate(&harmless, Preset::FullAccess, line).outcome;
+    let full = issue122_evaluate(&key, Preset::FullAccess, line);
+    assert_eq!(full.outcome, first);
+    assert_eq!(full.verdict, PolicyVerdict::Ask);
+    // in Home the word denies
+    let home = issue122_evaluate(&key, Preset::Home, line);
+    let id = "credential-read";
+    assert_eq!(home.verdict, PolicyVerdict::HardDeny { id });
+}
+
+/// Issue 122, round 4, finding 1: on macOS a name of up to 765 bytes may be
+/// there, unless it is ASCII. The units of the name as written don't tell:
+/// a decomposed one finds a file with fewer.
+#[test]
+fn issue122_the_longest_name() {
+    let mut budget = ComputeBudget::with_default_limits();
+    let mut too_long = |name: &[u8]| {
+        crate::policy::v4::paths::command::longer_than_a_name(name, &mut budget).unwrap()
+    };
+    // the most of each that may be a name, in at most 255 or 765 bytes
+    for (c, most) in [
+        ("a", 255),
+        ("é", 382),
+        ("e\u{301}", 255),
+        ("あ", 255),
+        ("😀", 191),
+    ] {
+        assert!(!too_long(c.repeat(most).as_bytes()), "{most} x {c}");
+        let more = most + 1;
+        assert!(too_long(c.repeat(more).as_bytes()), "{more} x {c}");
+    }
+    assert!(!too_long(format!("{}é", "a".repeat(254)).as_bytes()));
+    assert!(!too_long(&[0xff; 256]));
+    assert!(!too_long(&[0xff; 765]));
+    assert!(too_long(&[0xff; 766]));
+}
+
 /// Issue 122, round 3, finding 2: whatever shells a line nests, its two
-/// readings have one extra budget in all for the searches in doubt. Asked of
-/// the whole evaluation, which decides whether there is a second one.
+/// readings have one extra budget in all for the searches in doubt.
 #[test]
 fn issue122_at_most_one_extra_budget() {
     use crate::policy::v4::paths::command::EXTRA_BUDGETS;
-    use atrium_protocol::agent::{Provider, ToolKind};
-    use atrium_protocol::policy::{Preset, ToolSubject};
-    use std::path::Path;
 
     let mut fs = FakeFs::new();
     fs.add_file(b"/h/u/proj/src/deep/main.rs");
-    let prot = default_protected(&fs);
     let given = |line: &str| {
-        let check = atrium_agents::ToolCheck {
-            call_id: None,
-            kind: ToolKind::Execute,
-            name: "Bash".into(),
-            title: None,
-            input: serde_json::json!({ "command": line }),
-            subject: ToolSubject::Command {
-                line: line.into(),
-                cwd: None,
-            },
-            turn: 1,
-        };
-        let input = crate::PolicyInput {
-            check: &check,
-            thread: &atrium_protocol::thread::ThreadId("t1".into()),
-            provider: Provider::Claude,
-            preset: Preset::FullAccess,
-            cwd: Path::new("/h/u"),
-            home: Path::new("/h/u"),
-            atrium_data_paths: &[],
-            atrium_protected_paths: &[],
-            resolved_paths: &[],
-            folder: None,
-            git_dirs: &[],
-            workspace_id: None,
-        };
         EXTRA_BUDGETS.take();
-        crate::policy::v4::evaluate::evaluate_call(&input, &[], &prot, &fs);
+        issue122_evaluate(&fs, atrium_protocol::policy::Preset::FullAccess, line);
         EXTRA_BUDGETS.take()
     };
     let one = limits::COMPUTE_BUDGET_UNITS;

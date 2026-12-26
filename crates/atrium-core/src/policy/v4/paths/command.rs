@@ -928,6 +928,26 @@ fn doubt_roots(
     Ok(())
 }
 
+/// The most characters in a file's name. Linux counts bytes; macOS (APFS)
+/// UTF-16 units, after composing the name: `あ` × 255 is one.
+const NAME_MAX: usize = 255;
+/// The most bytes in a name macOS looks up, in any spelling.
+const NAME_MAX_BYTES: usize = 3 * NAME_MAX;
+
+/// Whether `name` is too long for a file's name on any system. Between the
+/// two limits only an ASCII name is for sure: `e` and an accent, 200 times,
+/// are 400 units and find the file `é` × 200. Those are looked up.
+pub(super) fn longer_than_a_name(
+    name: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    if name.len() <= NAME_MAX || name.len() > NAME_MAX_BYTES {
+        return Ok(name.len() > NAME_MAX_BYTES);
+    }
+    budget.charge(name.len() as u64)?;
+    Ok(name.is_ascii())
+}
+
 /// Whether the relative path `word` may name something in `cwd`: its first
 /// name is there, or is on the way to a protected name that isn't there yet.
 fn may_name(
@@ -938,7 +958,7 @@ fn may_name(
 ) -> Result<bool, Exhausted> {
     let bytes = word.literal_bytes();
     let first = bytes.split(|&b| b == b'/').next().unwrap_or(&[]);
-    if first.len() > SEARCH_MAX_NAME {
+    if longer_than_a_name(first, &mut s.budget)? {
         return Ok(false);
     }
     if first_name_exists(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {

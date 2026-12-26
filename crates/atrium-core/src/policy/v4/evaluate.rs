@@ -16,10 +16,10 @@ use serde_json::Value;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, BestEffortRecord, CallEvaluation, CallOutcome, Cap, CodeExecution, CommandUnit,
-    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps,
-    LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet,
-    ResolvedCallPaths, RuleCoverage, RuleEvalContext, Target, TargetOrigin, TargetResolution,
-    ToolEffects, UnitIndex, UnreadReason,
+    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps, Hit,
+    HitSource, LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult,
+    ProtectedSet, ResolvedCallPaths, RuleCoverage, RuleEvalContext, Target, TargetOrigin,
+    TargetResolution, ToolEffects, UnitIndex, UnreadReason,
 };
 use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
@@ -110,6 +110,20 @@ pub(crate) fn decide(
     )
 }
 
+/// The hit of `outcome` when it is a hard deny in `preset`. D-P011: a
+/// search's word that names a protected path, though the model reads it as no
+/// path, blocks in every setting but FullAccess.
+fn hard_deny_in(preset: Preset, outcome: &PartOutcome) -> Option<&Hit> {
+    match outcome {
+        PartOutcome::HardDenyHit(hit)
+            if hit.source != HitSource::SearchWord || preset != Preset::FullAccess =>
+        {
+            Some(hit)
+        }
+        _ => None,
+    }
+}
+
 /// [`decide`], with what the preset says about the Clear parts no rule
 /// covers (`clear`): rev 4's presets, or S1's table for a workspace call.
 fn decide_clear(
@@ -132,14 +146,9 @@ fn decide_clear(
 
     // Step 2: HardDenyHit (model or best-effort) → HardDeny.
     // Pick the first id in `HARD_DENY_DEFAULTS` list order for deterministic precedence (`dev`).
-    // D-P011: a search's word that names a protected path, though the model
-    // reads it as no path, blocks in every setting but FullAccess.
     let mut hard_ids: Vec<&'static str> = Vec::new();
     for p in &outcome.parts {
-        if let PartOutcome::HardDenyHit(hit) = &p.outcome
-            && !(hit.source == crate::policy::model::HitSource::SearchWord
-                && preset == Preset::FullAccess)
-        {
+        if let Some(hit) = hard_deny_in(preset, &p.outcome) {
             hard_ids.push(hit.hard_deny_id.unwrap_or("credential-read"));
         }
     }
@@ -1188,7 +1197,7 @@ fn read_behind_cd(
         let (coverage, _) = evaluate_rules_reserving_deny_covering(&ctx, rules, allow, &mut budget);
         coverage.deny
     });
-    found.retain(|p| matches!(p.outcome, PartOutcome::HardDenyHit(_)));
+    found.retain(|p| hard_deny_in(ctx.preset, &p.outcome).is_some());
     (found, deny)
 }
 

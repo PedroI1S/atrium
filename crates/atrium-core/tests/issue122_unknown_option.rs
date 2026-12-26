@@ -1050,6 +1050,79 @@ fn a_deny_rule_after_a_followed_cd() {
     assert_eq!(got, '!', "a long line");
 }
 
+/// macOS (APFS) lets a name have 255 UTF-16 units once composed, up to 765
+/// bytes: a tree or a file of such a name is read as any other, whichever way
+/// the line writes it. (Linux stops at 255 bytes, so it can't hold these;
+/// `issue122_the_longest_name` checks the rule there.)
+#[cfg(target_os = "macos")]
+#[test]
+fn a_name_only_macos_allows() {
+    let w = World::new();
+    let key = w.t.home.join(".ssh/id_rsa");
+    for (stored, written, n) in [
+        ("あ", "あ", 100),
+        ("あ", "あ", 255),
+        ("é", "é", 255),
+        ("é", "e\u{301}", 255),
+        ("😀", "😀", 127),
+    ] {
+        let (dir, name) = (w.proj.join(stored.repeat(n)), written.repeat(n));
+        std::fs::create_dir(&dir).unwrap();
+        symlink(&key, dir.join("klink")).unwrap();
+        w.expect(
+            &w.proj,
+            &[
+                ("DDDD", &format!("rg -g klink foo '{name}'")),
+                ("DDDD", &format!("rg --zz -g klink foo '{name}'")),
+                ("DDDD", &format!("rg -kL foo '{name}'")),
+                ("DDDD", &format!("rg -.f'{name}/klink' empty")),
+            ],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        symlink(&key, &dir).unwrap();
+        w.expect(
+            &w.proj,
+            &[
+                ("DDDD", &format!("rg -f'{name}' empty")),
+                ("DDDD", &format!("rg -.f'{name}' empty")),
+            ],
+        );
+        w.expect(
+            &w.t.home,
+            &[("DDDD", &format!("cd proj && rg -kf'{name}' empty"))],
+        );
+        std::fs::remove_file(&dir).unwrap();
+    }
+    // what the rule skips finds nothing, not even in another spelling: over
+    // 765 bytes, and in ASCII over 255
+    for (stored, written, n) in [
+        ("が", "か\u{3099}", 128),
+        ("각", "\u{1100}\u{1161}\u{11a8}", 86),
+        ("ß", "ss", 128),
+        ("\u{fb03}", "ffi", 86),
+    ] {
+        let file = w.proj.join(stored.repeat(n));
+        std::fs::write(&file, "x").unwrap();
+        let other = w.proj.join(written.repeat(n));
+        assert!(std::fs::symlink_metadata(other).is_err(), "{written} x {n}");
+    }
+}
+
+/// A long name that isn't there, or can't be, changes nothing.
+#[test]
+fn a_long_name_that_is_not_there() {
+    let w = World::new();
+    for name in ["あ".repeat(100), "あ".repeat(256), "😀".repeat(191)] {
+        w.expect(
+            &w.proj,
+            &[
+                ("UUUA", &format!("rg --zz -g klink foo '{name}'")),
+                ("UUUA", &format!("rg -.f'{name}' foo empty")),
+            ],
+        );
+    }
+}
+
 /// A path attached to an option behind an unknown letter needs no file to
 /// be there: a credential's own name is enough.
 #[test]
