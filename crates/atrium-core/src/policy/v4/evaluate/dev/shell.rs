@@ -3869,7 +3869,7 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 ///   in whatever word, before the doubt or behind it. It reads on only to
 ///   find a hard deny. The `Unset` reading, which ordinary lines get to
 ///   (`-u ${NAME} make ${X} install ${Y}`), asks for a word with a variable
-///   that is more than one ([`asks_in_doubt`]);
+///   unless it is a whole `${X}` ([`asks_in_doubt`]);
 /// - an option that no build knows (`-Z`), without any variable, doesn't
 ///   ask by itself: no `env` runs such a line, and `dev` lets it through
 ///   (D-P003). There only the hard denies stop a blocked command;
