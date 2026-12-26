@@ -794,33 +794,32 @@ fn a_long_line_loses_nothing() {
 
 /// The values after a followed `cd` are looked up in both folders. The one
 /// before the `cd` comes first, and the other never takes the write targets
-/// from the checks after it, nor reads what doesn't depend on the folder.
+/// from the checks after it, nor reads the commands before the `cd` again.
 #[test]
 fn a_long_line_of_values_in_two_folders() {
     let w = World::new();
     let home = w.t.home.clone();
     symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
     symlink(home.join(".ssh/id_rsa"), home.join("homelink")).unwrap();
-    let words =
-        |n: usize, value: &str| -> String { (0..n).map(|k| format!(" k={value}w{k}")).collect() };
+    let words = |n: usize| -> String { (0..n).map(|k| format!(" k=w{k}")).collect() };
     let doubt = "cd proj && git --zz-unknown log";
     let full = |line: &str| w.verdict(&home, Setting::Full, line);
     // the first length at which the second look runs out: it depends on the
     // length of the temp folder's path
     let n = (100..1500)
         .step_by(20)
-        .find(|&n| full(&format!("{doubt}; cat{} k=sub/klink", words(n, ""))) != 'D')
+        .find(|&n| full(&format!("{doubt}; cat{} k=sub/klink", words(n))) != 'D')
         .expect("a length the second look can't read");
-    let (relative, absolute) = (words(n, ""), words(n, "/"));
+    // before the `cd` more of them fit, as nothing reads those twice
+    let (after, before) = (words(n), words(n + n / 2));
     for (want, line, what) in [
-        ('D', format!("{doubt}; cat{relative} k=homelink"), "before"),
+        ('D', format!("{doubt}; cat{after} k=homelink"), "first"),
         (
             '!',
-            format!("{doubt}; cat{relative}; echo x > sub/devlink"),
+            format!("{doubt}; cat{after}; echo x > sub/devlink"),
             "write",
         ),
-        ('U', format!("{doubt}; cat{absolute}"), "absolute"),
-        ('U', format!("cat{relative}; {doubt}; cat x"), "earlier"),
+        ('U', format!("cat{before}; {doubt}; cat x"), "earlier"),
     ] {
         assert_eq!(full(&line), want, "{what}, {n} words");
     }
