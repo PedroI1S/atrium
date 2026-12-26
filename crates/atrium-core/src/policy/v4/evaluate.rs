@@ -1078,11 +1078,11 @@ fn evaluate_command(
     //    an unknown option of `git`, `sed` or `find` stopped, in the folder
     //    that `cd` leads to. It runs last, on what is left of the call's
     //    budget, and only adds denies: its hard denies, and the Deny rules
-    //    over its paths. When it runs out the call is Exhausted, which
-    //    changes nothing: a call that changes directory asks anyway (D-218).
-    if read_twice && changes_dir && !budget.is_exhausted() {
+    //    over its paths. Nothing else it finds counts, nor that it ran out:
+    //    a call that changes directory asks anyway (D-218).
+    if read_twice && changes_dir {
         let mut found: Vec<PartResult> = Vec::new();
-        let read = read_behind_cd(
+        let _ = read_behind_cd(
             (&parsed.units, &effects, &parsed.best_effort.units),
             p1_parens,
             &effective_start_cwd,
@@ -1094,17 +1094,8 @@ fn evaluate_command(
             &mut targets,
             &mut found,
         );
-        if let Err(e) = read {
-            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
-        }
-        fs_caps.add_padding_of(&expander.caps.borrow());
         let _ = budget.charge(found.len() as u64 + 1);
-        found.retain(|p| {
-            matches!(
-                p.outcome,
-                PartOutcome::HardDenyHit(_) | PartOutcome::Exhausted(_)
-            )
-        });
+        found.retain(|p| matches!(p.outcome, PartOutcome::HardDenyHit(_)));
         outcome.parts.append(&mut found);
         if rule_coverage.deny.is_none() {
             let rule_ctx = RuleEvalContext {
