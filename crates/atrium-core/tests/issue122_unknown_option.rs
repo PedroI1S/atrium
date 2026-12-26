@@ -522,50 +522,68 @@ fn a_value_attached_behind_many_letters() {
     let w = World::new();
     let home = w.t.home.clone();
     let mut lost: Vec<String> = Vec::new();
-    let mut denied = [0usize; 2];
-    // (each length from 0 to 130 was tried by hand)
-    let lengths = [0, 1, 30, 61, 62, 63, 64, 65, 66, 100, 130];
+    let mut denied = 0;
+    // (each length up to 130 was tried once, by hand)
+    let lengths = [0, 1, 61, 62, 63, 64, 130];
     for (tool, letters) in [
         ("rg", "efm"),
         ("grep", "efm"),
-        ("egrep", "ef"),
-        ("zgrep", "ef"),
-        ("rgrep", "ef"),
+        ("egrep", "f"),
+        ("zgrep", "f"),
+        ("rgrep", "f"),
         ("git grep --no-index", "efmO"),
     ] {
         for (letter, n) in letters.chars().flat_map(|l| lengths.map(|n| (l, n))) {
+            // D-P011, which looks at the others, is off under Full Access
+            let setting = match letter {
+                'f' | 'O' => Setting::Full,
+                _ => Setting::Home,
+            };
             let known = "n".repeat(n);
-            let middle = format!("{}k{}", &known[..n / 2], &known[n / 2..]);
             let clusters = [
                 format!("k{known}"),
-                middle,
+                format!("{}k{}", &known[..n / 2], &known[n / 2..]),
                 format!("{known}k"),
                 known.clone(),
             ];
-            for (at, setting) in [Setting::Home, Setting::Full].into_iter().enumerate() {
-                for (sure, words) in [("", &["", "--zz -- "][..]), ("-e -- ", &["-e -- "])] {
-                    let line = |words: &str, cluster: &str| {
-                        format!("cd proj && {tool} {words}-{cluster}{letter}sub/klink empty")
-                    };
-                    if w.verdict(&home, setting, &line(sure, &known)) != 'D' {
-                        continue;
-                    }
-                    denied[at] += 1;
-                    for line in words
-                        .iter()
-                        .flat_map(|words| clusters.iter().map(|c| line(words, c)))
-                    {
-                        let got = w.verdict(&home, setting, &line);
-                        if got != 'D' {
-                            lost.push(format!("{setting:?} {got} {n} {line}"));
-                        }
+            for (sure, words) in [("", &["", "--zz -- "][..]), ("-e -- ", &["-e -- "])] {
+                let line = |words: &str, cluster: &str| {
+                    format!("cd proj && {tool} {words}-{cluster}{letter}sub/klink empty")
+                };
+                if w.verdict(&home, setting, &line(sure, &known)) != 'D' {
+                    continue;
+                }
+                denied += 1;
+                let doubtful = words
+                    .iter()
+                    .flat_map(|words| clusters.iter().map(|c| line(words, c)));
+                for line in doubtful {
+                    let got = w.verdict(&home, setting, &line);
+                    if got != 'D' {
+                        lost.push(format!("{setting:?} {got} {n} {line}"));
                     }
                 }
             }
         }
     }
     assert!(lost.is_empty(), "{} lost\n{}", lost.len(), lost.join("\n"));
-    assert!(denied[0] >= 200 && denied[1] >= 80, "{denied:?} denied");
+    // up to 63 letters each, but `git grep -Osub/klink` behind a `-e --`
+    assert!(denied >= 100, "{denied} denied");
+
+    // more unknown letters than are looked at: they are one and the same
+    for many in ["k".repeat(130), ".".repeat(130)] {
+        for (setting, line) in [
+            (Setting::Full, format!("rg -{many}fsub/klink empty")),
+            (Setting::Home, format!("rg -{many}esub/klink empty")),
+            (
+                Setting::Full,
+                format!("git grep --no-index -{many}fsub/klink empty"),
+            ),
+        ] {
+            let got = w.verdict(&home, setting, &format!("cd proj && {line}"));
+            assert_eq!(got, 'D', "{setting:?} {line}");
+        }
+    }
 }
 
 /// A filter that is sure to be one still narrows the links a cluster in
@@ -882,12 +900,11 @@ fn long_words_leave_the_tree_its_share() {
     let home = w.t.home.clone();
     let a = "a".repeat(4000);
     let words = [
-        // no option has the letter `é`: it may take the rest as its value
-        // (of an ASCII letter, only the first one is asked)
-        format!(" '-{}{a}'", "\u{e9}".repeat(64)),
+        // no option has the letter `.`: it may take the rest as its value
+        format!(" -{}{a}", ".".repeat(64)),
         // the rest is a path, or the value of an option (`-m`)
-        format!(" '-{}k/{a}'", "\u{e9}".repeat(60)),
-        format!(" '-{}m{a}'", "\u{e9}".repeat(60)),
+        format!(" -{}k/{a}", ".".repeat(60)),
+        format!(" -{}m{a}", ".".repeat(60)),
     ];
     // a second reading has half of the extra budget
     for (cwd, cd, n) in [

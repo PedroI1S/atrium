@@ -1355,15 +1355,15 @@ fn by_letter<T: Copy, I: Iterator<Item = (Option<char>, T)>>(
     Ok(move |c| table.get(c as usize).copied().flatten())
 }
 
-/// The most letters D-P011 and `attached_values` peel from a cluster; and the
-/// most outside ASCII whose value is looked at here.
+/// The most letters D-P011 and `attached_values` peel from a cluster, and the
+/// most repeated ones or ones outside ASCII that [`attached_tails`] looks at.
 const TAIL_MAX_LETTERS: usize = 64;
 
 /// Adds to `tails` the values attached in short cluster `word` behind an
 /// unlisted letter. Any character may be such a letter, except the `/` and
-/// `=` no tool has an option for: a path or a value has begun there. An
-/// option that takes a value takes the rest at its first letter, so a letter
-/// that comes again isn't looked at again.
+/// `=` no tool has an option for: a path or a value has begun there. Every
+/// ASCII letter is looked at where it comes first, since an option that takes
+/// a value takes the rest there; of all others, [`TAIL_MAX_LETTERS`] are.
 ///
 /// The readers that peel a cluster letter by letter (D-P011,
 /// `attached_values`) stop after [`TAIL_MAX_LETTERS`], or at the first that
@@ -1381,7 +1381,7 @@ fn attached_tails(
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
     let mut behind = false;
-    // the unlisted letters so far: the ASCII ones, and how many others
+    // the unlisted ASCII letters so far, and how many others there were
     let (mut seen, mut others) = (0u128, 0);
     for (n, (at, c)) in tok.char_indices().skip(1).enumerate() {
         if matches!(c, '/' | '=') {
@@ -1395,17 +1395,13 @@ fn attached_tails(
             Letter::NoValue => continue,
             Letter::Unlisted => {
                 behind = true;
-                let skip = if let Some(bit) = 1u128.checked_shl(c as u32) {
-                    let again = seen & bit != 0;
-                    seen |= bit;
-                    again
-                } else {
-                    others += 1;
-                    others > TAIL_MAX_LETTERS
-                };
-                if skip {
+                // (the bit of a letter outside ASCII is 0)
+                let bit = 1u128.checked_shl(c as u32).unwrap_or(0);
+                others += usize::from(seen & bit == bit);
+                if seen & bit == bit && others > TAIL_MAX_LETTERS {
                     continue;
                 }
+                seen |= bit;
                 (false, unlisted_is_path)
             }
             Letter::Value { path } => (true, path),
