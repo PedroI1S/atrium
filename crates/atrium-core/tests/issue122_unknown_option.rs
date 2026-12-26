@@ -1053,8 +1053,8 @@ fn a_deny_rule_after_a_followed_cd() {
             assert_eq!(got, want, "{preset:?} {line}");
         }
     }
-    // the paths are read, though the budget is out before all is checked: at
-    // the first length where the check of a write is
+    // the paths are read, though the budget is out before all is checked: so
+    // from about the length where a write is no longer denied, for 40 words
     symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
     let denied = |n: usize, end: &str| {
         let words: String = (0..n).map(|k| format!(" w{k}")).collect();
@@ -1066,7 +1066,7 @@ fn a_deny_rule_after_a_followed_cd() {
         .find(|&n| !denied(n, "echo x > sub/devlink"))
         .unwrap();
     assert!(n > 450, "too short a range");
-    assert!(denied(n, "cat src/main.rs"), "{n} words");
+    assert!(denied(n + 15, "cat src/main.rs"), "{n} words");
 }
 
 /// macOS (APFS) lets a name have 255 UTF-16 units once composed, up to 765
