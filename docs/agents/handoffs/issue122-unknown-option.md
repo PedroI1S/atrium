@@ -22,7 +22,7 @@ Review: `docs/agents/reviews/issue122-unknown-option-round4.md`. Both findings a
 macOS counts the units after composing the name, and refuses any spelling over 765 bytes. So the units as written don't tell, and with that rule `rg --zz -g klink foo '<e and U+0301, 255 times>'` was still an Allow. An ASCII name can't get shorter by composing, so it is safe to skip. A name the system refuses is looked up in vain, which costs a little and changes nothing.
 
 **Cost.** Long words of such names, up to the longest line (2,304 lines: 12 kinds of name, as operand, `-.f<name>` and `-e <name>`, with 4 filters, with and without a `cd`):
-- None is weaker than on `dev`. 971 that ask there and 387 that `dev` allows are a hard deny.
+- None is weaker than on `dev`. 929 that ask there and 387 that `dev` allows are a hard deny.
 - Against round 3, 93 lines go from `D` to `X`. All have 80 or more such names (40 still deny), and `dev` says `X` for each. None is an Allow.
 
 **Other length limits in the new code:** `SEARCH_MAX_PATH` (4,096 bytes for a whole path) is Linux's; macOS stops at 1,024, so it skips nothing that can be opened. `TAIL_MAX_LETTERS` counts letters, not bytes, and isn't about names. `SEARCH_MAX_NAME` is now only used by D-P011's `search_word_hits`, as on `dev`, and goes to the new issue.
