@@ -1,27 +1,72 @@
-# issue122-unknown-option handoff (after rework round 2)
+# issue122-unknown-option handoff (before the third review)
 
 Verdicts are written as four letters: Home, Home with a prefix rule on the tool, Home with an Any rule, Full Access. `D` = credential hard deny, `!` = another hard deny (Atrium's own data, disk wipe), `A` = Allow, `U` = Ask because the call is Unread, `X` = Ask because a budget ran out. "Before" is `dev` as merged in `5bb616f1`.
 
-## Still open: a very long line after a followed `cd` loses a deny `dev` has
-`cd proj && git --zz-unknown log; cat w0 w1 … w799; cat homelink`, where `homelink` is a link to a key in the **start** folder. `dev` denies it up to about 1,100 words; the branch only up to about 700 and then asks (`X`, also under Full Access). So between those sizes a deny became an ask, which breaks point 2 of the brief. It has been so since round 1; I found it in round 2.
+## The last step: `dev`'s reading first, the followed `cd` in a second one
+A long line after a followed `cd` lost a deny `dev` has (`cd proj && git --zz-unknown log; cat w0 … w799; cat homelink`, with `homelink` in the **start** folder), because every word was looked up in both folders on one budget. Fixed the way the coordinator asked:
 
-| Last word | `dev` denies below | `4fe43799` | Now |
-|---|---|---|---|
-| `; cat homelink` after `k=w…` words | 1,100 words | 700 | 700 |
-| ` homelink` after `k=w…` words | 1,200 | 800 | 800 |
-| ` k=homelink` after `k=w…` words | 700 | 400 | 600 |
-| any of the three after `w…` words | 1,100 to 1,200 | 800 | 800 |
-| any of the three after `src/lib/main_…` words | 1,100 | 700 | 700 |
+1. `evaluate.rs` does everything as `dev` does, with the `cd` stopping: P2, the values, the best-effort pass, the reserve, the rules, the check of a read-only home. `resolve_kv_hard_deny_aliases` is `dev`'s text again.
+2. Then `read_behind_cd` reads the commands behind the first followed `cd` once more, in the folder it leads to, on what is left of the same budget: P2, the values, the hooks and `dev`'s checks of what is written.
+3. Only its hard denies are kept, and the user's Deny rules are asked again over its paths. Nothing else from it counts, not even that it ran out.
 
-Counted in steps of 100. The cause: P2 looks each word up in both folders on one budget. The value pass had the same fault and is fixed (third row). For P2 I see two ways, and both are more than this rework, so I built neither:
-1. When the budget runs out on such a line, read it again without following the `cd`, on an extra budget. This gives exactly what `dev` finds, but it is one more case for the sentence of §8.
-2. Let P2 read the whole call in the start folder first, and in the new folder with what is left. No extra budget, but a bigger change in `command.rs`.
+It runs only when the call has a `cd` (`changes_dir`, D-218) and every Unread reason of P1 is an option the hook doesn't know. **Such a call asks in every preset anyway**, by D-218 and whatever rule there is, so the second reading can only turn an ask into a deny.
+
+**Taken out:** `second_looks`, the "folder before the first `cd`" part (`first_cwd`, `initial_first`, `looks`, `cd_in_doubt`), the second look of the value pass with its skips, `cd_stops`, and the cap on cutting attached values. In its place: `read_behind_cd`, and `before_cd` in P2, which leaves out the words in front of the `cd`.
+
+**The searches in doubt** still have one extra budget in all. A call that may be read twice gives each reading half of it.
+
+### Long lines compared with `dev`
+Scratch, not in the branch. 100 to 1,200 words in steps of 100, words `wN`, `k=wN` and `src/lib/main_N.rs`, the protected name as ` name`, ` k=name` and `; cat name`, at the front, in the middle and at the end, Full Access:
+
+| Link in | Lines | `dev` denies | Now | `69859425` |
+|---|---|---|---|---|
+| the start folder | 324 | 291 | **the same 291** | 237 |
+| the new folder | 324 | 0 (all ask) | 118 | 231 |
+
+So no `dev` deny is lost at any length. The same holds for 114 lines in steps of 8 around the lengths where `dev` itself gives up, and for 240 long lines of 20 other shapes (writes, `dd`, words before the `cd`, `rg`, `git grep`, `sh -c`, two `cd`s). There 16 lines with `rg` that ran out on `dev` are now denied.
+
+**Weaker than `69859425`, never than `dev`:** a protected name that only the **new** folder has, on a long line, asks from a shorter length on. `dev` asks for these at every length.
+
+| Protected name in the new folder | `69859425` asks from | Now |
+|---|---|---|
+| behind `wN` words | 800, or never up to 1,200 | 600 to 800 |
+| behind `src/lib/main_N.rs` words | 700, or later | 500 to 700 |
+| behind `k=wN` words | 300 to 800, or later | 300 to 500 |
+| `; echo x > sub/devlink` after `wN` words | 700 | 500 |
+| the same after `k=wN` words | 500 | 300 |
+
+**Short lines:** 10,296 lines (26 forms of `cd` × 11 first commands × 36 second ones, in Home, Home with an Any rule and Full Access) give the same as `69859425`, letter for letter. So do 98 searches of trees with 200 to 3,000 files. **Nothing newly asks** compared with `69859425`. Compared with `dev`, the new asks are the two kinds under "For Pedro" below.
+
+**Found on the way:** my first version let a Deny rule with a path scope deny `sh -c 'cd -; cat a'; cd proj && git --zz-unknown log; cat README.md`, though nobody knows where `a` is. It is fixed and tested. 3,780 lines with such a rule now give a deny exactly where the same line without the option gives one.
+
+### Each new rule taken out once
+| Change | Fails |
+|---|---|
+| The followed `cd` read first (`69859425`'s `src`) | `a_long_line_after_a_followed_cd` |
+| The words before the `cd` read again | the same |
+| No values in the second reading | that one and 4 more |
+| No `dev` checks in the second reading | that one, `a_second_command_after_the_cd` |
+| Any Unread reason is enough for a second reading | `a_cd_that_may_not_run` |
+| A second reading without a `cd` too | `a_long_line_without_a_cd_is_read_once` |
+| The Deny rules not asked again | `a_deny_rule_after_a_followed_cd` |
+| Every target without a folder dropped, or none | the same |
+| Each reading has a whole extra budget | `p2_tests::issue122_two_readings_share_the_extra_budget` |
+| A search before the `cd` read in doubt again | the same |
+| An attached path must be on disk (no `may_name`) | `an_attached_path_that_is_not_there` |
+
+**No test fails** without these two. I kept them because they make "can only add" plain to see:
+- Only hard denies are kept from the second reading. The one other part that could do harm is `TooLarge`, which wins over a hard deny. I found no line that gets there: the budget runs out long before 16,384 paths.
+- The Deny rules are asked again only when none has won already. I found no line where a second answer would be weaker.
+
+**The rules of round 2 that no test caught:** the two of the second look (absolute values, globs) are gone with it. `may_name` has a test now. The cap on cutting attached values changed no verdict, also with clusters of 4,000 letters, so it is out.
 
 ## Rework round 2
+(The second look that row 2 and "The price of finding 2" describe is gone; see above.)
+
 | # | What it was | Done | Test |
 |---|---|---|---|
 | 1 | Right, but only after a `cd`. `cd proj && rg -kfsub/klink empty` was DDDU and `… -.fsub/klink …` UUUU. In the start folder Neon's own lines are `DDDD` for me on `4fe43799` and on `a698f9c9`: the best-effort pass reads every end of a cluster there, even for `echo -kfsub/klink`. | Fixed for every short option with a value, below. | `a_value_attached_behind_an_unknown_letter` |
-| 2 | Right. | The value pass now reads the folder before the `cd` first, on the whole budget, as `dev` does. The second look runs only when a unit has two folders, only for those units, without absolute and `~` values and without globs, on half of what is left. A glob match is looked up only in the folder it was expanded in. | `a_long_line_of_values_in_two_folders`, `a_globbed_value_in_its_own_folder` |
+| 2 | Right. | The value pass now reads the folder before the `cd` first, on the whole budget, as `dev` does. The second look runs only when a unit has two folders, only for those units, without absolute and `~` values and without globs, on half of what is left. A glob match is looked up only in the folder it was expanded in. | `a_long_line_after_a_followed_cd` (the first one is replaced), `a_globbed_value_in_its_own_folder` |
 | 3 | Right: `cp` has the gap. My lines were denied only because the walk of `~` and `sub` found the link. | Point 8 is corrected. | |
 
 **Finding 1, the whole kind** (all after a `cd`):
@@ -93,8 +138,8 @@ Each has an unknown option, or (`grep` family) an option after an operand. The p
 **Found while testing:** a line with some hundred `-e w` words spent the folder opens that all walks of a call share, so `rg --zz` + 500 × `-e w` + `-L .` asked (`X`) though the plain line is denied. Fixed (`walk_ran_short`), test `a_long_line_loses_nothing`.
 
 ## What changed
-- **`v4/evaluate.rs`**: an option the runner hook doesn't know (`git`, `sed`, `find`) no longer stops a `cd` from being followed (`cd_stops`). Any other Unread part of P1 still does, and so does running out. The call stays Unread as before.
-- **Both looks are kept.** A line `dev` denied because a word was looked up in the start folder must stay denied. So after such a `cd`, each word is looked up in the new folder and, for hard denies only, in the folder before the first `cd`. For `key=value` words this is a second call of `resolve_kv_hard_deny_aliases` (round 2, finding 2). Test: `where_the_line_started`.
+- **`v4/evaluate.rs`**: a `cd` that only an option the runner hook doesn't know (`git`, `sed`, `find`) stopped is followed in a second reading (`read_twice`, `read_behind_cd`; see the top). Any other Unread part of P1 still stops it. The call stays Unread as before.
+- **Both folders count.** A line `dev` denied because a word was looked up in the start folder stays denied: that is the first reading. Test: `where_the_line_started`.
 - **`sed`**: its table gives one reason both for an unknown option and for a script it can't clear, so both stop counting. Either way `sed` is a child and can't move the shell.
 - **`v4/tools.rs`, `tools/options.rs`, `tools/trees.rs`**: `Readings`, `git_grep_in_doubt`, which words D-P011 must check, and the values attached behind an unknown letter (`Tail`, `attached_tails`).
 - **`v4/paths/command.rs`, `searches_in_doubt`**: runs once per call, after the call's own checks, in four stages: (1) protected names against the filters on every tree, (2) D-P011's words, (3) paths, only those the call's own pass didn't cover, (4) the filters' walks, plain names before patterns. It only adds hard denies, and `Exhausted` when a stage runs out.
@@ -103,7 +148,7 @@ Each has an unknown option, or (`grep` family) an option after an operand. The p
 **Only moved, for the reviewer:** in `recursive.rs`, the body of `check_filter_on_root_inner` is now `walk_selected` and `match_probes`, with `probe_matcher` and `match_hard_deny_probes` cut out of it. In `command.rs`, `SearchWords` holds the old `search_*` fields, and `first_name_exists` and `subject_targets` were cut out of other functions. The rest of the diff there is new behaviour.
 
 ## Budgets: one extra, and the sentence of §8 that would change
-The searches in doubt have **one** extra budget as large as the call's, in fixed shares: 1/4 names, 1/8 words, 1/4 paths, the rest filters. So the worst case is 2 budgets (it was 4, or 8). Each stage also has fresh filesystem caps.
+The searches in doubt have **one** extra budget as large as the call's, in fixed shares: 1/4 names, 1/8 words, 1/4 paths, the rest filters. So the worst case is 2 budgets (it was 4, or 8). When a call may be read twice, each reading has half of the extra one. Each stage also has fresh filesystem caps.
 
 The sentence (`docs/contracts/m1-policy-rev4.md`, §8): "**One compute budget per check,** shared by lexing, unwrapping, expansion, matching and the best-effort pass." I didn't touch it; the coordinator is opening the contract issue. It would need "…; a search with an option Atrium can't read has one more, of the same size, for its other readings".
 
@@ -123,7 +168,7 @@ So one budget makes more ordinary lines ask, and in the last column loses hard d
 ## Cost
 - A line with no search that has an Unread reason pays only a look at its effects.
 - Any search with an Unread reason is read once more (128 units per word plus its length), also when the reason isn't an unknown option (`rg -t rust foo .`, `grep -r --exclude='*.log' foo .`). It then stops.
-- A line with a `cd` followed past an unknown option looks its words up in two folders.
+- A line with a `cd` followed past an unknown option has the commands behind that `cd` read twice, on the call's one budget.
 
 Debug build, Full Access, 9,000 files, busy machine:
 
@@ -157,9 +202,9 @@ The `grep` line is a search, but `--inc` is an option `grep` knows and Atrium re
 **Now right through `evaluate.rs`:** the lines after a `cd` with `sed`, `find`, `git diff`, `log`, `add` and `archive` that were a gap in round 0 (`a_second_command_after_the_cd`).
 
 ## Tests and the change that makes each fail
-`tests/issue122_unknown_option.rs` has 22 tests on the real gate, Full Access asked directly. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
+`tests/issue122_unknown_option.rs` has 25 tests on the real gate, Full Access asked directly. The changes of the last step are in the table at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
 
-**Round 2**, each change made alone:
+**Round 2**, each change made alone, on that round's `src` (the rows about the second look are gone with it):
 
 | Change | Fails |
 |---|---|
@@ -168,25 +213,11 @@ The `grep` line is a search, but `--inc` is an option `grep` knows and Atrium re
 | Only paths kept behind a `.`, `%` or `é` | the same |
 | `git grep`: an unlisted letter takes no path | the same |
 | The limit of 64 letters for known options too | the same |
-| The second look may spend all that is left | `a_long_line_of_values_in_two_folders` |
-| The folder after the `cd` read first | the same |
-| The second look reads every command | the same |
-| No second look | `a_second_command_after_the_cd`, `a_value_attached_behind_an_unknown_letter` |
-| A glob match looked up in both folders | `a_globbed_value_in_its_own_folder` |
 
-**No test fails** when these are taken out:
-- Absolute values, or glob matches, read again in the second look. That costs budget but changed no verdict I could build: P2 runs out first.
-- `may_name` for an attached path, with only `first_name_exists` in its place. `dev`'s own pass finds a protected name that isn't on disk. I kept it because the words in doubt use the same helper.
-- The cap on cutting attached values out of long words (not tried).
-
-**Round 1**, on that round's `src` (I didn't repeat these in round 2; `second_looks` has since gone):
+**Round 1**, on that round's `src` (not repeated since; four rows about `cd_stops` and `second_looks` are gone with them):
 
 | Change | Fails |
 |---|---|
-| `cd_stops = p1_unread` | `a_second_command_after_the_cd`, `after_a_cd`, `a_word_between_git_and_grep` |
-| `cd_stops`: any unknown option is enough to follow the `cd` | `a_cd_that_may_not_run` |
-| No `second_looks` | `where_the_line_started` |
-| `cd_in_doubt` always false | `where_the_line_started` |
 | `sed`'s reason not counted | `a_second_command_after_the_cd` |
 | No `git_grep_in_doubt` | `a_word_between_git_and_grep`, `a_git_grep_of_the_whole_home` |
 | `git grep`: `may_name_no_tree: false` | `a_hard_link_and_a_long_git_grep` |
@@ -222,11 +253,11 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo clippy --locked -j 3 -p atrium-core --all-targets -- -D warnings
 cargo fmt --all --check
 ```
-I ran the first (22 pass, 8 to 15 s), the unit tests of `policy::v4::paths` (134), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
+I ran the first (25 pass, 6 to 21 s), the unit tests of `policy::v4::paths` (135), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
 
 ## Not checked, and doubts
 - **Not run:** the full suite, any other integration test, anything on Linux, a release build. The times under "Cost" are from round 1.
-- `a_long_line_of_values_in_two_folders` looks for the length at which the second look runs out, since it depends on the temp folder's path. It also passed with a path 56 bytes longer.
+- `a_long_line_after_a_followed_cd` has fixed lengths, about halfway between the one where `4fe43799` lost the deny and the one where `dev` does. A longer temp path moves both; it also passed with one 64 bytes longer. A shorter one, as on Linux, only leaves more room.
 - The file counts above come from the budget's units, not from time, so they don't depend on the machine's speed. They do change with the length of the paths.
 - `a_big_tree_asks_as_without_the_option` needs 3,000 files to run the budget out. If the budget grows, it needs a bigger tree.
 - When the call's own pass runs out in one command, the commands after it aren't visited, and so not read in doubt either. The call asks (`X`), as on `dev`.
