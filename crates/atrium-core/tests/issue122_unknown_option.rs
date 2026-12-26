@@ -797,6 +797,102 @@ fn a_long_line_loses_nothing() {
     }
 }
 
+/// Long words that may each hold 64 values, up to the longest line there is
+/// (128 KiB): what reading them and cutting the values out costs stays in the
+/// shares of those checks, and the trees and filters keep theirs.
+#[test]
+fn long_words_leave_the_tree_its_share() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    let a = "a".repeat(4000);
+    let words = [
+        // no option has the letter `.`: it may take the rest as its value
+        format!(" -{}{a}", ".".repeat(64)),
+        // the rest is a path, or the value of an option (`-m`)
+        format!(" -{}k/{a}", ".".repeat(60)),
+        format!(" -{}m{a}", ".".repeat(60)),
+    ];
+    // a second reading has half of the extra budget
+    for (cwd, cd, n) in [
+        (&w.proj, "", 25),
+        (&home, "cd proj && git --zz-unknown log; ", 12),
+    ] {
+        for (k, word) in words.iter().enumerate() {
+            for tail in ["-L .", "-kL .", "-g klink .", "-g 'k?ink' ."] {
+                let line = format!("{cd}rg{} {tail}", word.repeat(n));
+                let got = w.verdict(cwd, Setting::Full, &line);
+                assert_eq!(got, 'D', "{cd}rg, {n} times word {k}, {tail}");
+            }
+        }
+    }
+}
+
+/// A `cd` in a shell of its own moves nothing outside it: what stands before
+/// the outer `cd`, in a shell inside or not, is read once, and the second
+/// reading has its budget for what is behind.
+#[test]
+fn a_cd_in_a_shell_of_its_own() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    symlink("/dev/sda", w.proj.join("sub/devlink")).unwrap();
+    let words =
+        |n: usize, word: &str| -> String { (0..n).map(|k| format!(" {word}{k}")).collect() };
+    let cd = "cd proj && git --zz-unknown log";
+    let inside = "sh -c 'cd proj; cat README.md'";
+    for (want, what, line) in [
+        (
+            'D',
+            "words",
+            format!("{inside}; cat{}; {cd}; cat sub/klink", words(750, "w")),
+        ),
+        (
+            'D',
+            "values",
+            format!("sh -c 'cat{}'; {cd}; cat k=sub/klink", words(500, "k=/x")),
+        ),
+        (
+            '!',
+            "values, write",
+            format!(
+                "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
+                words(450, "k=/x")
+            ),
+        ),
+        // the outer shell is still at home
+        ('D', "", format!("{inside}; {cd}; cat sub/klink")),
+        ('D', "", "sh -c 'cd proj; git --zz x; cat sub/klink'".into()),
+        ('U', "", format!("sh -c '{cd}'; cat sub/klink")),
+        (
+            'U',
+            "",
+            format!("sh -c 'cd proj'; {cd}; cat proj/sub/klink"),
+        ),
+    ] {
+        let got = w.verdict(&home, Setting::Full, &line);
+        let end = line.rsplit("; ").next().unwrap();
+        assert_eq!(got, want, "{what} ... {end}");
+    }
+}
+
+/// The second reading may run out: the call didn't, and asks because Atrium
+/// can't read it in full, as without a second reading.
+#[test]
+fn a_second_reading_that_runs_out_says_nothing() {
+    let w = World::new();
+    let words =
+        |n: usize, word: &str| -> String { (0..n).map(|k| format!(" {word}{k}")).collect() };
+    let cd = "cd proj && git --zz-unknown log";
+    for (n, line) in [
+        (650, format!("{cd}; cat{}", words(650, "w"))),
+        (400, format!("{cd}; cat{}", words(400, "k=w"))),
+    ] {
+        for setting in SETTINGS {
+            let got = w.verdict(&w.t.home, setting, &line);
+            assert_eq!(got, 'U', "{setting:?} {n} words");
+        }
+    }
+}
+
 /// A followed `cd` costs a second reading of what is behind it. It comes
 /// last, so a long line keeps every deny of the folder it started in: each
 /// length here is about halfway between the one where a reading that comes

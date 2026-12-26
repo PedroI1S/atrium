@@ -937,10 +937,13 @@ fn may_name(
     s: &mut Stage<'_>,
 ) -> Result<bool, Exhausted> {
     let bytes = word.literal_bytes();
+    let first = bytes.split(|&b| b == b'/').next().unwrap_or(&[]);
+    if first.len() > SEARCH_MAX_NAME {
+        return Ok(false);
+    }
     if first_name_exists(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {
         return Ok(true);
     }
-    let first = bytes.split(|&b| b == b'/').next().unwrap_or(&[]);
     s.budget.charge(probes.len() as u64 + 1)?;
     s.budget.charge_alloc(cwd.len() + first.len() + 1)?;
     let path = join_bytes(cwd, first);

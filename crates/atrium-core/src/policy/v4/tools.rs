@@ -1337,6 +1337,24 @@ enum Letter {
     Value { path: bool },
 }
 
+/// The rows of a table of `len` options by their short letter, the first of
+/// each. A look at every row for every letter of a long word would spend the
+/// budget before the search is read.
+fn by_letter<T: Copy, I: Iterator<Item = (Option<char>, T)>>(
+    len: usize,
+    rows: I,
+    budget: &mut ComputeBudget,
+) -> Result<impl Fn(char) -> Option<T> + use<T, I>, Exhausted> {
+    budget.charge(len as u64 + 128)?;
+    let mut table = [None; 128];
+    for (short, row) in rows {
+        if let Some(slot) = short.and_then(|c| table.get_mut(c as usize)) {
+            slot.get_or_insert(row);
+        }
+    }
+    Ok(move |c| table.get(c as usize).copied().flatten())
+}
+
 /// The most letters of a cluster whose value is only guessed at, the letter
 /// being unlisted, as D-P011 and `attached_values` read them.
 const TAIL_MAX_LETTERS: usize = 64;
@@ -1346,13 +1364,13 @@ const TAIL_MAX_LETTERS: usize = 64;
 /// `=` no tool has an option for: a path or a value has begun there. The
 /// readers that peel a cluster letter by letter (D-P011, `attached_values`)
 /// stop at the first that is no ASCII letter or digit, so only what is behind
-/// one is added here, and every path. One look at the table, of `rows`
-/// options, for each letter; `tok` is argv word `word`.
+/// one is added here, and every path. `letter` reads the table in one step
+/// ([`by_letter`]); `tok` is argv word `word`.
 fn attached_tails(
     tok: &str,
     word: usize,
     unlisted_is_path: bool,
-    (rows, letter): (usize, impl Fn(char) -> Letter),
+    letter: impl Fn(char) -> Letter,
     tails: &mut Vec<Tail>,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
@@ -1361,7 +1379,7 @@ fn attached_tails(
         if matches!(c, '/' | '=') {
             break;
         }
-        budget.charge(rows as u64 + 1)?;
+        budget.charge(1)?;
         unpeeled |= !c.is_ascii_alphanumeric();
         // (`-kf=<path>` is read as any `key=value` word is)
         let from = at + c.len_utf8();
@@ -1508,7 +1526,8 @@ fn git_grep_tails(
     else {
         return Ok(tails);
     };
-    let letter = |c| match list.all().find(|o| o.short == Some(c)).map(|o| o.arg) {
+    let short = by_letter(list.len(), list.all().map(|o| (o.short, o.arg)), budget)?;
+    let letter = |c| match short(c) {
         None => Letter::Unlisted,
         Some(OptArg::Bool | OptArg::Unread) => Letter::NoValue,
         Some(
@@ -1535,7 +1554,7 @@ fn git_grep_tails(
         let Some(tok) = word_as_str_budgeted(word, budget)? else {
             continue;
         };
-        attached_tails(tok, i, true, (list.len(), letter), &mut tails, budget)?;
+        attached_tails(tok, i, true, letter, &mut tails, budget)?;
     }
     Ok(tails)
 }
@@ -1586,6 +1605,8 @@ fn search_in_doubt(
     let mut found: Vec<(tools::FilterSpec, usize, usize, bool)> = Vec::new();
     let mut words: Vec<usize> = Vec::new();
     let mut tails: Vec<Tail> = Vec::new();
+    let flags = row.flags;
+    let short = by_letter(flags.len(), flags.iter().map(|f| (f.short, f)), budget)?;
 
     for i in 1..argc {
         let bytes = unit.argv[i].literal_bytes();
@@ -1624,15 +1645,14 @@ fn search_in_doubt(
         // or each letter of a cluster up to one that takes a value
         let long = tok.strip_prefix("--");
         if long.is_none() {
-            let letter = |c| match tools::flag_short(row.flags, c).map(|f| f.kind) {
+            let letter = |c| match short(c).map(|f| f.kind) {
                 None => Letter::Unlisted,
                 Some(FlagKind::Bool | FlagKind::Optional) => Letter::NoValue,
                 Some(FlagKind::Value(role)) => Letter::Value {
                     path: !matches!(role, ValueRole::Pattern | ValueRole::Text),
                 },
             };
-            let table = (row.flags.len(), letter);
-            attached_tails(tok, i, false, table, &mut tails, budget)?;
+            attached_tails(tok, i, false, letter, &mut tails, budget)?;
         }
         let mut letters = if long.is_some() { "" } else { &tok[1..] }.char_indices();
         loop {
@@ -1642,8 +1662,8 @@ fn search_in_doubt(
                     flag_long_budgeted(row.flags, &rest[..eq.unwrap_or(rest.len())], budget)?;
                 (flag, eq.map_or(tok.len(), |eq| 2 + eq + 1))
             } else if let Some((at, letter)) = letters.next() {
-                let flag = flag_short_budgeted(row.flags, letter, budget)?;
-                (flag, 1 + at + letter.len_utf8())
+                budget.charge(1)?;
+                (short(letter), 1 + at + letter.len_utf8())
             } else {
                 break;
             };
