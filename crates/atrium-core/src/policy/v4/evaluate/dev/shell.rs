@@ -4331,17 +4331,15 @@ fn read_env_options(
         }};
     }
     // every word from here on may be the command: `dev` tries each word
-    // behind an unknown option. The reading with the variables asks if there
-    // is one (here, or among the words of the wrappers before).
+    // behind an unknown option. The reading with the variables asks if one
+    // came before. (One among a wrapper's words: `read_env_argv` asks.)
     macro_rules! doubt {
         () => {
             doubt!("-Z".to_string())
         };
         ($unknown:expr) => {
             if !std::mem::replace(&mut doubt, true) {
-                if !unset && !spent(m, strings_bytes(out)) {
-                    opaque |= cache.env_vars || out.iter().any(|w| w.contains(VARS));
-                }
+                opaque |= !unset && cache.env_vars;
                 emit!($unknown);
             }
         };
