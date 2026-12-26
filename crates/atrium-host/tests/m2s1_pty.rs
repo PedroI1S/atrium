@@ -8,7 +8,9 @@ use std::io::{BufRead, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -179,6 +181,46 @@ impl Drop for KillOnDrop {
                 // start time just above.
                 unsafe { libc::kill(raw(identity.pid), libc::SIGKILL) };
             }
+        }
+    }
+}
+
+/// Imitates a build: 8 threads that start one process after another. Dropping it
+/// stops them and waits until they have ended, also when the test fails.
+struct Build {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Build {
+    fn start() -> Self {
+        // Made first, so that the threads end even if a later one can't start.
+        let mut build = Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+        };
+        for _ in 0..8 {
+            let stop = Arc::clone(&build.stop);
+            build.threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = Command::new("true").status();
+                }
+            }));
+        }
+        build
+    }
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut panicked = false;
+        for thread in self.threads.drain(..) {
+            panicked |= thread.join().is_err();
+        }
+        // A second panic would abort the run and hide the test's own failure.
+        if !std::thread::panicking() {
+            assert!(!panicked, "a thread of the build panicked");
         }
     }
 }
@@ -1117,18 +1159,7 @@ async fn s10_non_reading_shell_doesnt_block_output() {
 /// `Unverified` would block the worktree.
 #[tokio::test]
 async fn s10_close_is_verified_during_a_build() {
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let stop = std::sync::Arc::new(stop);
-    let builders: Vec<_> = (0..8)
-        .map(|_| {
-            let stop = std::sync::Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = Command::new("true").status();
-                }
-            })
-        })
-        .collect();
+    let build = Build::start();
     let mut cleanups = Vec::new();
     for _ in 0..10 {
         let mut terminal = Terminal::open(spec(
@@ -1138,11 +1169,90 @@ async fn s10_close_is_verified_during_a_build() {
         terminal.read_line_after("READY:").await;
         cleanups.push(terminal.pty.close(Duration::from_millis(20)).await);
     }
-    stop.store(true, Ordering::Relaxed);
-    for builder in builders {
-        builder.join().expect("builder");
-    }
+    drop(build);
     assert_eq!(cleanups, [Cleanup::Verified; 10]);
+}
+
+/// S10: the other side of the test above. A session that still has a process is
+/// never taken for an empty one while others start and exit all the time.
+///
+/// Its shell is gone, so nothing is killed, and `kill_recorded_session` looks at
+/// it again and again for 2 s: every one of those looks must notice the member.
+/// Once that is one process that stays, and once a chain of them, each of which
+/// starts the next one and exits.
+#[tokio::test]
+async fn s10_a_living_member_is_never_missed_during_a_build() {
+    /// The members end soon after this file is gone.
+    struct Running(PathBuf);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let build = Build::start();
+    for (what, member) in [
+        (
+            "one that stays",
+            "while [ -e running ]; do sleep 0.05; done",
+        ),
+        ("a chain", "[ -e running ] && /bin/sh ./member &"),
+    ] {
+        let mut home = Home::new();
+        std::fs::write(home.dir.join("member"), member).expect("write the script");
+        std::fs::write(home.dir.join("running"), "").expect("write the flag");
+        let mut command = Command::new("/bin/sh");
+        command
+            // The shell stays until its input ends.
+            .args(["-c", "/bin/sh ./member & read -r _"])
+            .current_dir(&home.dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid` may be called between `fork` and `exec`.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut shell = command.spawn().expect("start the shell");
+        let sid = shell.id();
+        home.sid = Some(sid);
+        // Dropped before the home folder, which waits for the members.
+        let running = Running(home.dir.join("running"));
+        let recorded = identify(sid).expect("identify").expect("the shell runs");
+        let deadline = Instant::now() + LONG;
+        while live_members(sid).iter().all(|pid| *pid == sid) {
+            assert!(Instant::now() < deadline, "{what}: no member");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(shell.stdin.take());
+        shell.wait().expect("reap the shell");
+
+        assert_eq!(
+            kill_recorded_session(&recorded),
+            Cleanup::Unverified,
+            "{what}"
+        );
+        // A chain may be between two processes in a single look of this test.
+        while live_members(sid).is_empty() {
+            assert!(Instant::now() < deadline, "{what}: it ended by itself");
+        }
+
+        drop(running);
+        assert_eq!(
+            kill_recorded_session(&recorded),
+            Cleanup::Verified,
+            "{what}"
+        );
+        assert!(live_members(sid).is_empty(), "{what}");
+    }
+    drop(build);
 }
 
 /// S10: a shell stuck on output that nobody reads, or with input stuck, is
