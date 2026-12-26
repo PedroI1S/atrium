@@ -1169,9 +1169,9 @@ fn evaluate_command(
 /// The second reading of a command line (issue 122): P2 with its `cd`s
 /// followed, for the commands behind the first of them, then their
 /// `key=value` words and `dev`'s checks of what they write, as in the first
-/// reading. What is found goes to `found`, whatever it is. `targets` become
-/// this reading's: a word the first one had no folder for gets its path
-/// here, so a scoped Deny rule still sees every target of the call.
+/// reading. What is found goes to `found`, whatever it is. `targets` get this
+/// reading's: a word behind the `cd`, which the first one had no folder for,
+/// has its path here, so a scoped Deny rule sees every target of the call.
 #[allow(clippy::too_many_arguments)]
 fn read_behind_cd(
     (units, effects, best_effort): (&[CommandUnit], &[ToolEffects], &[BestEffortUnit]),
@@ -1240,7 +1240,9 @@ fn read_behind_cd(
             TargetResolution::Unread(UnreadReason::UnknownCwd)
         );
         let unit = match &t.origin {
-            TargetOrigin::Operand { unit, .. } | TargetOrigin::Redirect { unit, .. } => unit.0,
+            TargetOrigin::Operand { unit, .. }
+            | TargetOrigin::Redirect { unit, .. }
+            | TargetOrigin::ImplicitCwd { unit: Some(unit) } => unit.0,
             _ => return true,
         };
         !(unknown && unit >= first && read[unit - first])
