@@ -33,7 +33,7 @@ use crate::policy::v4::paths::sensitive::{
     SSH_PROBES, fold_path_listed,
 };
 
-use super::shell::{self, Unit, base, own};
+use super::shell::{self, EnvRead, Unit, base, own};
 use super::words::{self, CwdState, Role, Use, Walk, WalkOpts, Words, lexical_resolve};
 use super::{spent, spent_alloc, strings_bytes};
 
@@ -77,6 +77,10 @@ pub(super) struct Analysis {
     /// directory, read before they were dropped (M1-57 round 2, review
     /// round 1, finding 2).
     pub(super) units_change_dir: bool,
+    /// How the texts of `env -S` were read, and whether an unknown variable
+    /// in one may change a command (issue 109).
+    pub(super) env: EnvRead,
+    pub(super) env_vars: bool,
 }
 
 /// The call facts `dev`'s checks read from its `PolicyInput`.
@@ -850,6 +854,10 @@ fn unknown_tok_dangerous(
         return true;
     }
     let b = base(tok, m);
+    // (issue 109: with a pipe before them, those that run what it holds)
+    if piped && shell::STDIN_SCRIPTS.contains(&&*b) {
+        return true;
+    }
     matches!(
         &*b,
         "eval"
@@ -974,16 +982,18 @@ fn resolve(word: &str, cwd: &Path, home: &Path, m: &mut ComputeBudget) -> PathBu
 /// each string of `ToolSubject::Unknown`), resolved lexically. `literal`:
 /// the call is not read in full (D-213), so `dev` also reads a `~` with
 /// quoting near it literally (D-212, `WalkOpts::literal_tilde`); otherwise
-/// its units keep no marks (`Unit::tilde`).
+/// its units keep no marks (`Unit::tilde`). `env`: how it reads the texts of
+/// `env -S` (issue 109).
 pub(super) fn analyze_line(
     line: &str,
     start: &Path,
     home: &Path,
     s: &Sensitive,
     literal: bool,
+    env: EnvRead,
     m: &mut ComputeBudget,
 ) -> Analysis {
-    let a = lex_line(line, start, Some((home, s)), literal, m);
+    let a = lex_line_as(line, start, Some((home, s)), literal, env, m);
     if a.overflow {
         return a;
     }
@@ -1006,16 +1016,34 @@ pub(super) fn lex_line(
     literal: bool,
     m: &mut ComputeBudget,
 ) -> Analysis {
+    lex_line_as(line, start, unknown, literal, EnvRead::AsBefore, m)
+}
+
+/// [`lex_line`] with the texts of `env -S` read as `env` says (issue 109).
+/// Any reading but `dev`'s own comes after it, so it leaves out the raw
+/// text, which that one has read.
+pub(super) fn lex_line_as(
+    line: &str,
+    start: &Path,
+    unknown: Option<(&Path, &Sensitive)>,
+    literal: bool,
+    env: EnvRead,
+    m: &mut ComputeBudget,
+) -> Analysis {
     let mut a = Analysis {
         start: start.to_path_buf(),
+        env,
         ..Analysis::default()
     };
-    a.raw.push(own(line, m));
+    if env == EnvRead::AsBefore {
+        a.raw.push(own(line, m));
+    }
     if line.len() > MAX_BYTES {
         a.overflow = true;
         return a;
     }
-    let l = shell::lex(line, m);
+    let (l, env_vars) = shell::lex_as(line, env, m);
+    a.env_vars = env_vars;
     if let Some((home, s)) = unknown
         && !l.unbounded_unknown_words.is_empty()
     {
@@ -1088,6 +1116,8 @@ pub(super) fn read_again(
     let mut a = Analysis {
         units: a.units,
         start: a.start,
+        env: a.env,
+        env_vars: a.env_vars,
         ..Analysis::default()
     };
     a.fixed_cwd = matches!(r, Reading::Commands | Reading::Words);
@@ -1371,7 +1401,7 @@ pub(super) fn analyze_line_kept(
         return a;
     }
     let (units0, alloc0) = (m.remaining_units(), m.remaining_alloc_bytes());
-    let a = analyze_line(line, start, home, s, literal, m);
+    let a = analyze_line(line, start, home, s, literal, EnvRead::AsBefore, m);
     let a = if a.overflow {
         let units_change_dir = shell::changes_dir(&a.units, m);
         Analysis {
@@ -2515,11 +2545,12 @@ fn is_interpreter(cmd: &str, m: &mut ComputeBudget) -> bool {
         )
 }
 
-pub(super) fn reads_stdin_as_code(eff: &[String], m: &mut ComputeBudget) -> bool {
-    reads_stdin_as_code_at(eff, 0, m)
+/// `env`: how the texts of `env -S` in its code are read (issue 109).
+pub(super) fn reads_stdin_as_code(eff: &[String], env: EnvRead, m: &mut ComputeBudget) -> bool {
+    reads_stdin_as_code_at(eff, 0, env, m)
 }
 
-fn reads_stdin_as_code_at(eff: &[String], depth: u8, m: &mut ComputeBudget) -> bool {
+fn reads_stdin_as_code_at(eff: &[String], depth: u8, env: EnvRead, m: &mut ComputeBudget) -> bool {
     let Some(first) = eff.first() else {
         return false;
     };
@@ -2559,7 +2590,7 @@ fn reads_stdin_as_code_at(eff: &[String], depth: u8, m: &mut ComputeBudget) -> b
                     || (!u.is_empty()
                         && !spent(m, strings_bytes(&u))
                         && u != eff
-                        && reads_stdin_as_code_at(&u, depth + 1, m))
+                        && reads_stdin_as_code_at(&u, depth + 1, env, m))
             }
         };
     }
@@ -2592,10 +2623,10 @@ fn reads_stdin_as_code_at(eff: &[String], depth: u8, m: &mut ComputeBudget) -> b
             return false;
         }
         for code in shell::shell_c_codes(eff, m) {
-            let l = shell::lex(&code, m);
+            let (l, _) = shell::lex_as(&code, env, m);
             for u in &l.units {
                 for e in u.readings() {
-                    if reads_stdin_as_code_at(e, depth + 1, m) {
+                    if reads_stdin_as_code_at(e, depth + 1, env, m) {
                         return true;
                     }
                 }
@@ -2826,8 +2857,8 @@ fn is_executor(eff: &[String], m: &mut ComputeBudget) -> bool {
     })
 }
 
-fn contains_downloader(body: &str, m: &mut ComputeBudget) -> bool {
-    let l = shell::lex(body, m);
+fn contains_downloader(body: &str, env: EnvRead, m: &mut ComputeBudget) -> bool {
+    let (l, _) = shell::lex_as(body, env, m);
     l.units.iter().any(|u| {
         u.eff
             .first()
@@ -4875,8 +4906,13 @@ impl<'a> Ctx<'a> {
                 hits.push("recursive-delete-outside-cwd", m);
             }
             // pipe-to-shell
-            if DOWNLOADERS.contains(&&*b) && u.pipe != 0 {
-                // in any reading of its wrappers (M1-18, K1)
+            // (either side in any reading of its wrappers: M1-18, K1)
+            if u.pipe != 0
+                && u.readings().any(|e| {
+                    e.first()
+                        .is_some_and(|w| DOWNLOADERS.contains(&&*base(w, m)))
+                })
+            {
                 if spent(m, a.units.len()) {
                     return hits.ids;
                 }
@@ -4884,14 +4920,14 @@ impl<'a> Ctx<'a> {
                     j > i
                         && v.pipe == u.pipe
                         && v.seg.piped
-                        && v.readings().any(|e| reads_stdin_as_code(e, m))
+                        && v.readings().any(|e| reads_stdin_as_code(e, a.env, m))
                 });
                 if downstream {
                     hits.push("pipe-to-shell", m);
                 }
             }
             if u.readings().any(|e| is_executor(e, m))
-                && u.subs.iter().any(|s| contains_downloader(s, m))
+                && u.subs.iter().any(|s| contains_downloader(s, a.env, m))
             {
                 hits.push("pipe-to-shell", m);
             }
@@ -5057,7 +5093,25 @@ impl<'a> Ctx<'a> {
     /// Whether P2 resolved an option value of unit `i`'s words (`value_flag`:
     /// `--output=…`, or a value attached to a short option) to a device.
     /// Each position's hook is read once; its length is charged first.
+    ///
+    /// P2 doesn't resolve the words `env -S` splits, so in that reading the
+    /// attached values are found here, with P2's option lists (issue 109).
     fn any_flag_value_device(&self, i: usize, eff: &[String], m: &mut ComputeBudget) -> bool {
+        use crate::policy::tools::OptValue;
+        use crate::policy::v4::tools::options::{self, WordRead};
+        if self.a.env != EnvRead::AsBefore
+            && let Ok(Some((read, _))) = options::read_strings(eff, m)
+            && read.words.iter().zip(eff).any(|((r, _), w)| match r {
+                WordRead::Options {
+                    attached: Some((at, kind)),
+                } if *kind != OptValue::Text => w.get(*at..).is_some_and(|v| {
+                    !v.is_empty() && self.is_device_as(Target::split(i, self.literal()), v, m)
+                }),
+                _ => false,
+            })
+        {
+            return true;
+        }
         let mut seen: HashSet<*const WordHook> = HashSet::new();
         for j in 1..eff.len() {
             if spent(m, 1) || spent_alloc(m, std::mem::size_of::<*const WordHook>() + 16) {
@@ -6003,7 +6057,7 @@ pub(super) fn raw_pipe_to_shell(t: &str, m: &mut ComputeBudget) -> bool {
             }
             let w = raw_words(&segment[at + 1..], m);
             let eff: Vec<String> = shell::unwrap(&w, m);
-            if reads_stdin_as_code(&eff, m) {
+            if reads_stdin_as_code(&eff, EnvRead::AsBefore, m) {
                 return true;
             }
         }
