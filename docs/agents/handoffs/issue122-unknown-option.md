@@ -1,145 +1,174 @@
-# issue122-unknown-option handoff
+# issue122-unknown-option handoff (after rework round 1)
 
-Verdicts are written as four letters: Home, Home with a prefix rule on the tool, Home with an Any rule, Full Access. `D` = credential hard deny, `A` = Allow, `U` = Ask because the call is Unread, `X` = Ask because a budget ran out.
+Verdicts are written as four letters: Home, Home with a prefix rule on the tool, Home with an Any rule, Full Access. `D` = credential hard deny, `!` = another hard deny (Atrium's own data, disk wipe), `A` = Allow, `U` = Ask because the call is Unread, `X` = Ask because a budget ran out. "Before" is `dev` as merged in `5bb616f1`.
 
-## Ordinary lines whose verdict changes
-**None newly asks**, in any preset. The change can only add hard denies.
+## For Pedro: ordinary lines that newly ask under Full Access (D-013)
+There are two kinds. In both, the same search **without** the unknown option already asks on `dev`.
 
-**Newly denied.** Each of these has an unknown option, or (`grep` family) an option after an operand:
+**1. A filter that selects a big tree, after an unknown option.** It ran before because the filter was thrown away. Measured with n `.rs` files in the project, 100 to a folder:
 
-| Kind | Example (project holds a link `sub/klink` to a key) | Before → after | Without the unknown option |
+| Line | `dev` | Branch |
+|---|---|---|
+| `rg -g '*.rs' foo .` and `grep -r --include='*.rs' foo .` (no unknown option) | asks from 1,050 files | the same |
+| `rg --zz -g '*.rs' foo .`, also without the `.`, also with `-g '!x'` | never asks (up to 9,000) | **asks from 1,350 files** |
+| `grep -r --zz --include='*.rs' foo .` | never asks | **asks from 1,350 files** |
+| `rg --zz -g '*.rs' -g '*.toml' foo .` | never asks | **asks from 1,300 files** |
+| `rg -g '*.rs' --zz foo .` (filter first) | asks from 525 files | the same |
+
+Still no ask at 9,000 files: `rg --zz foo .`, `rg --zz foo big .`, `rg --zz -g '*.toml' foo .`, `rg --zz -g '!x' foo .`, `rg --zz -g '*.rs' foo src`, `rg --zz foo *`, `grep --zz -rn foo .`, `git grep --zz foo`.
+
+The files were counted in steps of 50 (25 for the last row).
+
+**2. `git --zz x grep foo` in the home folder** (`UUUA` → `UUUU`). It may be a `git grep` of the whole home, which asks under Full Access. `git grep --zz foo` there is `UUUU` on `dev` too. In a project it still runs. The same goes for `git --zz log grep foo` and other lines with a word `grep` after an unknown option of `git` itself.
+
+## Newly denied ordinary lines
+Each has an unknown option, or (`grep` family) an option after an operand. The project holds a link `sub/klink` to a key.
+
+| Kind | Example | Before → after | Without the option |
 |---|---|---|---|
-| A filter after the option that selects a protected file, or a link to one, in the searched tree | `rg --zz -g '*' foo ~`, `grep -rn --exclude-from=.gitignore --include='k*' foo .` | UUUA → DDDD | DDDD |
-| The same, with several filters: each is checked alone | `rg --zz -g '**/*.js' -g '*link' foo .` | UUUA → DDDD | **UUUA** |
-| The same, for a `grep` option after the operands | `grep -rn foo . --include='k*'` | UUUA → DDDD | the same line with the option first is DDDD |
-| An unquoted `**` word that matches a protected file, as the search's first word or after an option | `rg --zz foo sub/**/*` | UUUA → DDDA | **UUUA** |
+| A filter after the option that selects a protected file | `rg --zz -g '*' foo ~`, `grep -rn foo . --include='k*'` | UUUA → DDDD | DDDD |
+| Several filters: each is checked alone (point 3 of the brief) | `rg --zz -g '**/*.js' -g '*link' foo .` | UUUA → DDDD | **UUUA** |
+| A case option in doubt: the filter is read both ways | `rg --zz --glob-case-insensitive -g '[!K]link' foo .`; `rg --glob-case-insensitive --zz --no-glob-case-insensitive -g KLINK foo .` | UUUA → DDDD | **AAAA** |
+| `foo` may be the option's value, `src` the pattern, and then the project is searched | `rg --zz foo -g klink src` | UUUA → DDDD | **AAAA** |
+| `foo` may be the option's value and the `**` word the pattern (D-P011) | `rg --zz foo sub/**/*`, `rg --zz foo -- sub/**/*`, `git grep --zz -n foo sub/**/*`, `git grep --zz=x foo sub/**/*` | UUUA → DDDA | **UUUA** |
+| `git --zz x grep …` that reads a protected file | `git --zz x grep --no-index sub/**/klink empty` | UUUA → DDDA | DDDA |
+| After a `cd` that is now followed past an unknown option of `git`, `sed` or `find` | `cd proj && git log --zz-unknown; cat sub/klink` | UUUU → DDDD | DDDD |
+| The same after a `sed` script Atrium can't clear, **with no unknown option** | `cd proj && sed 'w out' README.md; cat sub/klink` | UUUU → DDDD | (no option) |
 
-Rows 2 and 4 are stricter than the line without the option. Row 2 is point 3 of the brief: any one of the filters may be the option's value. In row 4 `foo` may be the option's value, and then `sub/**/*` is the pattern, which D-P011 checks.
+**Not newly denied any more** (they were in round 0): `rg --zz=x foo sub/**/*`, `rg --zz -n foo sub/**/*`, `rg --zz -e pat sub/**/*`, `rg src -e pat --zz -g klink`, `grep -r src -e pat --zz --include=klink`, and finding 7's lines (`cd proj & …`, `if false; …`, backticks, `echo "$X"; …`).
 
-A search whose readings all name another folder isn't denied for a file in the project: `rg --zz -e foo -g klink src` stays UUUA.
+## The findings
+"Test" names are in `tests/issue122_unknown_option.rs` unless they start with `p2_tests` or `tools::tests`.
+
+| # | Done | Test |
+|---|---|---|
+| 1 | Fixed. The protected names are matched on every tree with no folder needed on disk. A relative word that isn't there is kept when a protected name lies under it. | `a_protected_folder_that_is_not_there_yet` |
+| 2 | Fixed as decided: names on all trees first, then the walks; running out is `Exhausted`. | `a_big_tree_asks_as_without_the_option` (the renamed test), `a_big_tree_hides_no_link` |
+| 3 | Fixed. After an unknown option of `git` itself, every later word that may be the subcommand is looked at; if one is `grep`, the unit is a `git grep` too. | `a_word_between_git_and_grep`, `a_git_grep_of_the_whole_home` |
+| 4 | Fixed in `evaluate.rs` (below). | `a_second_command_after_the_cd`, `after_a_cd` |
+| 5 | Fixed: a `git grep` in doubt may name no tree, so the folder is walked. | `a_hard_link_and_a_long_git_grep` |
+| 6 | Fixed: the old accounting is back. | `p2_tests::issue122_d_p011_has_less_after_a_costly_unit` |
+| 7 | Fixed by the same change as 4; `hits_past_git_grep` is gone. | `a_cd_that_may_not_run` |
+| 8 | Fixed: each (id, source) is kept once, and D-P011's words have `SEARCH_UNITS`. The test covers the first; nothing tests the second. | `p2_tests::issue122_the_second_reading_repeats_nothing` |
+| 9 | Fixed: no second walk where the call's own did it, and one extra budget in all (below). The test covers the walk. | the same |
+| 10 | Fixed: a set of 32 readings keeps the operands apart from "an option gave the pattern". | `an_ordinary_search_keeps_its_verdict`, `tools::tests::a_search_is_read_in_doubt_only_with_an_unknown_option` |
+| 11 | This text is corrected, except for the two points below. | |
+
+**Rejected, measured:**
+- **Finding 11.1, `cp`.** `cp --zz-unknown .npmrc ~` and `cp --zz-unknown klink sub` are `DDDD` on `dev` and on the branch. `install` and `ln` do have the gap.
+- **Finding 11.3, `rg --zz foo -- sub/**/*`.** It is rightly denied (`DDDA`): `--zz` may take `foo`, and then the first word after `--` is the pattern. The other three lines of that point were wrong denies and are fixed.
+
+**Found while testing:** a line with some hundred `-e w` words spent the folder opens that all walks of a call share, so `rg --zz` + 500 × `-e w` + `-L .` asked (`X`) though the plain line is denied. Fixed (`walk_ran_short`), test `a_long_line_loses_nothing`.
 
 ## What changed
-A search with an unknown option was read as "every word is a path", its filters after the option were dropped, and the call was only Unread. It still is, but the search is now also read **in doubt**, and what that finds is added.
+- **`v4/evaluate.rs`**: an option the runner hook doesn't know (`git`, `sed`, `find`) no longer stops a `cd` from being followed (`cd_stops`). Any other Unread part of P1 still does, and so does running out. The call stays Unread as before.
+- **Both looks are kept.** A line `dev` denied because a word was looked up in the start folder must stay denied. So after such a `cd`, each word is looked up in the new folder and, for hard denies only, in the folder before the first `cd`. For `key=value` words this is a second call of `resolve_kv_hard_deny_aliases` (`second_looks`). Test: `where_the_line_started`.
+- **`sed`**: its table gives one reason both for an unknown option and for a script it can't clear, so both stop counting. Either way `sed` is a child and can't move the shell.
+- **`v4/tools.rs`, `tools/options.rs`, `tools/trees.rs`**: `Readings`, `git_grep_in_doubt`, and which words D-P011 must check.
+- **`v4/paths/command.rs`, `searches_in_doubt`**: runs once per call, after the call's own checks, in four stages: (1) protected names against the filters on every tree, (2) D-P011's words, (3) paths, only those the call's own pass didn't cover, (4) the filters' walks, plain names before patterns. It only adds hard denies, and `Exhausted` when a stage runs out.
+- **`v4/paths/recursive.rs`**: `names_over_probes`, `filter_name_hits`, `walk_filters_alone`.
 
-- **`v4/tools.rs`, `read_search_in_doubt`**: one pass over the words that follows every reading at once. An unknown option takes no value, the rest of its word, or the next word. The state is a set of at most 16 readings (`Readings`). It gives the filters the effects leave out, whether some reading is recursive or follows links, and whether some reading names no tree (then the cwd is searched). It returns `None` when every option is known and in its place.
-- **`v4/paths/command.rs`, `check_search_in_doubt`** checks three things: the paths and trees with the wider recursion and links; each filter alone on each tree; and D-P011's word check on the words that became paths. The last keeps `HitSource::SearchWord`, so it stays off under Full Access.
-- **`hits_past_git_grep`**: a `git grep` Atrium can't read counts as one of P1's Unread parts, and then no `cd` of the line is followed. Such a line, if it has a `cd`, is read once more with its `cd`s followed; only the hard denies of that reading count.
-- **`v4/paths/recursive.rs`, `check_filters_alone`** and **`v4/tools/trees.rs`, `git_option_unknown`** are small helpers.
+**Only moved, for the reviewer:** in `recursive.rs`, the body of `check_filter_on_root_inner` is now `walk_selected` and `match_probes`, with `probe_matcher` and `match_hard_deny_probes` cut out of it. In `command.rs`, `SearchWords` holds the old `search_*` fields, and `first_name_exists` and `subject_targets` were cut out of other functions. The rest of the diff there is new behaviour.
 
-**Why no verdict gets weaker.** The old reading runs as before, on the same budget and caps. From the new checks only `HardDenyHit` results are kept and appended. A new check that runs out says nothing, so it can't turn an Allow into an Ask either.
+## Budgets: one extra, and the sentence of §8 that would change
+The searches in doubt have **one** extra budget as large as the call's, in fixed shares: 1/4 names, 1/8 words, 1/4 paths, the rest filters. So the worst case is 2 budgets (it was 4, or 8). Each stage also has fresh filesystem caps.
 
-### For the reviewer: what only moves in `paths/command.rs`
-The diff is about 650 lines added and 160 removed. No behaviour change is intended in these parts:
-- The `search_*` fields of `ExecCtx` are now `struct SearchWords`. `search_word_hits` and `check_search_word` do the same with it.
-- `first_name_exists` was cut out of `search_word_hits`, `subject_targets` out of `last_known_checks`.
-- The body of `resolve_command_targets_impl` is now `resolve_as_read`; the old name calls it and adds `hits_past_git_grep`.
+The sentence (`docs/contracts/m1-policy-rev4.md`, §8): "**One compute budget per check,** shared by lexing, unwrapping, expansion, matching and the best-effort pass." I didn't touch it. It would need "…; a search with an option Atrium can't read has one more, of the same size, for its other readings".
 
-New: `InDoubt`, `Share`, `check_search_in_doubt`, `doubt_roots`, `doubt_path_hits`, `doubt_filter_hits`, `is_cwd`, `keep_hard_denies`, `hits_past_git_grep`, and the call in `exec_unit_sequence`.
+I also built both ways of staying inside the one budget:
 
-## The issue's table, measured
-Real gate, macOS, before = `41759b67`. At the project unless the line has a `cd`; those start in HOME.
+| | One extra budget (branch) | 1/4 set aside, only that | 1/4 set aside, plus what the call's pass leaves |
+|---|---|---|---|
+| `rg --zz -g '*.rs' foo .` asks from | 1,350 files | 300 or fewer | 1,100 |
+| `rg --zz -g '*.rs' -g '*.toml' foo .` asks from | 1,300 | 300 or fewer | 1,050 |
+| `rg -g '*.rs' --zz foo .` asks from (`dev`: 525) | 525 | see below | see below |
+| `rg --zz` + 2,000 × `-e w` with `-L .`, `-g klink .` or `-g 'k?ink' .` (plain: denied) | denied | not measured | **asks: the hard deny is lost** |
 
-| Line | Before | After |
-|---|---|---|
-| `grep -r --include=.npmrc token ~` | DDDD | DDDD |
-| `grep -r --exclude-from x --include=.npmrc token ~` | UUUA | DDDD |
-| `grep -r --exclude-from x --include=klink foo .` | UUUA | DDDD |
-| `rg -g .npmrc token ~` | DDDD | DDDD |
-| `rg --zz-unknown -g .npmrc README.md ~` | UUUA | DDDD |
-| `rg --ignore-file x -g .npmrc token ~` | UUUA | DDDD |
-| `rg -e '^' --ignore-file x -g klink .` | UUUA | DDDD |
-| `grep -e '^' --label sub/**/klink empty` | DDDA | DDDA |
-| `grep --exclude-from x -e '^' --label sub/**/klink empty` | UUUA | DDDA |
-| `rg --ignore-file x -e '^' -m sub/**/klink empty` | UUUA | DDDA |
-| `git grep --no-index -f x -e '^' --max-depth sub/**/klink empty` | UUUA | DDDA |
-| `cd proj && grep --exclude-from x -dsub/klink '^' empty` | UUUU | DDDU |
-| `cd proj && rg --ignore-file x -msub/klink '^' empty` | UUUU | DDDU |
-| `cd proj && git grep --no-index -f x -msub/klink '^' empty` | UUUU | DDDU |
-| `cd proj && git grep --no-index -f x '^' sub/klink` | UUUU | DDDD |
-| `cd proj && git grep --no-index --zz x README.md; cat sub/klink` | UUUU | DDDD |
+For the third row I took 1/4 from the call's own pass, which both ways have to do, and left the rest as on the branch: it then asks from 400 files.
 
-The `grep` rows of `the_lines_of_the_issue` are the same for `egrep`, `fgrep`, `zgrep`, `ggrep` and `rgrep`.
-
-**A wider comparison** (scratch, not in the branch): 31 lines, 17 forms of the option, in every place, in Home and under Full Access, at the project and after a `cd`. Before, 2,176 of the 8,092 lines that should be denied weren't; after, none. Every verdict that changed became `D`. This ran on `b8d118ba`. After the later change to `Readings` I ran another matrix (the 30 lines of `DENIED`, 21 forms, same places): none lost. I didn't repeat the comparison of the non-denied lines there; the tests' ordinary lines cover it.
-
-**More lines that were lost and are now denied:** letters after an unknown one (`grep -kR '^' .`, `rg -kL '^' .`, `rg -kgklink '^' .`: UUUA → DDDD), and options after an operand (`grep -r token ~ --include=.npmrc`: UUUA → DDDD; `grep sub/**/klink empty -n`: UUUA → DDDA).
-
-**Not a gap:** `grep --unknown=sub/**/klink '^' empty` stays UUUA. The shell doesn't expand that word, and it isn't denied with a known `--label=` either.
+So one budget makes more ordinary lines ask, and in the last column loses hard denies. That is why I kept the extra one.
 
 ## Cost
-- Only a search with an unknown or late option pays. Any other line pays a look at its effects.
-- Reading in doubt is linear in the line: each word is charged its length plus 64 before it is read.
-- The paths, the filters and the words each have a budget as large as the call's, and fresh caps. All are per line, not per command. A doubtful `git grep` with a `cd` adds one more reading, on its own budget, with its own three.
-- **So the worst case is about 4 budgets instead of 1, or 8 with such a `git grep`.** §8 of the contract says "one compute budget per check". These run beside it, because sharing it would make ordinary searches newly ask. If the contract should say so, that is a contract change for you.
-- An ordinary line doesn't become Exhausted: running out here is silent. The price is that a filter in a very big tree may go unchecked. Names are checked before patterns, on every tree, so that `-g '*.rs'` can't use up the budget of `-g .npmrc`.
+- A line with no search that has an Unread reason pays only a look at its effects.
+- Any search with an Unread reason is read once more (128 units per word plus its length), also when the reason isn't an unknown option (`rg -t rust foo .`, `grep -r --exclude='*.log' foo .`). It then stops.
+- A line with a `cd` followed past an unknown option looks its words up in two folders.
 
-Measured, debug build, busy machine (load 12), best of 5, Home; 9,000 files in the project:
+Debug build, Full Access, 9,000 files, busy machine:
 
-| Line | Before | After |
+| Line | `dev` | Branch |
 |---|---|---|
-| `rg foo .` (no unknown option) | 10 ms | 16 ms (noise, I think: this line does no new work) |
-| `rg --zz foo .` | 18 ms | 42 ms |
-| `rg --zz -g '*.rs' foo .` | 17 ms | 271 ms |
-| `rg --zz` + 200 filters | 57 ms | 244 ms |
-| `rg --zz` + 1,300 `-e` | 138 ms | 351 ms |
-| 100 × `rg --zz -g '*.rs' foo .` | 82 ms | 396 ms |
-| `rg --zz` + 1,300 filters and folders (25 KB) | 161 ms | 791 ms |
+| `rg foo .` | 27 ms (noisy) | 10 ms |
+| `rg --zz foo .` | 43 ms (noisy) | 15 ms; round 0 walked twice |
+| `rg --zz -g '*.rs' foo .` | 52 ms | 97 ms |
+| `rg --zz` + 1,000 × `-e w` | 105 ms | 120 to 205 ms |
+| `rg --zz` + 2,000 × `-e w` | 150 ms | 210 to 257 ms |
 
-An earlier, noisier run on `b8d118ba` had lines of 20 to 30 KB at up to 920 ms (394 ms before).
+## Point 8: the same gap in other tools, for a new issue
+Measured with `sub/klink` and `.npmrc` in place, the same on `dev` and on the branch. Not touched here:
 
-## Point 8: the same gap elsewhere
-Measured with `--zz-unknown`, `--zz-unknown=x` and `--zz-unknown x`.
+| Line | Verdict | Without the option |
+|---|---|---|
+| `install --zz-unknown .npmrc ~` | UUUA | DDDD |
+| `install --zz-unknown klink sub` | UUUA | DDDD |
+| `ln --zz-unknown .npmrc ~` | UUUA | DDDD |
+| `ln --zz-unknown -s ../../.ssh/id_rsa sub/x` | UUUA | DDDD |
+| `git --zz-unknown x diff --no-index ~/.local/share empty` | UUUA | !!!! |
 
-- **At the project, none found**: `find`, `fd`, `ls`, `tree`, `tar`, `cp`, `rsync`, `sed`, `awk`, `cat`, `head`, `sort`, `wc`, `diff`, `zip`, `jq`, `curl`, `xxd`, `ln`, `mv`, `chmod`, `du`, `tee`, `dd`, `base64`, `xargs`, `git diff`, `log`, `add`, `archive`.
-- **After a `cd`, these lose a hard deny (DDDD → UUUU). Not fixed; they need a new issue:**
-  - `cd proj && sed --zz-unknown -n p sub/klink`
-  - `cd proj && git diff --no-index --zz-unknown sub/klink README.md`
-  - `cd proj && git log --zz-unknown -- sub/klink`
-  - `cd proj && git add --zz-unknown sub/klink`
-  - `cd proj && git archive --zz-unknown --add-file=sub/klink HEAD`
-  - `cd proj && git diff --zz-unknown; cat sub/klink`
+By reading, the first four come from `derived_names`, which gives up at an unknown option. `cp` is not affected on these lines.
 
-  They ask, and never run by themselves, also under Full Access (a `cd` always asks, D-219). Cause: in `v4/evaluate.rs` the Unread reasons of a conditional runner (`git`, `sed`) count as P1 Unread, and then no `cd` is followed. A fix there would also replace `hits_past_git_grep`.
+**Now right through `evaluate.rs`:** the lines after a `cd` with `sed`, `find`, `git diff`, `log`, `add` and `archive` that were a gap in round 0 (`a_second_command_after_the_cd`).
 
-## Tests and the change that must make each fail
-`crates/atrium-core/tests/issue122_unknown_option.rs` (10 tests, real gate, Full Access asked directly). With `src` of `41759b67`, 9 fail; `an_ordinary_search_keeps_its_verdict` passes, as it should.
+## Tests and the change that makes each fail
+`tests/issue122_unknown_option.rs` has 19 tests on the real gate, Full Access asked directly. With `dev`'s `src`, 17 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
 
-I made each of these changes and saw the named tests fail. The ones marked * I made on the code of `1e0a47c0`, before `Readings`; the lines they change are the same now.
+I made each change below on the final `src`, one at a time, and saw these fail:
 
 | Change | Fails |
 |---|---|
-| `check_search_in_doubt`: drop the call of `doubt_filter_hits` * | all but `an_ordinary_search_keeps_its_verdict` |
-| Drop the call of `doubt_path_hits` * | `letters_after_an_unknown_one`, `a_long_line_loses_nothing` |
-| Skip the loop with `out.words.check` * | `the_lines_of_the_issue`, `after_a_cd`, `an_option_after_an_operand`, `whatever_its_value_looks_like`, `wherever_the_option_stands` |
-| `search_word_hits`: don't set `HitSource::SearchWord` * | `the_lines_of_the_issue`, `after_a_cd`, `an_option_after_an_operand` |
-| `hits_past_git_grep`: always return nothing * | `after_a_cd` |
-| Push `Exhausted` when `doubt_filter_hits` runs out * | `a_big_tree_is_no_new_ask` |
-| `filters: [patterns, names]` * | `a_big_tree_is_no_new_ask` |
-| `case_in_doubt` always false * | `a_filter_after_it_only_adds` |
-| `doubt_path_hits`: `&[]` for `&eff.filters` * | `a_filter_after_it_only_adds` |
-| `doubt_roots`: no `first_name_exists` skip * | `a_long_line_loses_nothing` |
-| `search_in_doubt`: `break` at an unknown letter * | `letters_after_an_unknown_one` |
-| Drop `doubt \|= operand_seen && tool_name != "rg"` * | `an_option_after_an_operand` |
-| `may_name_no_tree: true` | `an_ordinary_search_keeps_its_verdict` |
-| `may_name_no_tree: false` | `a_filter_after_it_only_adds`, `after_a_cd`, `whatever_its_value_looks_like`, `wherever_the_option_stands` |
-| An unknown option always takes the next word | 7 tests, among them `the_lines_of_the_issue` and `wherever_the_option_stands` |
-| Push `Exhausted` for every search in doubt * | `an_ordinary_search_keeps_its_verdict` |
+| `cd_stops = p1_unread` | `a_second_command_after_the_cd`, `after_a_cd`, `a_word_between_git_and_grep` |
+| `cd_stops`: any unknown option is enough to follow the `cd` | `a_cd_that_may_not_run` |
+| No `second_looks` | `where_the_line_started` |
+| `cd_in_doubt` always false | `where_the_line_started` |
+| `sed`'s reason not counted | `a_second_command_after_the_cd` |
+| No `git_grep_in_doubt` | `a_word_between_git_and_grep`, `a_git_grep_of_the_whole_home` |
+| `git grep`: `may_name_no_tree: false` | `a_hard_link_and_a_long_git_grep` |
+| `git grep`: no D-P011 words | 5 tests, among them `the_lines_of_the_issue` |
+| No `filter_names` before the walks | `a_protected_folder_that_is_not_there_yet`, `a_big_tree_asks_as_without_the_option` |
+| `may_name`: only what is on disk | `a_protected_folder_that_is_not_there_yet` |
+| Missing words not skipped | `a_long_line_loses_nothing` and 2 more |
+| A stage that runs out says nothing | `a_big_tree_asks_as_without_the_option` |
+| Patterns walked before names | `a_big_tree_asks_as_without_the_option` |
+| No filter walks | 8 tests |
+| No words stage | 7 tests |
+| No paths stage | `letters_after_an_unknown_one`, `a_big_tree_hides_no_link`, `a_long_line_loses_nothing`, `a_hard_link_and_a_long_git_grep` |
+| `reads_more` ignored | `letters_after_an_unknown_one`, `a_big_tree_hides_no_link` |
+| Every path looked at twice | `p2_tests::issue122_the_second_reading_repeats_nothing` |
+| Every hit kept | the same |
+| No `walk_ran_short` | `a_long_line_loses_nothing` |
+| Finding 6's accounting | `p2_tests::issue122_d_p011_has_less_after_a_costly_unit` |
+| `names_no_tree`: a later pattern changes nothing | `an_ordinary_search_keeps_its_verdict`, `a_search_is_read_in_doubt_only_with_an_unknown_option` |
+| D-P011 checks every word | `an_ordinary_search_keeps_its_verdict` |
+| Sure filters dropped in the paths stage | `a_sure_filter_narrows_the_doubt` |
+| `case_in_doubt` always false | `a_filter_after_it_only_adds` |
+| A late `grep` option is no doubt | `an_option_after_an_operand` |
 
-`v4/tools/tests.rs`: `a_search_is_read_in_doubt_only_with_an_unknown_option`. I made no change against this one. By reading, it fails when `if !doubt { return Ok(None) }` goes, or with either `may_name_no_tree` change above.
+**A wider comparison with `dev`** (scratch, not in the branch): 27,900 lines × 4 settings. They pair 19 first commands (`git`, `sed`, `find`, `rg`, …, with and without an unknown option) with 45 second ones, joined by `;`, `&&` and `|`, and with `;` in the other order, after 8 forms of `cd`; plus 180 `git … grep` lines in 3 folders. No verdict got weaker. The only new asks under Full Access are `git --zz x grep` and its like in the home folder. The product code has not changed since.
+
+Another 272 lines ran a search of a big tree after the followed `cd`, before or after a deny in the start folder: none lost.
 
 ## To verify
 ```
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core --test issue122_unknown_option
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core --lib policy::v4
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core
-env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo clippy --locked -j 3 -p atrium-core --all-targets
+env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo clippy --locked -j 3 -p atrium-core --all-targets -- -D warnings
 cargo fmt --all --check
 ```
-I ran the first (10 pass, about 12 s), the unit tests of `policy::v4::paths` (132) and `policy::v4::tools` (19), clippy and fmt: all clean.
+I ran the first (19 pass, about 6 s), the unit tests of `policy::v4::paths` (134), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
 
 ## Not checked, and doubts
-- **Not run:** the full suite, any other integration test, the comparison with `dev`, anything on Linux, a release build. The branch isn't merged with the `dev` that has #28, so nothing was measured together with it.
-- `a_big_tree_is_no_new_ask` makes 3,000 files and needs `rg -g '*.rs' foo .` to run out (`XXXX`). If the caps grow, that line of the test needs a bigger tree.
-- A pattern filter in a very big tree can still go unchecked, silently. The search then keeps its old verdict: Ask, or Allow under Full Access.
-- `hits_past_git_grep` reads the `cd`s as if P1 had no Unread part, also when another command of the line caused one. So a line with a doubtful `git grep` can be denied for a path that only counts if the `cd` works. It asked before.
-- `hits_past_git_grep` doesn't run when P1 found parentheses it can't read (`p1_parens`). I measured no such line.
+- **Not run:** the full suite, any other integration test, anything on Linux, a release build, the branch merged with today's `dev` (#120, #123).
+- The file counts above come from the budget's units, not from time, so they don't depend on the machine's speed. They do change with the length of the paths.
+- `a_big_tree_asks_as_without_the_option` needs 3,000 files to run the budget out. If the budget grows, it needs a bigger tree.
+- When the call's own pass runs out in one command, the commands after it aren't visited, and so not read in doubt either. The call asks (`X`), as on `dev`.
+- `rg --zz` + 500 or more `-e w` with a harmless `src` asks (`X`) on `dev` and on the branch, though the plain line is allowed. Not changed.
