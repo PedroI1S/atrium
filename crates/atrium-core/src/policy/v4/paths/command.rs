@@ -18,9 +18,11 @@ use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
 use crate::policy::v4::paths::recursive::{
     check_filter_on_root, check_recursive_root_impl, check_root_holds_protected,
-    check_tree_root_impl, filter_name_hits, holds_probe, names_over_probes, walk_filters_alone,
+    check_tree_root_impl, filter_name_hits, names_over_probes, walk_filters_alone,
 };
-use crate::policy::v4::tools::{SearchDoubt, read_search_in_doubt, unknown_runner_options};
+use crate::policy::v4::tools::{
+    SearchDoubt, read_search_in_doubt, unknown_runner_options, vec_push_budgeted,
+};
 
 /// The tool a recursive unit names when it reads whole trees rather than
 /// searching them: P3 gives every search a filter dialect, and the tree
@@ -34,9 +36,9 @@ use crate::policy::v4::paths::resolve::{
     join_bytes, resolve_literal_impl, resolve_word_literal, word_entry_path, word_spelling,
 };
 use crate::policy::v4::paths::sensitive::{
-    ChargedRecord, RootAliases, SharedSensitive, extend_charged, fold_path_listed,
-    lexical_spelling, origin_to_part, other_spellings, push_charged, push_target_records,
-    under_bytes,
+    ChargedRecord, RootAliases, SharedSensitive, extend_charged, fold_listed_component,
+    fold_path_listed, lexical_spelling, origin_to_part, other_spellings, push_charged,
+    push_target_records, under_bytes,
 };
 
 #[derive(Debug, Clone)]
@@ -668,14 +670,19 @@ fn searches_in_doubt(
         if finished {
             expanded_roots(out, &mut searches, &mut s.budget)?;
         }
+        let mut ways = Ways {
+            probes: &probes,
+            cwd: None,
+            names: Vec::new(),
+        };
         for search in &mut searches {
-            doubt_roots(search, !finished, start, &probes, s)?;
+            doubt_roots(search, !finished, start, &mut ways, s)?;
         }
         for search in &searches {
             filter_names(search, &probes, s)?;
         }
         for search in &searches {
-            tail_path_hits(search, start, &probes, s)?;
+            tail_path_hits(search, start, &mut ways, s)?;
         }
         Ok(())
     });
@@ -848,11 +855,11 @@ fn expanded_roots<'a>(
 /// with `globs`: P2 may have expanded them) and, for a tree search, the cwd
 /// (D-P010); then keeps each path once. The roots found before the budget is
 /// spent stay.
-fn doubt_roots(
-    search: &mut DoubtedSearch<'_>,
+fn doubt_roots<'a>(
+    search: &mut DoubtedSearch<'a>,
     globs: bool,
-    start: &[u8],
-    probes: &[(Vec<u8>, &'static str)],
+    start: &'a [u8],
+    ways: &mut Ways<'a, '_>,
     s: &mut Stage<'_>,
 ) -> Result<(), Exhausted> {
     let unit = search.unit.index;
@@ -875,7 +882,7 @@ fn doubt_roots(
             // most words of a long line are options and their values, which
             // name nothing here: one `lstat` each, so they can't spend the
             // budget before the tree that is searched
-            if !anywhere && !w.has_unquoted_glob() && !may_name(w, from.0, probes, s)? {
+            if !anywhere && !w.has_unquoted_glob() && !may_name(w, from.0, ways, s)? {
                 continue;
             }
         }
@@ -948,12 +955,38 @@ pub(super) fn longer_than_a_name(
     Ok(name.is_ascii())
 }
 
+/// The names in a folder on the way to a protected name: none in most. Kept
+/// for the last folder asked about, since folding its path for every word of
+/// a long line would cost more than the look at the disk does.
+struct Ways<'c, 'p> {
+    probes: &'p [(Vec<u8>, &'static str)],
+    cwd: Option<&'c [u8]>,
+    names: Vec<&'p [u8]>,
+}
+
+impl<'c, 'p> Ways<'c, 'p> {
+    fn of(&mut self, cwd: &'c [u8], s: &mut Stage<'_>) -> Result<&[&'p [u8]], Exhausted> {
+        s.budget.charge(cwd.len() as u64 + 1)?;
+        if self.cwd != Some(cwd) {
+            let folded = fold_path_listed(cwd, s.protected.folds, &mut s.budget)?;
+            s.budget.charge(self.probes.len() as u64)?;
+            self.names.clear();
+            let below = (self.probes.iter()).filter_map(|(p, _)| under_bytes(p, &folded));
+            for name in below.filter_map(|rest| rest.split(|&b| b == b'/').next()) {
+                vec_push_budgeted(&mut self.names, name, &mut s.budget)?;
+            }
+            self.cwd = Some(cwd);
+        }
+        Ok(&self.names)
+    }
+}
+
 /// Whether the relative path `word` may name something in `cwd`: its first
 /// name is there, or is on the way to a protected name that isn't there yet.
-fn may_name(
+fn may_name<'a>(
     word: &Word,
-    cwd: &[u8],
-    probes: &[(Vec<u8>, &'static str)],
+    cwd: &'a [u8],
+    ways: &mut Ways<'a, '_>,
     s: &mut Stage<'_>,
 ) -> Result<bool, Exhausted> {
     let bytes = word.literal_bytes();
@@ -964,11 +997,13 @@ fn may_name(
     if first_name_exists(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {
         return Ok(true);
     }
-    s.budget.charge(probes.len() as u64 + 1)?;
-    s.budget.charge_alloc(cwd.len() + first.len() + 1)?;
-    let path = join_bytes(cwd, first);
-    let folded = fold_path_listed(&path, s.protected.folds, &mut s.budget)?;
-    Ok(holds_probe(&folded, probes))
+    let ways = ways.of(cwd, s)?;
+    if ways.is_empty() {
+        return Ok(false);
+    }
+    s.budget.charge(ways.len() as u64)?;
+    let folded = fold_listed_component(first, s.protected.folds, &mut s.budget)?;
+    Ok(ways.contains(&folded.as_slice()))
 }
 
 /// The value of a [`Tail`](crate::policy::v4::tools::Tail) as a word of its
@@ -988,10 +1023,10 @@ fn tail_word(
 
 /// The hard denies of the paths attached to an option behind an unknown
 /// letter (`rg -kf<path>`): files the search reads.
-fn tail_path_hits(
-    search: &DoubtedSearch<'_>,
-    start: &[u8],
-    probes: &[(Vec<u8>, &'static str)],
+fn tail_path_hits<'a>(
+    search: &DoubtedSearch<'a>,
+    start: &'a [u8],
+    ways: &mut Ways<'a, '_>,
     s: &mut Stage<'_>,
 ) -> Result<(), Exhausted> {
     for tail in search.doubt.tails.iter().filter(|t| t.path) {
@@ -1002,7 +1037,7 @@ fn tail_path_hits(
         let Some((cwd, written)) = anywhere.or(search.cwd) else {
             continue;
         };
-        if !may_name(&word, cwd, probes, s)? {
+        if !may_name(&word, cwd, ways, s)? {
             continue;
         }
         let target = crate::policy::v4::paths::resolve_word_target(

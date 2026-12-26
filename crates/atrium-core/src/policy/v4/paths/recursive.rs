@@ -409,16 +409,12 @@ pub(crate) fn names_over_probes(
     )?;
     for name in std::iter::once(folded).chain(spellings.into_iter().map(|(_, f)| f)) {
         budget.charge((probes.len() + names.len()) as u64 + 1)?;
-        if !names.contains(&name) && holds_probe(&name, probes) {
+        let below = |(p, _): &(Vec<u8>, _)| under_bytes(p, &name).is_some();
+        if !names.contains(&name) && probes.iter().any(below) {
             push_charged(names, name, budget)?;
         }
     }
     Ok(())
-}
-
-/// Whether one of `probes` is `folded`, or lies under it.
-pub(crate) fn holds_probe(folded: &[u8], probes: &[(Vec<u8>, &'static str)]) -> bool {
-    probes.iter().any(|(p, _)| under_bytes(p, folded).is_some())
 }
 
 /// The hard denies `filter` selects by name alone under one of `names`: the
