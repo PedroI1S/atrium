@@ -1228,9 +1228,9 @@ fn read_behind_cd(
     // Only for the units read here: a word in front of the first `cd` that
     // has no folder is still a target no scope covers.
     let n = targets.len() + behind.targets.len() + value_targets.len();
+    budget.charge((n + units.len()) as u64 + 1)?;
+    budget.charge_alloc(n * std::mem::size_of::<Target>() + units.len())?;
     let mut read = vec![false; units.len()];
-    budget.charge((n + read.len()) as u64 + 1)?;
-    budget.charge_alloc(n * std::mem::size_of::<Target>() + read.len())?;
     for (unit, ..) in cwds.iter().chain(last_known) {
         read[unit.0 - first] = true;
     }

@@ -904,6 +904,9 @@ fn a_deny_rule_after_a_followed_cd() {
         ('U', &scoped, format!("cat {out}; {cd}; cat ../README.md")),
         ('U', &scoped, format!("cat k={out}; {cd}; cat ../README.md")),
         ('U', &scoped, format!("{cd}; cat ../README.md; cat k={out}")),
+        ('!', &scoped, format!("{cd}; rg foo")),
+        // `a` has no folder in either reading
+        ('U', &scoped, format!("sh -c 'cd -; cat a'; {cd}; rg foo")),
     ] {
         for preset in [Preset::Home, Preset::FullAccess] {
             let got = w.judge(&home, (preset, vec![rule.clone()]), &line);
