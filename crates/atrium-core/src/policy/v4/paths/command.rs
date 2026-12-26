@@ -1,23 +1,26 @@
 //! Command-line target resolution (`resolve_command_targets`) and file-tool /
 //! search-tool subject path resolution (`resolve_subject_paths`) (contract §5, §8).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ByteProvenance, Cap, CodeExecution, CommandUnit, ComputeBudget,
-    DerivedDestinations, Exhausted, FileType, FilterDialect, FoldRules, FsCaps, Hit, HitMatch,
-    HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, PipelineId,
-    ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target, TargetOrigin,
-    TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word, WrapperKind,
+    DerivedDestinations, ExhaustReason, Exhausted, FileType, FilterDialect, FoldRules, FsCap,
+    FsCaps, Hit, HitMatch, HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult,
+    PipelineId, ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target,
+    TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
+    WrapperKind,
 };
 use crate::policy::v4::lex::fold_command_word;
 use crate::policy::v4::paths::PathResolver;
 use crate::policy::v4::paths::glob::expand_shell_glob_written;
 use crate::policy::v4::paths::recursive::{
     check_filter_on_root, check_recursive_root_impl, check_root_holds_protected,
-    check_tree_root_impl,
+    check_tree_root_impl, filter_name_hits, holds_probe, names_over_probes, walk_filters_alone,
 };
+use crate::policy::v4::tools::{SearchDoubt, read_search_in_doubt, unknown_runner_options};
 
 /// The tool a recursive unit names when it reads whole trees rather than
 /// searching them: P3 gives every search a filter dialect, and the tree
@@ -31,8 +34,9 @@ use crate::policy::v4::paths::resolve::{
     join_bytes, resolve_literal_impl, resolve_word_literal, word_entry_path, word_spelling,
 };
 use crate::policy::v4::paths::sensitive::{
-    RootAliases, SharedSensitive, extend_charged, fold_path_listed, lexical_spelling,
-    origin_to_part, other_spellings, push_charged, push_target_records, under_bytes,
+    ChargedRecord, RootAliases, SharedSensitive, extend_charged, fold_path_listed,
+    lexical_spelling, origin_to_part, other_spellings, push_charged, push_target_records,
+    under_bytes,
 };
 
 #[derive(Debug, Clone)]
@@ -189,12 +193,15 @@ fn harmless_set_units(
 /// where a file starts. They are tagged [`HitSource::SearchWord`], which
 /// FullAccess skips; nothing else about the word counts. The checks spend
 /// filesystem caps of their own, so they never pad the call.
+#[allow(clippy::too_many_arguments)]
 fn search_word_hits(
     word: &Word,
     part: &PartId,
     origin: &TargetOrigin,
     (cwd, written): (&[u8], &[u8]),
-    ctx: &mut ExecCtx<'_>,
+    words: &mut SearchWords,
+    (protected, resolver): (&ProtectedSet, &dyn PathResolver),
+    aliases: &mut RootAliases,
     budget: &mut ComputeBudget,
     found: &mut Vec<PartResult>,
 ) -> Result<(), Exhausted> {
@@ -207,21 +214,21 @@ fn search_word_hits(
         // and its table slot) is charged before it is kept (round 10,
         // finding 3)
         budget.charge((cwd.len() + 2 * raw.len()) as u64 + 1)?;
-        let key = std::hash::BuildHasher::hash_one(&ctx.search_hasher, (0u8, cwd, word));
-        if ctx.search_seen.contains(&key) {
+        let key = std::hash::BuildHasher::hash_one(&words.hasher, (0u8, cwd, word));
+        if words.seen.contains(&key) {
             return Ok(());
         }
         budget.charge_alloc(SEARCH_SLOT)?;
-        ctx.search_seen.insert(key);
+        words.seen.insert(key);
         let (exp, _) = expand_shell_glob_written(
             word,
             cwd,
             written,
-            &ctx.protected.home,
+            &protected.home,
             part.clone(),
             AccessMode::Read,
-            ctx.resolver,
-            &mut ctx.search_caps,
+            resolver,
+            &mut words.caps,
             budget,
         )?;
         // a `**` match the shell may make is checked too, as a match
@@ -276,38 +283,26 @@ fn search_word_hits(
             let tilde = whole && word.starts_with_unquoted_tilde();
             // each (cwd, text, tilde) once in a call (finding 2)
             budget.charge((cwd.len() + cand.len()) as u64 + 1)?;
-            let key = std::hash::BuildHasher::hash_one(&ctx.search_hasher, (1u8, cwd, cand, tilde));
-            if ctx.search_seen.contains(&key) {
+            let key = std::hash::BuildHasher::hash_one(&words.hasher, (1u8, cwd, cand, tilde));
+            if words.seen.contains(&key) {
                 continue;
             }
             budget.charge_alloc(SEARCH_SLOT)?;
-            ctx.search_seen.insert(key);
+            words.seen.insert(key);
             // a relative word whose first name isn't in the cwd names no
             // path: one `lstat`, no resolution (§8, linear in the line)
-            if !tilde
-                && !cand.starts_with(b"/")
-                && first != b"."
-                && first != b".."
-                && !first.is_empty()
-            {
-                budget.charge_alloc(cwd.len() + first.len() + 1)?;
-                let probe = join_bytes(cwd, first);
-                if matches!(
-                    ctx.resolver.lstat(&probe, &mut ctx.search_caps, budget),
-                    Err(ResolveError::NotFound)
-                ) {
-                    continue;
-                }
+            if !tilde && !first_name_exists(cand, cwd, resolver, &mut words.caps, budget)? {
+                continue;
             }
             let t = if whole {
                 resolve_word_literal(
                     word,
                     cwd,
-                    &ctx.protected.home,
+                    &protected.home,
                     origin.clone(),
                     AccessMode::Read,
-                    ctx.resolver,
-                    &mut ctx.search_caps,
+                    resolver,
+                    &mut words.caps,
                     budget,
                 )?
             } else {
@@ -320,11 +315,11 @@ fn search_word_hits(
                 resolve_literal_impl(
                     &rel,
                     cwd,
-                    &ctx.protected.home,
+                    &protected.home,
                     origin.clone(),
                     AccessMode::Read,
-                    ctx.resolver,
-                    &mut ctx.search_caps,
+                    resolver,
+                    &mut words.caps,
                     budget,
                 )?
             };
@@ -334,16 +329,96 @@ fn search_word_hits(
     for t in &targets {
         push_target_records(
             t,
-            ctx.protected,
-            ctx.resolver,
-            &mut ctx.search_caps,
+            protected,
+            resolver,
+            &mut words.caps,
             budget,
-            ctx.aliases,
+            aliases,
             found,
             false,
         )?;
     }
     Ok(())
+}
+
+/// D-P011's check over a call: what it looked at, what it may still spend,
+/// and what it found. One for the words read as no path, which spends a
+/// share of the call's budget, and one for the words that became paths
+/// through a doubt ([`InDoubt`]).
+struct SearchWords {
+    /// What the check already looked at in this call, each once: a glob
+    /// word by cwd, and a text by cwd and by whether it is read as a `~`
+    /// (M2S1-06 round 9, finding 2). Kept as hashes keyed for the call, so
+    /// a key's memory doesn't grow with the line (round 10, finding 3).
+    seen: std::collections::HashSet<u64>,
+    hasher: std::hash::RandomState,
+    /// What is left of the check's budget for the call (units, bytes).
+    left: (u64, usize),
+    /// The check's records (its hard-deny hits), charged to its own budget;
+    /// they join the call's at the end of P2 (round 12).
+    outcomes: Vec<PartResult>,
+    /// The first word the check ran out on, and why.
+    exhausted: Option<(PartId, ExhaustReason)>,
+    /// The check's filesystem caps, one set for the call (round 9, finding
+    /// 1).
+    caps: FsCaps,
+}
+
+impl SearchWords {
+    fn new(left: (u64, usize), caps: FsCaps) -> Self {
+        Self {
+            seen: std::collections::HashSet::new(),
+            hasher: std::hash::RandomState::new(),
+            left,
+            outcomes: Vec::new(),
+            exhausted: None,
+            caps,
+        }
+    }
+
+    /// Checks one word on at most `most` of what is left, and gives back
+    /// what that spent.
+    fn check(
+        &mut self,
+        word: &Word,
+        (unit, argv_index): (UnitIndex, usize),
+        cwd: (&[u8], &[u8]),
+        most: (u64, usize),
+        on: (&ProtectedSet, &dyn PathResolver),
+        aliases: &mut RootAliases,
+    ) -> (u64, usize) {
+        let part = PartId::Operand { unit, argv_index };
+        let origin = TargetOrigin::Operand { unit, argv_index };
+        let (units_cap, alloc_cap) = (self.left.0.min(most.0), self.left.1.min(most.1));
+        let mut sub = ComputeBudget::new(units_cap, alloc_cap);
+        let mut found: Vec<PartResult> = Vec::new();
+        let done = search_word_hits(
+            word, &part, &origin, cwd, self, on, aliases, &mut sub, &mut found,
+        );
+        found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
+        for r in &mut found {
+            r.part = part.clone();
+            if let PartOutcome::HardDenyHit(hit) = &mut r.outcome {
+                hit.source = HitSource::SearchWord;
+                hit.part = part.clone();
+            }
+        }
+        // on the share: a hard-deny hit is kept even when it is spent
+        let recorded = extend_charged(&mut self.outcomes, found, &mut sub);
+        let spent = (
+            units_cap - sub.remaining_units(),
+            alloc_cap - sub.remaining_alloc_bytes(),
+        );
+        self.left = (units_cap - spent.0, alloc_cap - spent.1);
+        let reason = match (done, recorded) {
+            (Err(e), _) | (_, Err(e)) => Some(e.reason),
+            _ => self.caps.padded().then_some(ExhaustReason::FilesystemCaps),
+        };
+        if let Some(reason) = reason {
+            self.exhausted.get_or_insert((part, reason));
+        }
+        spent
+    }
 }
 
 /// D-P011's most option letters a value may follow in a short cluster, as
@@ -378,44 +453,707 @@ fn check_search_word(
     cwd: (&[u8], &[u8]),
     ctx: &mut ExecCtx<'_>,
 ) {
-    let part = PartId::Operand { unit, argv_index };
-    let origin = TargetOrigin::Operand { unit, argv_index };
-    let units_cap = ctx.search_left.0.min(ctx.budget.remaining_units() / 8);
-    let alloc_cap = ctx
-        .search_left
-        .1
-        .min(ctx.budget.remaining_alloc_bytes() / 8);
-    let mut sub = ComputeBudget::new(units_cap, alloc_cap);
-    let mut found: Vec<PartResult> = Vec::new();
-    let done = search_word_hits(word, &part, &origin, cwd, ctx, &mut sub, &mut found);
-    found.retain(|r| matches!(r.outcome, PartOutcome::HardDenyHit(_)));
-    for r in &mut found {
-        r.part = part.clone();
-        if let PartOutcome::HardDenyHit(hit) = &mut r.outcome {
-            hit.source = HitSource::SearchWord;
-            hit.part = part.clone();
-        }
-    }
-    // on the share: a hard-deny hit is kept even when it is spent
-    let recorded = extend_charged(&mut ctx.search_outcomes, found, &mut sub);
-    let (units_spent, alloc_spent) = (
-        units_cap - sub.remaining_units(),
-        alloc_cap - sub.remaining_alloc_bytes(),
+    let most = (
+        ctx.budget.remaining_units() / 8,
+        ctx.budget.remaining_alloc_bytes() / 8,
     );
-    ctx.search_left = (units_cap - units_spent, alloc_cap - alloc_spent);
+    let (units_spent, alloc_spent) = ctx.search.check(
+        word,
+        (unit, argv_index),
+        cwd,
+        most,
+        (ctx.protected, ctx.resolver),
+        ctx.aliases,
+    );
     // at most an eighth of what is left: these always fit
     let charged = ctx
         .budget
         .charge(units_spent)
         .and_then(|()| ctx.budget.charge_alloc(alloc_spent));
     debug_assert!(charged.is_ok(), "D-P011's share fits the call's budget");
-    let reason = match (done, recorded) {
-        (Err(e), _) | (_, Err(e)) => e.reason,
-        _ if ctx.search_caps.padded() => crate::policy::model::ExhaustReason::FilesystemCaps,
-        _ => return,
+}
+
+/// What the searches of a call that have an unknown option, or one out of
+/// its place, may do beside what their effects say ([`SearchDoubt`]),
+/// checked for hard denies only (issue 122). It runs after the call's own
+/// checks and doesn't repeat them, on one extra budget as large as the
+/// call's: without it, the options that became paths would spend what finds
+/// a hard deny, and ordinary searches would newly ask. When the call may be
+/// read twice ([`is_second_reading`]), each reading has half of it. Each
+/// stage has a share, so none starves the next: a quarter for the protected
+/// names, an eighth for D-P011's words, a quarter for the paths, and what is
+/// left for the walks of the filters.
+///
+/// A stage that runs out makes the call Exhausted, as the same filter does
+/// without the option (D-P003); what it found before still stands.
+struct InDoubt<'a> {
+    protected: &'a ProtectedSet,
+    resolver: &'a dyn PathResolver,
+    left: ComputeBudget,
+    /// The call's caps, for a fresh set in each stage.
+    caps: &'a FsCaps,
+    aliases: RootAliases,
+    /// Hard denies, each (id, source) once: enough for every verdict, and a
+    /// long line's can't spend the budget of the checks after P2.
+    hits: Vec<PartResult>,
+    exhausted: Option<ExhaustReason>,
+}
+
+/// What a stage of [`InDoubt`] works with.
+struct Stage<'a> {
+    protected: &'a ProtectedSet,
+    resolver: &'a dyn PathResolver,
+    budget: ComputeBudget,
+    caps: FsCaps,
+    aliases: &'a mut RootAliases,
+    found: Vec<PartResult>,
+}
+
+impl InDoubt<'_> {
+    /// Runs one stage on at most `most` of what is left. A stage has no way
+    /// to spend more: it only sees its own budget.
+    fn stage(
+        &mut self,
+        most: (u64, usize),
+        run: impl FnOnce(&mut Stage<'_>) -> Result<(), Exhausted>,
+    ) {
+        let units = most.0.min(self.left.remaining_units());
+        let alloc = most.1.min(self.left.remaining_alloc_bytes());
+        let mut stage = Stage {
+            protected: self.protected,
+            resolver: self.resolver,
+            budget: ComputeBudget::new(units, alloc),
+            caps: self.caps.fresh(),
+            aliases: &mut self.aliases,
+            found: Vec::new(),
+        };
+        let done = run(&mut stage);
+        let Stage {
+            budget,
+            caps,
+            found,
+            ..
+        } = stage;
+        let ran_out = done.err().map(|e| e.reason).or(budget.exhausted_reason());
+        let padded = || caps.padded().then_some(ExhaustReason::FilesystemCaps);
+        self.exhausted = self.exhausted.or(ran_out).or_else(padded);
+        self.spend(units - budget.remaining_units());
+        self.spend_alloc(alloc - budget.remaining_alloc_bytes());
+        self.keep(found);
+    }
+
+    /// Takes off what a share spent: never more than is left.
+    fn spend(&mut self, units: u64) {
+        let _ = self.left.charge(units.min(self.left.remaining_units()));
+    }
+
+    fn spend_alloc(&mut self, bytes: usize) {
+        let most = self.left.remaining_alloc_bytes();
+        let _ = self.left.charge_alloc(bytes.min(most));
+    }
+
+    fn keep(&mut self, found: Vec<PartResult>) {
+        for r in found {
+            let PartOutcome::HardDenyHit(hit) = &r.outcome else {
+                continue;
+            };
+            let same = |k: &PartResult| {
+                matches!(&k.outcome, PartOutcome::HardDenyHit(h)
+                    if (h.hard_deny_id, h.source) == (hit.hard_deny_id, hit.source))
+            };
+            if !self.hits.iter().any(same) {
+                self.hits.push(r);
+            }
+        }
+    }
+}
+
+impl ChargedRecord for Cow<'_, Target> {}
+
+/// A search in doubt, with where it runs and what it may read.
+struct DoubtedSearch<'a> {
+    unit: &'a CommandUnit,
+    eff: &'a ToolEffects,
+    doubt: SearchDoubt,
+    /// The cwd (real, written) its relative words are looked up in: its own
+    /// when `known`, else the last one the model knew (D-206).
+    cwd: Option<(&'a [u8], &'a [u8])>,
+    known: bool,
+    /// What it may read, each path once: what its words name and, for a
+    /// tree search, the cwd.
+    roots: Vec<Cow<'a, Target>>,
+}
+
+impl DoubtedSearch<'_> {
+    fn role(&self, i: usize) -> OperandRole {
+        let role = self.eff.roles.get(i).copied();
+        role.unwrap_or(OperandRole::Path)
+    }
+
+    /// The trees the filters its effects leave out may narrow: those it
+    /// names and, when it may name none, the cwd.
+    fn searched(&self) -> impl Iterator<Item = &Target> {
+        let none = self.doubt.may_name_no_tree;
+        let trees = self.roots.iter().map(AsRef::as_ref);
+        trees.filter(move |root| self.doubt.recursive && (none || !is_cwd(root)))
+    }
+
+    /// Whether some reading makes more of `root` than the effects, so the
+    /// call's own check of it isn't enough: it follows more links, reads
+    /// the tree below it, or walks a cwd that was only looked at (D-P010).
+    fn reads_more(&self, root: &Target) -> bool {
+        let (eff, doubt) = (self.eff, &self.doubt);
+        doubt.recursive != eff.reads_recursively
+            || doubt.links != eff.links
+            || (is_cwd(root)
+                && doubt.may_name_no_tree
+                && !eff.cwd_read_too
+                && (1..self.unit.argv.len()).any(|i| is_recursive_root_role(self.role(i))))
+    }
+}
+
+/// [`InDoubt`]'s checks on the call's searches, after the call's own pass,
+/// which left what it resolved in `out`. `finished` is false when that pass
+/// ran out: the options that became paths cost it far more than as options,
+/// so the paths it didn't get to are looked at here. `read` marks the units
+/// it read. `half`: the call may be read twice ([`is_second_reading`]), so
+/// half of the extra budget is the other reading's. Gives the hard denies
+/// found, and why a stage ran out, if one did.
+#[allow(clippy::too_many_arguments)]
+fn searches_in_doubt(
+    (units, effects, read): (&[CommandUnit], &[ToolEffects], &[bool]),
+    start: &[u8],
+    half: bool,
+    finished: bool,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &FsCaps,
+    out: &ResolvedCallPaths,
+) -> (Vec<PartResult>, Option<ExhaustReason>) {
+    let doubtful: Vec<(&CommandUnit, &ToolEffects)> = units
+        .iter()
+        .zip(effects)
+        .zip(read)
+        .filter(|((_, e), read)| **read && e.search_words && !e.unread.is_empty())
+        .map(|(search, _)| search)
+        .collect();
+    if doubtful.is_empty() {
+        return (Vec::new(), None);
+    }
+    let readings = if half { 2 } else { 1 };
+    let units = limits::COMPUTE_BUDGET_UNITS / readings;
+    let alloc = limits::COMPUTE_BUDGET_ALLOC_BYTES / readings as usize;
+    #[cfg(test)]
+    EXTRA_BUDGETS.with_borrow_mut(|given| given.push(units));
+    let (quarter, eighth) = ((units / 4, alloc / 4), (units / 8, alloc / 8));
+    let mut run = InDoubt {
+        protected,
+        resolver,
+        left: ComputeBudget::new(units, alloc),
+        caps,
+        aliases: RootAliases::default(),
+        hits: Vec::new(),
+        exhausted: None,
     };
-    ctx.search_words_out = true;
-    ctx.search_exhausted.get_or_insert((part, reason));
+    let mut searches: Vec<DoubtedSearch<'_>> = Vec::new();
+    // 1. The names a filter selects, on every tree, before any walk: a big
+    //    tree named first can't hide them.
+    run.stage(quarter, |s| {
+        read_doubts(&doubtful, out, &mut s.budget, &mut searches)?;
+        if searches.is_empty() {
+            return Ok(());
+        }
+        let shared = SharedSensitive::for_protected_budgeted(s.protected, &mut s.budget)?;
+        let probes = shared.hard_deny_probes(&mut s.budget)?;
+        if finished {
+            expanded_roots(out, &mut searches, &mut s.budget)?;
+        }
+        for search in &mut searches {
+            doubt_roots(search, !finished, start, &probes, s)?;
+        }
+        for search in &searches {
+            filter_names(search, &probes, s)?;
+        }
+        for search in &searches {
+            tail_path_hits(search, start, &probes, s)?;
+        }
+        Ok(())
+    });
+    // 2. D-P011's words, 3. the paths, 4. the walks of the filters: plain
+    //    names on every tree, then patterns, which may select a whole one.
+    run.stage(eighth, |s| doubt_words(&searches, start, s));
+    run.stage(quarter, |s| doubt_path_hits(&searches, finished, s));
+    run.stage((u64::MAX, usize::MAX), |s| {
+        for kind in 0..2 {
+            for search in &searches {
+                let filters = &search.doubt.filters[kind];
+                for root in search.searched().filter(|_| !filters.is_empty()) {
+                    walk_filters_alone(
+                        root,
+                        filters,
+                        s.protected,
+                        s.resolver,
+                        &mut s.caps,
+                        &mut s.budget,
+                        s.aliases,
+                        &mut s.found,
+                    )?;
+                    s.budget.charge(0)?;
+                }
+            }
+        }
+        Ok(())
+    });
+    (run.hits, run.exhausted)
+}
+
+/// Whether a walk stopped at a cap that all the walks of a call share. The
+/// words of a long line that name nothing spend those too, before the tree
+/// that is searched. (A tree with too many entries stops at its own.)
+fn walk_ran_short(r: &PartResult) -> bool {
+    matches!(
+        r.outcome,
+        PartOutcome::Unread(UnreadReason::WalkCapReached(
+            FsCap::DirOpens | FsCap::Stats | FsCap::LinkReads | FsCap::Canonicalizations
+        ))
+    )
+}
+
+/// Reads the words of each search again, and where P2 ran it.
+fn read_doubts<'a>(
+    doubtful: &[(&'a CommandUnit, &'a ToolEffects)],
+    out: &'a ResolvedCallPaths,
+    budget: &mut ComputeBudget,
+    searches: &mut Vec<DoubtedSearch<'a>>,
+) -> Result<(), Exhausted> {
+    let last_known = &out.unit_last_known_cwds;
+    for &(unit, eff) in doubtful {
+        budget.charge((out.unit_cwds.len() + last_known.len()) as u64 + 1)?;
+        let of_unit = |(u, c, w): &'a (UnitIndex, Vec<u8>, Vec<u8>)| {
+            (*u == unit.index).then_some((c.as_slice(), w.as_slice()))
+        };
+        let own = out.unit_cwds.iter().find_map(of_unit);
+        let cwd = own.or_else(|| last_known.iter().find_map(of_unit));
+        let Some(doubt) = read_search_in_doubt(unit, eff, budget)? else {
+            continue;
+        };
+        budget.charge_alloc(std::mem::size_of::<DoubtedSearch<'_>>() * 2 + 64)?;
+        searches.push(DoubtedSearch {
+            unit,
+            eff,
+            doubt,
+            known: own.is_some(),
+            cwd,
+            roots: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+/// D-P011's check on the words that became paths.
+fn doubt_words(
+    searches: &[DoubtedSearch<'_>],
+    start: &[u8],
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    // no share of its own: a word may spend what the stage has left
+    let mut words = SearchWords::new((u64::MAX, usize::MAX), s.caps.clone());
+    for search in searches {
+        // a word with any other role is checked by `check_search_word`,
+        // which doesn't reach the values behind an unknown letter
+        let doubt = &search.doubt;
+        let whole = (doubt.words.iter()).filter(|&&i| is_path_role(search.role(i)));
+        let tails = doubt.tails.iter().filter(|t| !t.path);
+        for (i, from) in whole
+            .map(|&i| (i, 0))
+            .chain(tails.map(|t| (t.word, t.from)))
+        {
+            let mut word = &search.unit.argv[i];
+            let tail;
+            if from > 0 {
+                let Some(cut) = tail_word(word, from, &mut s.budget)? else {
+                    continue;
+                };
+                tail = cut;
+                word = &tail;
+            }
+            let cwd = match search.cwd {
+                Some(here) if search.known => here,
+                _ if is_absolute_or_tilde(word) => (start, start),
+                // the unit is Unread already, as for `check_search_word`
+                _ => continue,
+            };
+            let most = (s.budget.remaining_units(), s.budget.remaining_alloc_bytes());
+            let on = (s.protected, s.resolver);
+            let (units, alloc) =
+                words.check(word, (search.unit.index, i), cwd, most, on, s.aliases);
+            s.found.append(&mut words.outcomes);
+            s.budget.charge(units)?;
+            s.budget.charge_alloc(alloc)?;
+            if let Some((_, reason)) = words.exhausted {
+                return Err(Exhausted { reason });
+            }
+        }
+    }
+    Ok(())
+}
+
+// The extra budget each reading of this thread's calls had for its searches
+// in doubt: a call never has more than one in all.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXTRA_BUDGETS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What P2 expanded the glob words of the searches to.
+fn expanded_roots<'a>(
+    out: &'a ResolvedCallPaths,
+    searches: &mut [DoubtedSearch<'a>],
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let targets = out.targets.iter().chain(&out.last_known_targets);
+    budget.charge((out.targets.len() + out.last_known_targets.len() + searches.len()) as u64)?;
+    budget.charge_alloc(searches.len() * 48 + 48)?;
+    let of_unit: HashMap<UnitIndex, usize> = searches
+        .iter()
+        .enumerate()
+        .map(|(n, s)| (s.unit.index, n))
+        .collect();
+    for t in targets {
+        let (TargetOrigin::Operand { unit, argv_index }
+        | TargetOrigin::ExpandedFrom {
+            source: PartId::Operand { unit, argv_index },
+            variant_only: false,
+        }) = &t.origin
+        else {
+            continue;
+        };
+        let Some(&n) = of_unit.get(unit) else {
+            continue;
+        };
+        let word = &searches[n].unit.argv[*argv_index];
+        budget.charge(word.len() as u64 + 1)?;
+        if word.has_unquoted_glob()
+            && is_recursive_root_role(searches[n].role(*argv_index))
+            && matches!(t.resolution, TargetResolution::Resolved { .. })
+        {
+            push_charged(&mut searches[n].roots, Cow::Borrowed(t), budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds to the roots of a search what its words name (its glob words only
+/// with `globs`: P2 may have expanded them) and, for a tree search, the cwd
+/// (D-P010); then keeps each path once. The roots found before the budget is
+/// spent stay.
+fn doubt_roots(
+    search: &mut DoubtedSearch<'_>,
+    globs: bool,
+    start: &[u8],
+    probes: &[(Vec<u8>, &'static str)],
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    let unit = search.unit.index;
+    let named: Vec<usize> = (1..search.unit.argv.len())
+        .filter(|&i| is_recursive_root_role(search.role(i)))
+        .collect();
+    s.budget.charge(search.unit.argv.len() as u64 + 1)?;
+    s.budget.charge_alloc(named.len() * 8)?;
+    let from = search.cwd.unwrap_or((start, start));
+    let trees = search.doubt.recursive && search.cwd.is_some();
+    let cwd = trees.then_some(None);
+    for subject in named.iter().map(|&i| Some(i)).chain(cwd) {
+        let word = subject.map(|i| &search.unit.argv[i]);
+        if let Some(w) = word {
+            s.budget.charge(2 * w.len() as u64 + 1)?;
+            let anywhere = is_absolute_or_tilde(w);
+            if !anywhere && search.cwd.is_none() || !globs && w.has_unquoted_glob() {
+                continue;
+            }
+            // most words of a long line are options and their values, which
+            // name nothing here: one `lstat` each, so they can't spend the
+            // budget before the tree that is searched
+            if !anywhere && !w.has_unquoted_glob() && !may_name(w, from.0, probes, s)? {
+                continue;
+            }
+        }
+        let (part, origin) = match subject {
+            Some(argv_index) => (
+                PartId::Operand { unit, argv_index },
+                TargetOrigin::Operand { unit, argv_index },
+            ),
+            None => (
+                PartId::Unit(unit),
+                TargetOrigin::ImplicitCwd { unit: Some(unit) },
+            ),
+        };
+        let (targets, _) = subject_targets(
+            word,
+            from,
+            &part,
+            origin,
+            AccessMode::Read,
+            &s.protected.home,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+        )?;
+        for root in targets {
+            if matches!(root.resolution, TargetResolution::Resolved { .. }) {
+                push_charged(&mut search.roots, Cow::Owned(root), &mut s.budget)?;
+            }
+        }
+    }
+
+    let mut len = 0;
+    let mut seen = std::collections::HashSet::new();
+    let fresh: Vec<bool> = search
+        .roots
+        .iter()
+        .map(|root| {
+            let canonical = match &root.resolution {
+                TargetResolution::Resolved { canonical, .. } => canonical.as_slice(),
+                TargetResolution::Unread(_) => &[],
+            };
+            len += canonical.len() + root.written.as_ref().map_or(0, Vec::len);
+            seen.insert((canonical, root.written.as_deref(), is_cwd(root)))
+        })
+        .collect();
+    s.budget.charge(len as u64 + 1)?;
+    s.budget.charge_alloc(fresh.len() * 64)?;
+    let mut fresh = fresh.into_iter();
+    search.roots.retain(|_| fresh.next() == Some(true));
+    Ok(())
+}
+
+/// The most characters in a file's name. Linux counts bytes; macOS (APFS)
+/// UTF-16 units, after composing the name: `あ` × 255 is one.
+const NAME_MAX: usize = 255;
+/// The most bytes in a name macOS looks up, in any spelling.
+const NAME_MAX_BYTES: usize = 3 * NAME_MAX;
+
+/// Whether `name` is too long for a file's name on any system. Between the
+/// two limits only an ASCII name is for sure: `e` and an accent, 200 times,
+/// are 400 units and find the file `é` × 200. Those are looked up.
+pub(super) fn longer_than_a_name(
+    name: &[u8],
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    if name.len() <= NAME_MAX || name.len() > NAME_MAX_BYTES {
+        return Ok(name.len() > NAME_MAX_BYTES);
+    }
+    budget.charge(name.len() as u64)?;
+    Ok(name.is_ascii())
+}
+
+/// Whether the relative path `word` may name something in `cwd`: its first
+/// name is there, or is on the way to a protected name that isn't there yet.
+fn may_name(
+    word: &Word,
+    cwd: &[u8],
+    probes: &[(Vec<u8>, &'static str)],
+    s: &mut Stage<'_>,
+) -> Result<bool, Exhausted> {
+    let bytes = word.literal_bytes();
+    let first = bytes.split(|&b| b == b'/').next().unwrap_or(&[]);
+    if longer_than_a_name(first, &mut s.budget)? {
+        return Ok(false);
+    }
+    if first_name_exists(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {
+        return Ok(true);
+    }
+    s.budget.charge(probes.len() as u64 + 1)?;
+    s.budget.charge_alloc(cwd.len() + first.len() + 1)?;
+    let path = join_bytes(cwd, first);
+    let folded = fold_path_listed(&path, s.protected.folds, &mut s.budget)?;
+    Ok(holds_probe(&folded, probes))
+}
+
+/// The value of a [`Tail`](crate::policy::v4::tools::Tail) as a word of its
+/// own, its `~` a plain byte: `None` when it names nothing, being longer than
+/// a pathname, or in a word the shell reads as a glob.
+fn tail_word(
+    word: &Word,
+    from: usize,
+    budget: &mut ComputeBudget,
+) -> Result<Option<Word>, Exhausted> {
+    budget.charge(word.len() as u64 + 1)?;
+    if word.len() - from > SEARCH_MAX_PATH || word.has_unquoted_glob() {
+        return Ok(None);
+    }
+    crate::policy::v4::tools::slice_word_budgeted(word, from, budget).map(Some)
+}
+
+/// The hard denies of the paths attached to an option behind an unknown
+/// letter (`rg -kf<path>`): files the search reads.
+fn tail_path_hits(
+    search: &DoubtedSearch<'_>,
+    start: &[u8],
+    probes: &[(Vec<u8>, &'static str)],
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    for tail in search.doubt.tails.iter().filter(|t| t.path) {
+        let Some(word) = tail_word(&search.unit.argv[tail.word], tail.from, &mut s.budget)? else {
+            continue;
+        };
+        let anywhere = is_absolute_or_tilde(&word).then_some((start, start));
+        let Some((cwd, written)) = anywhere.or(search.cwd) else {
+            continue;
+        };
+        if !may_name(&word, cwd, probes, s)? {
+            continue;
+        }
+        let target = crate::policy::v4::paths::resolve_word_target(
+            &word,
+            cwd,
+            written,
+            &s.protected.home,
+            TargetOrigin::Operand {
+                unit: search.unit.index,
+                argv_index: tail.word,
+            },
+            AccessMode::Read,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+        )?;
+        push_target_records(
+            &target,
+            s.protected,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+            s.aliases,
+            &mut s.found,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+/// The hard denies the filters of a search in doubt select by name alone.
+fn filter_names(
+    search: &DoubtedSearch<'_>,
+    probes: &[(Vec<u8>, &'static str)],
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    if search.doubt.filters.iter().all(Vec::is_empty) {
+        return Ok(());
+    }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    for root in search.searched() {
+        names_over_probes(
+            root,
+            probes,
+            s.protected,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+            s.aliases,
+            &mut names,
+        )?;
+    }
+    for filter in search.doubt.filters.iter().flatten() {
+        filter_name_hits(
+            filter,
+            &names,
+            probes,
+            s.protected.folds,
+            &mut s.budget,
+            &mut s.found,
+        )?;
+    }
+    Ok(())
+}
+
+/// The hard denies of the paths the searches in doubt name and the trees
+/// they read, with the recursion and links any reading gives them and the
+/// filters that are sure to be their own. A path the call's own pass checked
+/// as well is left out.
+fn doubt_path_hits(
+    searches: &[DoubtedSearch<'_>],
+    finished: bool,
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    for search in searches {
+        let doubt = &search.doubt;
+        for root in search.roots.iter().map(AsRef::as_ref) {
+            s.budget.charge(search.unit.argv.len() as u64 + 1)?;
+            if finished && !search.reads_more(root) {
+                continue;
+            }
+            if !doubt.recursive {
+                push_target_records(
+                    root,
+                    s.protected,
+                    s.resolver,
+                    &mut s.caps,
+                    &mut s.budget,
+                    s.aliases,
+                    &mut s.found,
+                    false,
+                )?;
+                continue;
+            }
+            let tree = if is_cwd(root) && !doubt.may_name_no_tree {
+                // D-P010: the search names a tree, so no walk
+                check_root_holds_protected(
+                    root,
+                    doubt.links,
+                    &search.eff.filters,
+                    s.protected,
+                    s.resolver,
+                    &mut s.caps,
+                    &mut s.budget,
+                    s.aliases,
+                )?
+            } else {
+                check_tree_root_impl(
+                    root,
+                    doubt.links,
+                    &search.eff.filters,
+                    None,
+                    s.protected,
+                    s.resolver,
+                    &mut s.caps,
+                    &mut s.budget,
+                    s.aliases,
+                )?
+            };
+            extend_charged(&mut s.found, tree.outcomes, &mut s.budget)?;
+            s.budget.charge(0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `root` was taken for the cwd, not for a word's path.
+fn is_cwd(root: &Target) -> bool {
+    matches!(root.origin, TargetOrigin::ImplicitCwd { .. })
+}
+
+/// Whether the first name of the relative path `cand` is in `cwd` (or may
+/// be): one `lstat`, no resolution (§8, linear in the line). True for an
+/// absolute path.
+fn first_name_exists(
+    cand: &[u8],
+    cwd: &[u8],
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let first = cand.split(|&b| b == b'/').next().unwrap_or(&[]);
+    if first.is_empty() || first == b"." || first == b".." {
+        return Ok(true);
+    }
+    budget.charge_alloc(cwd.len() + first.len() + 1)?;
+    let probe = join_bytes(cwd, first);
+    Ok(!matches!(
+        resolver.lstat(&probe, caps, budget),
+        Err(ResolveError::NotFound)
+    ))
 }
 
 fn is_path_role(role: OperandRole) -> bool {
@@ -536,24 +1274,10 @@ struct ExecCtx<'a> {
     /// The cwds D-P010's hard-deny-only check already looked at in this
     /// call: each is checked once.
     hits_checked_cwds: Vec<Vec<u8>>,
-    /// What D-P011's check already looked at in this call, each once: a
-    /// glob word by cwd, and a text by cwd and by whether it is read as a
-    /// `~` (M2S1-06 round 9, finding 2). Kept as hashes keyed for the call,
-    /// so a key's memory doesn't grow with the line (round 10, finding 3).
-    search_seen: std::collections::HashSet<u64>,
-    search_hasher: std::hash::RandomState,
-    /// What is left of D-P011's budget for the call (units, bytes).
-    search_left: (u64, usize),
-    /// D-P011's records (its hard-deny hits), charged to its own budget;
-    /// they join the call's at the end of P2 (round 12).
-    search_outcomes: Vec<PartResult>,
-    /// The first word D-P011's check ran out on, and why.
-    search_exhausted: Option<(PartId, crate::policy::model::ExhaustReason)>,
-    /// D-P011's filesystem caps, one set for the call (round 9, finding 1).
-    search_caps: FsCaps,
-    /// D-P011's check ran out of its budget or caps: the rest of the line's
-    /// search words are not checked, and the call asks.
-    search_words_out: bool,
+    /// D-P011's check on the words the model reads as no path. Once it runs
+    /// out of its budget or caps, the rest of the line's search words are
+    /// not checked, and the call asks.
+    search: SearchWords,
     visited: &'a mut [bool],
     out: &'a mut ResolvedCallPaths,
     stopped_too_large: bool,
@@ -603,6 +1327,62 @@ fn last_known_hits(
     checked.and(scan).and(kept)
 }
 
+/// What `subject` names from `cwd` (real and written): a glob's established
+/// matches, the word's own path, or the cwd itself when there is no word.
+/// The flag is whether the word was a glob.
+#[allow(clippy::too_many_arguments)]
+fn subject_targets(
+    subject: Option<&Word>,
+    (cwd, written_cwd): (&[u8], &[u8]),
+    part: &PartId,
+    origin: TargetOrigin,
+    access: AccessMode,
+    home: &[u8],
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<(Vec<Target>, bool), Exhausted> {
+    let Some(word) = subject else {
+        // the copy of the written cwd below: its bytes and its allocation
+        // (round 9, finding 5)
+        budget.charge(written_cwd.len() as u64 + 1)?;
+        budget.charge_alloc(written_cwd.len() + std::mem::size_of::<Target>())?;
+        let mut t = resolve_literal_impl(
+            cwd,
+            cwd,
+            home,
+            origin,
+            AccessMode::Read,
+            resolver,
+            caps,
+            budget,
+        )?;
+        t.written = Some(written_cwd.to_vec());
+        return Ok((vec![t], false));
+    };
+    // the glob test reads the word: charged first (round 9, finding 5)
+    budget.charge(word.len() as u64 + 1)?;
+    if word.has_unquoted_glob() {
+        let (exp, _) = expand_shell_glob_written(
+            word,
+            cwd,
+            written_cwd,
+            home,
+            part.clone(),
+            access,
+            resolver,
+            caps,
+            budget,
+        )?;
+        return Ok((exp.exact_matches, true));
+    }
+    let written = word_spelling(word, written_cwd, home, budget)?;
+    let mut t = resolve_word_literal(word, cwd, home, origin, access, resolver, caps, budget)?;
+    t.written = written;
+    budget.charge_alloc(std::mem::size_of::<Target>())?;
+    Ok((vec![t], false))
+}
+
 /// The resolution and checks of `last_known_hits`, every record into
 /// `found`.
 #[allow(clippy::too_many_arguments)]
@@ -616,73 +1396,26 @@ fn last_known_checks(
     found: &mut Vec<PartResult>,
     ctx: &mut ExecCtx<'_>,
 ) -> Result<(), Exhausted> {
-    let (cwd, written_cwd) = last;
     // What goes to `last_known_targets`, for `dev`'s hard-deny checks: an
     // operand's target, a glob operand's established matches, and a
     // redirect target (D-207, round 9 findings 1 and 2: `rm -rf vic*/dir`,
     // `shred dev*`, `> devlink`).
-    let mut for_dev = false;
-    // the glob test reads the word: charged first (round 9, finding 5)
-    if let Some(word) = subject {
-        ctx.budget.charge(word.len() as u64 + 1)?;
-    }
-    let checked: Vec<Target> = match subject {
-        Some(word) if word.has_unquoted_glob() => {
-            for_dev = matches!(origin, TargetOrigin::Operand { .. });
-            expand_shell_glob_written(
-                word,
-                cwd,
-                written_cwd,
-                &ctx.protected.home,
-                part.clone(),
-                access,
-                ctx.resolver,
-                ctx.caps,
-                ctx.budget,
-            )?
-            .0
-            .exact_matches
-        }
-        Some(word) => {
-            for_dev = matches!(
-                origin,
-                TargetOrigin::Operand { .. } | TargetOrigin::Redirect { .. }
-            );
-            let written = word_spelling(word, written_cwd, &ctx.protected.home, ctx.budget)?;
-            let mut t = resolve_word_literal(
-                word,
-                cwd,
-                &ctx.protected.home,
-                origin,
-                access,
-                ctx.resolver,
-                ctx.caps,
-                ctx.budget,
-            )?;
-            t.written = written;
-            ctx.budget.charge_alloc(std::mem::size_of::<Target>())?;
-            vec![t]
-        }
-        None => {
-            // the copy of the written cwd below: its bytes and its
-            // allocation (round 9, finding 5)
-            ctx.budget.charge(written_cwd.len() as u64 + 1)?;
-            ctx.budget
-                .charge_alloc(written_cwd.len() + std::mem::size_of::<Target>())?;
-            let mut t = resolve_literal_impl(
-                cwd,
-                cwd,
-                &ctx.protected.home,
-                origin,
-                AccessMode::Read,
-                ctx.resolver,
-                ctx.caps,
-                ctx.budget,
-            )?;
-            t.written = Some(written_cwd.to_vec());
-            vec![t]
-        }
-    };
+    let (operand, redirect) = (
+        matches!(origin, TargetOrigin::Operand { .. }),
+        matches!(origin, TargetOrigin::Redirect { .. }),
+    );
+    let (checked, globbed) = subject_targets(
+        subject,
+        last,
+        part,
+        origin,
+        access,
+        &ctx.protected.home,
+        ctx.resolver,
+        ctx.caps,
+        ctx.budget,
+    )?;
+    let for_dev = subject.is_some() && (operand || (redirect && !globbed));
     for t in checked {
         match recursive {
             Some(e) => {
@@ -729,8 +1462,15 @@ fn last_known_checks(
 /// model knew (D-206): a child scope inherits its parent's. In this scope it
 /// becomes the cwd before the first unit that made the cwd unknown. `None`
 /// when the call had no cwd: then nothing is resolved there.
+///
+/// `before_cd`: this is the call's second reading ([`is_second_reading`])
+/// and no `cd` is followed yet on the way here, so the first one read the
+/// units where they are. Each shell has its own: a `cd` in it moves the
+/// commands behind it and their children, not the shell around it.
+#[allow(clippy::too_many_arguments)]
 fn exec_unit_sequence(
     indices: &[usize],
+    mut before_cd: bool,
     initial_cwd: CwdState,
     initial_last_known: Option<(Vec<u8>, Vec<u8>)>,
     inherited_pipeline_taint: Option<UnitIndex>,
@@ -803,9 +1543,19 @@ fn exec_unit_sequence(
             ctx.exhausted_err = Some((PartId::WholeCall, err));
             return;
         }
+        // the unit's own words and redirects are left out (issue 122); its
+        // children, its `cd` and its writes still count
+        let skip = before_cd;
+        let (argv, redirects) = if skip {
+            (&[][..], &[][..])
+        } else {
+            (&unit.argv[..], &unit.redirects[..])
+        };
         // The cwd this unit runs in, for checks that resolve part of one of
         // its words later (`key=value` values; §5, M1-52 B2). Charged first.
-        if let CwdState::Known(c, w) = &cwd_state {
+        if let CwdState::Known(c, w) = &cwd_state
+            && !skip
+        {
             let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
             if let Err(err) = ctx
                 .budget
@@ -820,6 +1570,7 @@ fn exec_unit_sequence(
         // At an unknown cwd, the last one the model knew, for the same later
         // checks (D-206). Charged first.
         if matches!(cwd_state, CwdState::Unknown)
+            && !skip
             && let Some((c, w)) = &last_known
         {
             let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
@@ -847,7 +1598,7 @@ fn exec_unit_sequence(
             std::collections::HashSet::new();
 
         // Resolve operands according to ToolEffects roles & access modes.
-        for (argv_index, word) in unit.argv.iter().enumerate() {
+        for (argv_index, word) in argv.iter().enumerate() {
             let (role, access) = match eff {
                 Some(e) => {
                     let r = e
@@ -892,7 +1643,7 @@ fn exec_unit_sequence(
                         CwdState::Unknown => None,
                     };
                     if let Some(cwd) = cwd
-                        && !ctx.search_words_out
+                        && ctx.search.exhausted.is_none()
                     {
                         check_search_word(word, unit.index, argv_index, cwd, ctx);
                     }
@@ -1298,6 +2049,7 @@ fn exec_unit_sequence(
         // into a folder, and the targets of `ln -s`, read against the link's
         // folder. At an unknown cwd the unit is already Unread.
         if let CwdState::Known(cur, cur_written) = &cwd_state
+            && !skip
             && let Err(err) = derived_names(unit, eff, cur, cur_written, ctx)
         {
             ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
@@ -1313,6 +2065,7 @@ fn exec_unit_sequence(
         let cwd_in_full = !saw_explicit_recursive_root || eff.is_some_and(|e| e.cwd_read_too);
         let cwd_hits_only = !cwd_in_full && eff.is_some_and(|e| e.searches_cwd);
         if let Some(e) = eff
+            && !skip
             && e.reads_recursively
             && (cwd_in_full || cwd_hits_only)
         {
@@ -1484,7 +2237,7 @@ fn exec_unit_sequence(
         }
 
         // Redirects (§3, §5).
-        for (redirect_index, redir) in unit.redirects.iter().enumerate() {
+        for (redirect_index, redir) in redirects.iter().enumerate() {
             let Some(target_word) = redir.target() else {
                 continue;
             };
@@ -1757,6 +2510,7 @@ fn exec_unit_sequence(
             let mut child_earlier_cd_writer = *earlier_cd_writer;
             exec_unit_sequence(
                 children,
+                before_cd,
                 child_entry_cwd,
                 child_last_known,
                 pipeline_taint,
@@ -1872,6 +2626,7 @@ fn exec_unit_sequence(
                     last_known = Some((c, w));
                 }
                 prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
+                before_cd &= !prev_cd_succeeded;
             }
         }
 
@@ -1898,6 +2653,15 @@ fn exec_unit_sequence(
     if let Some(pw) = active_pipeline_cd_writer.take() {
         earlier_cd_writer.get_or_insert(pw);
     }
+}
+
+/// Whether this is the second reading of a call (issue 122), which follows a
+/// `cd` past an option `git`, `sed` or `find` doesn't list
+/// (`unknown_option`). P1 leaves every such line Unread, so the first one,
+/// `dev`'s, has `p1_unread`. The second only reads the commands behind the
+/// first `cd` it follows, and its caller only keeps what adds a deny.
+fn is_second_reading(p1_unread: bool, unknown_option: bool) -> bool {
+    unknown_option && !p1_unread
 }
 
 /// Implementation of `v4::paths::resolve_command_targets` (contract §5, §8).
@@ -2061,6 +2825,9 @@ pub(crate) fn resolve_command_targets_impl(
         SEARCH_UNITS.min(budget.remaining_units() / 8),
         SEARCH_ALLOC.min(budget.remaining_alloc_bytes() / 8),
     );
+    budget.charge(effects.len() as u64 + 1)?;
+    let unknown_option = effects.iter().any(|e| unknown_runner_options(e) > 0);
+    let second = is_second_reading(p1_unread, unknown_option);
     let mut ctx = ExecCtx {
         units,
         effects,
@@ -2079,13 +2846,7 @@ pub(crate) fn resolve_command_targets_impl(
         subtree_writers: &subtree_writers,
         cd_subtree_writers: cd_subtree_writers.as_deref().unwrap_or(&subtree_writers),
         hits_checked_cwds: Vec::new(),
-        search_seen: std::collections::HashSet::new(),
-        search_hasher: std::hash::RandomState::new(),
-        search_left,
-        search_outcomes: Vec::new(),
-        search_exhausted: None,
-        search_caps,
-        search_words_out: false,
+        search: SearchWords::new(search_left, search_caps),
         visited: &mut visited,
         out: &mut out,
         stopped_too_large: false,
@@ -2094,6 +2855,7 @@ pub(crate) fn resolve_command_targets_impl(
 
     exec_unit_sequence(
         &top_level,
+        second,
         CwdState::Known(start_cwd.to_vec(), start_cwd.to_vec()),
         None,
         None,
@@ -2111,6 +2873,7 @@ pub(crate) fn resolve_command_targets_impl(
         if !remaining.is_empty() {
             exec_unit_sequence(
                 &remaining,
+                second,
                 CwdState::Unknown,
                 // detached units: no cwd the model knew for them
                 None,
@@ -2123,12 +2886,47 @@ pub(crate) fn resolve_command_targets_impl(
     }
 
     let exhausted_err = ctx.exhausted_err.take();
-    let search_outcomes = std::mem::take(&mut ctx.search_outcomes);
-    let search_exhausted = ctx.search_exhausted.take();
-    // D-P011's records, already charged to its share (round 12)
-    out.outcomes
-        .reserve_exact(search_outcomes.len() + usize::from(search_exhausted.is_some()));
+    // D-P011's records, already charged to its share (round 12), then those
+    // of the searches in doubt (issue 122): a line already too large is
+    // denied anyway
+    let search_outcomes = std::mem::take(&mut ctx.search.outcomes);
+    let search_exhausted = ctx.search.exhausted.take();
+    let too_large = ctx.stopped_too_large;
+    let (in_doubt, doubt_exhausted) = if too_large {
+        (Vec::new(), None)
+    } else {
+        let finished = exhausted_err.is_none()
+            && !budget.is_exhausted()
+            && !caps.padded()
+            && !out.outcomes.iter().any(walk_ran_short);
+        // a second reading read only what it has a cwd for
+        let mut read = visited;
+        if second {
+            read.fill(false);
+            for (unit, ..) in out.unit_cwds.iter().chain(&out.unit_last_known_cwds) {
+                read[unit.0] = true;
+            }
+        }
+        // a second reading may follow a first one that stopped at a `cd`
+        let half = second || unknown_option && !out.unit_last_known_cwds.is_empty();
+        searches_in_doubt(
+            (units, effects, &read),
+            start_cwd,
+            half,
+            finished,
+            protected,
+            resolver,
+            caps,
+            &out,
+        )
+    };
+    let search_exhausted =
+        search_exhausted.or(doubt_exhausted.map(|reason| (PartId::WholeCall, reason)));
+    out.outcomes.reserve_exact(
+        search_outcomes.len() + usize::from(search_exhausted.is_some()) + in_doubt.len(),
+    );
     out.outcomes.extend(search_outcomes);
+    out.outcomes.extend(in_doubt);
     if let Some((part, reason)) = search_exhausted {
         out.outcomes.push(PartResult {
             part,

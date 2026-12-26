@@ -10,9 +10,9 @@ use crate::policy::model::{
 };
 use crate::policy::tools::{
     self, CodeRunnerRow, ConditionalRunnerRow, DerivedDestinationTrigger,
-    DerivedDestinationWriterRow, FilterCase, FlagKind, HomeReadOnlyRow, InlineCodeSpec,
-    NestedShellRow, ProgramPin, RunnerTrigger, SearchRecursion, SearchRow, SubcommandKind,
-    ToolRowKind, ToolSpec,
+    DerivedDestinationWriterRow, FilterCase, FlagKind, GitSubModel, HomeReadOnlyRow,
+    InlineCodeSpec, NestedShellRow, OptArg, ProgramPin, RunnerTrigger, SearchRecursion, SearchRow,
+    SubcommandKind, ToolRowKind, ToolSpec,
 };
 
 mod git;
@@ -1269,6 +1269,497 @@ fn classify_search(
     }
 
     Ok(())
+}
+
+/// How many of a unit's Unread reasons only say that `git`, `sed` or `find`
+/// has an option its table doesn't list. Such a program is a child of the
+/// shell and can't move it, so the reason doesn't stop a `cd` of the line
+/// from being followed (issue 122). `sed` gives one reason for such an
+/// option and for a script it can't clear, a child too: both count.
+/// Constant work for each reason.
+pub(crate) fn unknown_runner_options(effects: &ToolEffects) -> usize {
+    let row = effects.tool_name.and_then(tools::lookup).map(|s| s.kind);
+    let Some(ToolRowKind::ConditionalRunner(row)) = row else {
+        return 0;
+    };
+    let script = |t: &RunnerTrigger| matches!(t, RunnerTrigger::ScriptCommands(_));
+    let sed = row.triggers.iter().any(script);
+    let unknown = |r: &&UnreadReason| match r {
+        UnreadReason::UnknownFlag { .. } => true,
+        UnreadReason::CodeRunnerInlineCode { .. } => sed,
+        _ => false,
+    };
+    effects.unread.iter().filter(unknown).count()
+}
+
+/// What a search may do in a reading that [`classify_search`] doesn't take
+/// for sure, because an option in it is unknown (or, for the `grep` family,
+/// stands after an operand). P2 checks it beside the unit's own effects, for
+/// hard denies only, so it never replaces or narrows them (issue 122).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchDoubt {
+    /// The filters the effects leave out. Each is checked alone: any of them
+    /// may be the unknown option's value, and so may the word before it. The
+    /// plain names, then the patterns: a name costs less to check, so a
+    /// pattern that selects a whole tree can't spend the budget before it.
+    pub(crate) filters: [Vec<SearchFilter>; 2],
+    /// The search reads trees in some reading (`grep -kr`).
+    pub(crate) recursive: bool,
+    /// The links followed in some reading (`rg -kL`).
+    pub(crate) links: LinkPolicy,
+    /// In some reading no word is a tree, so the cwd is the one searched
+    /// (`rg --unknown x -g '*.rs' foo`: `x` is a value, `foo` the pattern).
+    pub(crate) may_name_no_tree: bool,
+    /// The words that are no path in some reading (an option, a value, the
+    /// pattern), which D-P011 checks when the model reads them so.
+    pub(crate) words: Vec<usize>,
+    /// The values attached behind an unknown letter of a cluster.
+    pub(crate) tails: Vec<Tail>,
+}
+
+/// A value attached in a short cluster behind a letter the table lacks
+/// (`-kfsub/key`, `-.fsub/key`): the rest of argv word `word` from byte
+/// `from` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tail {
+    pub(crate) word: usize,
+    pub(crate) from: usize,
+    /// The option before it takes a path. Else it is one more place for
+    /// D-P011 to look at.
+    pub(crate) path: bool,
+}
+
+/// What a table says of a short option, for [`attached_tails`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Letter {
+    Unlisted,
+    NoValue,
+    Value { path: bool },
+}
+
+/// The rows of a table of `len` options by their short letter, the first of
+/// each. A look at every row for every letter of a long word would spend the
+/// budget before the search is read.
+fn by_letter<T: Copy, I: Iterator<Item = (Option<char>, T)>>(
+    len: usize,
+    rows: I,
+    budget: &mut ComputeBudget,
+) -> Result<impl Fn(char) -> Option<T> + use<T, I>, Exhausted> {
+    budget.charge(len as u64 + 128)?;
+    let mut table = [None; 128];
+    for (short, row) in rows {
+        if let Some(slot) = short.and_then(|c| table.get_mut(c as usize)) {
+            slot.get_or_insert(row);
+        }
+    }
+    Ok(move |c| table.get(c as usize).copied().flatten())
+}
+
+/// The most letters of a cluster whose value is only guessed at, the letter
+/// being unlisted, as D-P011 and `attached_values` read them.
+const TAIL_MAX_LETTERS: usize = 64;
+
+/// Adds to `tails` the values attached in short cluster `word` behind an
+/// unlisted letter. Any character may be such a letter, except the `/` and
+/// `=` no tool has an option for: a path or a value has begun there. The
+/// readers that peel a cluster letter by letter (D-P011, `attached_values`)
+/// stop at the first that is no ASCII letter or digit, so only what is behind
+/// one is added here, and every path. `letter` reads the table in one step
+/// ([`by_letter`]); `tok` is argv word `word`.
+fn attached_tails(
+    tok: &str,
+    word: usize,
+    unlisted_is_path: bool,
+    letter: impl Fn(char) -> Letter,
+    tails: &mut Vec<Tail>,
+    budget: &mut ComputeBudget,
+) -> Result<(), Exhausted> {
+    let (mut behind, mut unpeeled) = (false, false);
+    for (n, (at, c)) in tok.char_indices().skip(1).enumerate() {
+        if matches!(c, '/' | '=') {
+            break;
+        }
+        budget.charge(1)?;
+        unpeeled |= !c.is_ascii_alphanumeric();
+        // (`-kf=<path>` is read as any `key=value` word is)
+        let from = at + c.len_utf8();
+        let (value, path) = match letter(c) {
+            Letter::NoValue => continue,
+            Letter::Unlisted => {
+                behind = true;
+                if n >= TAIL_MAX_LETTERS {
+                    continue;
+                }
+                (false, unlisted_is_path)
+            }
+            Letter::Value { path } => (true, path),
+        };
+        if behind && from < tok.len() && (unpeeled || value && path) {
+            vec_push_budgeted(tails, Tail { word, from, path }, budget)?;
+        }
+        if value {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The readings of a search's words so far, as a set: bit `n` is there when
+/// some reading left the search in state `n`, a sum of the five flags. An
+/// unknown option splits a reading in two, and equal ones join again, so
+/// there are at most 32.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Readings(u32);
+
+impl Readings {
+    /// One operand. It is the pattern, unless an option gives one, even
+    /// later (`rg src -e pat`).
+    const OPERAND: u8 = 1;
+    /// A second operand: a tree in any case.
+    const OPERANDS: u8 = 2;
+    /// An option gave the pattern, or none is needed (`--files`).
+    const PATTERN: u8 = 4;
+    /// `--` ended the options.
+    const ENDED: u8 = 8;
+    /// The next word is the value of the option before it.
+    const VALUE: u8 = 16;
+
+    const NONE: Self = Self(0);
+    const START: Self = Self(1);
+
+    /// The readings with `flag`, and those without.
+    fn split(self, flag: u8) -> (Self, Self) {
+        let with = self.only(|n| n & flag != 0);
+        (with, Self(self.0 & !with.0))
+    }
+
+    /// The readings whose state `is` holds for.
+    fn only(self, is: impl Fn(u8) -> bool) -> Self {
+        let kept = (0..32u8).filter(|&n| self.0 & (1 << n) != 0 && is(n));
+        Self(kept.fold(0, |bits, n| bits | 1 << n))
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Every reading, moved to the state `to` gives for its own.
+    fn map(self, to: impl Fn(u8) -> u8) -> Self {
+        let there = (0..32u8).filter(|n| self.0 & (1 << n) != 0);
+        Self(there.fold(0, |bits, n| bits | 1 << to(n)))
+    }
+
+    fn with(self, flag: u8) -> Self {
+        self.map(|n| n | flag)
+    }
+
+    /// After a word that is an operand.
+    fn after_operand(self) -> Self {
+        self.map(|n| {
+            n | if n & Self::OPERAND == 0 {
+                Self::OPERAND
+            } else {
+                Self::OPERANDS
+            }
+        })
+    }
+
+    /// Whether the next operand is the pattern in some reading, as far as
+    /// the words before it say.
+    fn pattern_missing(self) -> bool {
+        self.only(|n| n & (Self::OPERAND | Self::PATTERN) == 0) != Self::NONE
+    }
+
+    /// Whether some reading, of the whole line, names no tree.
+    fn names_no_tree(self) -> bool {
+        const BOTH: u8 = Readings::OPERAND | Readings::PATTERN;
+        self.only(|n| n & Self::OPERANDS == 0 && n & BOTH != BOTH) != Self::NONE
+    }
+}
+
+/// Reads a search again when `effects` hold a doubt about its words:
+/// `None` when every option is known and in its place, or for another tool.
+///
+/// It is one pass over the words, linear in the line, that follows every
+/// reading at once ([`Readings`]): an unknown option takes no value, the
+/// rest of its word, or the next word. What any reading does is kept: a
+/// filter, recursion, followed links.
+pub(crate) fn read_search_in_doubt(
+    unit: &CommandUnit,
+    effects: &ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<Option<SearchDoubt>, Exhausted> {
+    // an unknown or misplaced option always leaves a reason
+    let (true, false, Some(name)) = (
+        effects.search_words,
+        effects.unread.is_empty(),
+        effects.tool_name,
+    ) else {
+        return Ok(None);
+    };
+    match lookup_tool_budgeted(name, budget)?.map(|s| s.kind) {
+        Some(ToolRowKind::Search(row)) => search_in_doubt(unit, name, row, budget),
+        // `git grep` always reads trees and has no filter: only its words
+        // are in doubt, and the cwd is searched when they name no tree
+        _ if trees::git_option_unknown(unit, budget)? => Ok(Some(SearchDoubt {
+            filters: [Vec::new(), Vec::new()],
+            recursive: effects.reads_recursively,
+            links: effects.links,
+            may_name_no_tree: true,
+            words: words_after_options(unit, effects, budget)?,
+            tails: git_grep_tails(unit, effects, budget)?,
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// The values attached behind an unlisted letter in the words of a `git
+/// grep`. Its list leaves out the options that name a file (`-f`, `-O`), so
+/// the value of an unlisted letter is a path, as for `attached_values`.
+fn git_grep_tails(
+    unit: &CommandUnit,
+    effects: &ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<Vec<Tail>, Exhausted> {
+    let mut tails = Vec::new();
+    let Some(GitSubModel::TreeReader(list)) = tools::lookup_git_sub(b"grep").map(|r| r.model)
+    else {
+        return Ok(tails);
+    };
+    let short = by_letter(list.len(), list.all().map(|o| (o.short, o.arg)), budget)?;
+    let letter = |c| match short(c) {
+        None => Letter::Unlisted,
+        Some(OptArg::Bool | OptArg::Unread) => Letter::NoValue,
+        Some(
+            OptArg::Required(v)
+            | OptArg::Optional(v)
+            | OptArg::UnreadValue(v)
+            | OptArg::UnreadOptional(v),
+        ) => Letter::Value {
+            path: options::value_access(v).is_some(),
+        },
+    };
+    for (i, word) in unit.argv.iter().enumerate().skip(1) {
+        let bytes = word.literal_bytes();
+        budget.charge(1)?;
+        if bytes == b"--" {
+            break;
+        }
+        if !bytes.starts_with(b"-")
+            || bytes.starts_with(b"--")
+            || effects.roles.get(i) == Some(&OperandRole::Command)
+        {
+            continue;
+        }
+        let Some(tok) = word_as_str_budgeted(word, budget)? else {
+            continue;
+        };
+        attached_tails(tok, i, true, letter, &mut tails, budget)?;
+    }
+    Ok(tails)
+}
+
+/// The words of a `git grep` in doubt that may be no path: an option, the
+/// word after one, and the first operands, one of which may be the pattern.
+fn words_after_options(
+    unit: &CommandUnit,
+    effects: &ToolEffects,
+    budget: &mut ComputeBudget,
+) -> Result<Vec<usize>, Exhausted> {
+    budget.charge(unit.argv.len() as u64 + 1)?;
+    let mut words = Vec::new();
+    let (mut after_option, mut maybe_pattern) = (false, true);
+    for (i, word) in unit.argv.iter().enumerate().skip(1) {
+        let option = word.literal_bytes().starts_with(b"-");
+        if effects.roles.get(i) != Some(&OperandRole::Command) {
+            if option || after_option || maybe_pattern {
+                vec_push_budgeted(&mut words, i, budget)?;
+            }
+            maybe_pattern &= option || after_option;
+        }
+        after_option = option;
+    }
+    Ok(words)
+}
+
+/// [`read_search_in_doubt`] for `rg` and the `grep` family.
+fn search_in_doubt(
+    unit: &CommandUnit,
+    tool_name: &'static str,
+    row: SearchRow,
+    budget: &mut ComputeBudget,
+) -> Result<Option<SearchDoubt>, Exhausted> {
+    let argc = unit.argv.len();
+    let mut recursive = matches!(row.recursive, SearchRecursion::Always);
+    let mut links = row.links;
+    let mut fold_case = false;
+    // a case toggle in doubt: the filters are matched both ways, since a
+    // class like `[!k]` matches less when it ignores the case
+    let mut case_in_doubt = false;
+    // an option was unknown, or stood after an operand
+    let mut doubt = false;
+    let mut operand_seen = false;
+    let mut readings = Readings::START;
+    // each filter's pattern: the word and where it starts in it, and
+    // whether it was read in doubt
+    let mut found: Vec<(tools::FilterSpec, usize, usize, bool)> = Vec::new();
+    let mut words: Vec<usize> = Vec::new();
+    let mut tails: Vec<Tail> = Vec::new();
+    let flags = row.flags;
+    let short = by_letter(flags.len(), flags.iter().map(|f| (f.short, f)), budget)?;
+
+    for i in 1..argc {
+        let bytes = unit.argv[i].literal_bytes();
+        // the word, and a few passes over the 32 readings
+        budget.charge(bytes.len() as u64 + 128)?;
+        let (value, rest) = readings.split(Readings::VALUE);
+        let (ended, open) = rest.split(Readings::ENDED);
+        // `live`: the readings in which this word is an option
+        let (operand, mut live) = if !bytes.starts_with(b"-") || bytes == b"-" {
+            (rest, Readings::NONE)
+        } else {
+            (ended, open)
+        };
+        if value != Readings::NONE || live != Readings::NONE || operand.pattern_missing() {
+            vec_push_budgeted(&mut words, i, budget)?;
+        }
+        readings = value
+            .map(|n| n & !Readings::VALUE)
+            .or(operand.after_operand());
+        operand_seen |= operand != Readings::NONE;
+        if live == Readings::NONE {
+            continue;
+        }
+        // `classify_search`'s late flag, read here as GNU does
+        doubt |= operand_seen && tool_name != "rg";
+        if bytes == b"--" {
+            readings = readings.or(live.with(Readings::ENDED));
+            continue;
+        }
+        let Some(tok) = word_as_str_budgeted(&unit.argv[i], budget)? else {
+            doubt = true;
+            readings = readings.or(live).or(live.with(Readings::VALUE));
+            continue;
+        };
+        // the known options of this word, one after the other: a long one,
+        // or each letter of a cluster up to one that takes a value
+        let long = tok.strip_prefix("--");
+        if long.is_none() {
+            let letter = |c| match short(c).map(|f| f.kind) {
+                None => Letter::Unlisted,
+                Some(FlagKind::Bool | FlagKind::Optional) => Letter::NoValue,
+                Some(FlagKind::Value(role)) => Letter::Value {
+                    path: !matches!(role, ValueRole::Pattern | ValueRole::Text),
+                },
+            };
+            attached_tails(tok, i, false, letter, &mut tails, budget)?;
+        }
+        let mut letters = if long.is_some() { "" } else { &tok[1..] }.char_indices();
+        loop {
+            let (flag, value_at) = if let Some(rest) = long {
+                let eq = rest.find('=');
+                let flag =
+                    flag_long_budgeted(row.flags, &rest[..eq.unwrap_or(rest.len())], budget)?;
+                (flag, eq.map_or(tok.len(), |eq| 2 + eq + 1))
+            } else if let Some((at, letter)) = letters.next() {
+                budget.charge(1)?;
+                (short(letter), 1 + at + letter.len_utf8())
+            } else {
+                break;
+            };
+            let attached = long.map_or(value_at < tok.len(), |l| l.contains('='));
+            let Some(flag) = flag else {
+                doubt = true;
+                // no value, or the rest of the word
+                readings = readings.or(live);
+                if !attached {
+                    readings = readings.or(live.with(Readings::VALUE));
+                }
+                if long.is_some() {
+                    break;
+                }
+                // the letters after it may be options too
+                continue;
+            };
+            let eff = flag.effects();
+            recursive = toggle_after(eff.recursive, recursive, doubt);
+            links.at_root = toggle_after(eff.follows_links_at_root, links.at_root, doubt);
+            links.below_root = toggle_after(eff.follows_links_below_root, links.below_root, doubt);
+            fold_case = toggle_after(eff.filter_case_insensitive, fold_case, doubt);
+            case_in_doubt |= doubt && eff.filter_case_insensitive != tools::FlagToggle::Unchanged;
+            if eff.provides_pattern {
+                live = live.with(Readings::PATTERN);
+            }
+            if let FlagKind::Value(_) = flag.kind {
+                let value = if attached {
+                    Some((i, value_at))
+                } else if i + 1 < argc {
+                    live = live.with(Readings::VALUE);
+                    Some((i + 1, 0))
+                } else {
+                    doubt = true;
+                    None
+                };
+                if let (Some(spec), Some((word, from))) = (eff.filter, value) {
+                    vec_push_budgeted(&mut found, (spec, word, from, doubt), budget)?;
+                }
+                break;
+            }
+            if long.is_some() {
+                // a value on an option that takes none
+                doubt |= attached && flag.kind == FlagKind::Bool;
+                break;
+            }
+        }
+        // an unknown long option or last letter is in already
+        readings = readings.or(live);
+    }
+    if !doubt {
+        return Ok(None);
+    }
+
+    let (mut names, mut patterns) = (Vec::new(), Vec::new());
+    for (spec, word, from, in_doubt) in found {
+        // one read before the doubt is among the effects, as it was read
+        if !in_doubt && !case_in_doubt {
+            continue;
+        }
+        let text = &unit.argv[word].literal_bytes()[from..];
+        budget.charge(text.len() as u64 + 1)?;
+        let list = if text.iter().any(|b| b"*?[{!\\".contains(b)) {
+            &mut patterns
+        } else {
+            &mut names
+        };
+        let cases: &[bool] = match spec.case {
+            FilterCase::AlwaysSensitive => &[false],
+            FilterCase::AlwaysInsensitive => &[true],
+            FilterCase::FollowGlobalToggle if case_in_doubt => &[false, true],
+            FilterCase::FollowGlobalToggle if fold_case => &[true],
+            FilterCase::FollowGlobalToggle => &[false],
+        };
+        for &case_insensitive in cases {
+            let pattern = slice_word_budgeted(&unit.argv[word], from, budget)?;
+            vec_push_budgeted(
+                list,
+                SearchFilter {
+                    dialect: spec.dialect,
+                    pattern,
+                    case_insensitive,
+                    argv_index: Some(word),
+                },
+                budget,
+            )?;
+        }
+    }
+    Ok(Some(SearchDoubt {
+        filters: [names, patterns],
+        recursive,
+        links,
+        may_name_no_tree: readings.names_no_tree(),
+        words,
+        tails,
+    }))
 }
 
 // ---------------------------------------------------------------------------

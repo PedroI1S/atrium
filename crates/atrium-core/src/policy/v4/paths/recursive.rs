@@ -8,9 +8,9 @@ use globset::{GlobBuilder, GlobMatcher};
 
 use crate::policy::limits;
 use crate::policy::model::{
-    AccessMode, ComputeBudget, DirEntry, Exhausted, FileIdentity, FileType, FilterDialect, FsCap,
-    FsCaps, FsIoError, FsWork, Hit, HitMatch, HitSource, LinkPolicy, PartId, PartOutcome,
-    PartResult, ProtectedSet, RecursiveRootResult, ResolveError, SearchFilter, Target,
+    AccessMode, ComputeBudget, DirEntry, Exhausted, FileIdentity, FileType, FilterDialect,
+    FoldRules, FsCap, FsCaps, FsIoError, FsWork, Hit, HitMatch, HitSource, LinkPolicy, PartId,
+    PartOutcome, PartResult, ProtectedSet, RecursiveRootResult, ResolveError, SearchFilter, Target,
     TargetOrigin, TargetResolution, UnreadReason,
 };
 use crate::policy::v4::paths::PathResolver;
@@ -374,6 +374,123 @@ fn check_tree_root_steps(
     }
 
     Ok(result)
+}
+
+/// The names of `root` (folded: canonical, written and `dev`'s alias) that
+/// one of `probes` lies under, added to `names`: a filter can select a
+/// protected name only there. It needs no folder on disk (`rg -g credentials
+/// foo ~/.aws` before `~/.aws` exists).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn names_over_probes(
+    root: &Target,
+    probes: &[(Vec<u8>, &'static str)],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+    names: &mut Vec<Vec<u8>>,
+) -> Result<(), Exhausted> {
+    let TargetResolution::Resolved { canonical, .. } = &root.resolution else {
+        return Ok(());
+    };
+    budget.charge(canonical.len() as u64 + 1)?;
+    budget.charge_alloc(canonical.len() + 1)?;
+    let folded = fold_path_listed(canonical, protected.folds, budget)?;
+    let spellings = other_spellings(
+        root.written.as_deref(),
+        canonical,
+        &folded,
+        protected,
+        resolver,
+        caps,
+        budget,
+        aliases,
+    )?;
+    for name in std::iter::once(folded).chain(spellings.into_iter().map(|(_, f)| f)) {
+        budget.charge((probes.len() + names.len()) as u64 + 1)?;
+        if !names.contains(&name) && holds_probe(&name, probes) {
+            push_charged(names, name, budget)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether one of `probes` is `folded`, or lies under it.
+pub(crate) fn holds_probe(folded: &[u8], probes: &[(Vec<u8>, &'static str)]) -> bool {
+    probes.iter().any(|(p, _)| under_bytes(p, folded).is_some())
+}
+
+/// The hard denies `filter` selects by name alone under one of `names`: the
+/// cheap half of [`check_filter_on_root`], with no walk (issue 122).
+pub(crate) fn filter_name_hits(
+    filter: &SearchFilter,
+    names: &[Vec<u8>],
+    probes: &[(Vec<u8>, &'static str)],
+    folds: FoldRules,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    // a form Atrium doesn't read: the call is Unread already
+    let Ok(compiled) = compile_filter(filter, budget)? else {
+        return Ok(());
+    };
+    let matcher = probe_matcher(filter, compiled, folds, budget)?;
+    let part = PartId::Filter { unit: None };
+    for name in names {
+        match_hard_deny_probes(&matcher, name, probes, true, &part, budget, outcomes)?;
+    }
+    Ok(())
+}
+
+/// The hard denies among the entries each of `filters` selects under `root`,
+/// each filter alone: those of a search in doubt, any of which may be no
+/// filter, so none narrows the tree and several are not Unread (issue 122).
+/// The names are [`filter_name_hits`]'s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_filters_alone(
+    root: &Target,
+    filters: &[SearchFilter],
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    aliases: &mut RootAliases,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    let TargetResolution::Resolved { canonical, .. } = &root.resolution else {
+        return Ok(());
+    };
+    let part = filter_part_id(&root.origin);
+    // the caller keeps hard denies only: neither counts here
+    let (mut linked, mut targets) = (false, Vec::new());
+    for filter in filters {
+        let Ok(compiled) = compile_filter(filter, budget)? else {
+            continue;
+        };
+        caps.during(FsWork::Walks, |caps| {
+            walk_selected(
+                canonical,
+                root.written.as_deref(),
+                &compiled,
+                true,
+                &part,
+                protected,
+                resolver,
+                caps,
+                budget,
+                outcomes,
+                &mut linked,
+                aliases,
+                &mut targets,
+            )
+        })?;
+        targets.clear();
+    }
+    Ok(())
 }
 
 fn filter_part_id(origin: &TargetOrigin) -> PartId {
@@ -1510,8 +1627,53 @@ fn check_filter_on_root_inner(
             return Ok(());
         }
     };
+    walk_selected(
+        root_canon,
+        written_root,
+        &compiled,
+        recursive,
+        filter_part,
+        protected,
+        resolver,
+        caps,
+        budget,
+        outcomes,
+        multiply_linked_file,
+        aliases,
+        targets,
+    )?;
+    match_probes(
+        folded_root,
+        probe_spellings,
+        filter,
+        compiled,
+        recursive,
+        filter_part,
+        protected,
+        shared,
+        budget,
+        outcomes,
+    )
+}
 
-    // Step 1: enumerate selected entries within walk cap and resolve each one.
+/// Step 1 of [`check_filter_on_root`]: enumerates the selected entries within
+/// the walk cap and resolves each one.
+#[allow(clippy::too_many_arguments)]
+fn walk_selected(
+    root_canon: &[u8],
+    written_root: Option<&[u8]>,
+    compiled: &CompiledFilter,
+    recursive: bool,
+    filter_part: &PartId,
+    protected: &ProtectedSet,
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+    multiply_linked_file: &mut bool,
+    aliases: &mut RootAliases,
+    targets: &mut Vec<Target>,
+) -> Result<(), Exhausted> {
     let max_depth: usize = if recursive || compiled.has_globstar {
         limits::WALK_MAX_DEPTH as usize
     } else {
@@ -1760,33 +1922,96 @@ fn check_filter_on_root_inner(
         }
     }
 
-    // Step 2: match filter against `dev`'s probe names (case-folded for
-    // probes, since probe names are stored lowercase).
-    let probe_matcher = if compiled.case_insensitive {
-        compiled
-    } else {
-        // Probes are lowercase; match case-insensitively only if filter is
-        // case-insensitive, otherwise match as compiled against lowercase probes
-        // (and folded pattern if pattern has uppercase).
-        let raw_folded =
-            fold_listed_component(filter.pattern.literal_bytes(), protected.folds, budget)?;
-        if raw_folded != filter.pattern.literal_bytes()
-            && let Ok(folded_str) = std::str::from_utf8(&raw_folded)
-        {
-            let folded_filter = SearchFilter {
-                dialect: filter.dialect,
-                pattern: crate::policy::model::Word::derived(folded_str.as_bytes().to_vec()),
-                case_insensitive: true,
-                argv_index: filter.argv_index,
-            };
-            match compile_filter(&folded_filter, budget)? {
-                Ok(c) => c,
-                Err(_) => compiled,
-            }
-        } else {
-            compiled
+    Ok(())
+}
+
+/// The matcher of `filter` for the probe names, which are stored lowercase:
+/// `compiled` when it ignores the case, else its folded pattern when that
+/// differs.
+fn probe_matcher(
+    filter: &SearchFilter,
+    compiled: CompiledFilter,
+    folds: FoldRules,
+    budget: &mut ComputeBudget,
+) -> Result<CompiledFilter, Exhausted> {
+    if compiled.case_insensitive {
+        return Ok(compiled);
+    }
+    let raw_folded = fold_listed_component(filter.pattern.literal_bytes(), folds, budget)?;
+    if raw_folded != filter.pattern.literal_bytes()
+        && let Ok(folded_str) = std::str::from_utf8(&raw_folded)
+    {
+        let folded_filter = SearchFilter {
+            dialect: filter.dialect,
+            pattern: crate::policy::model::Word::derived(folded_str.as_bytes().to_vec()),
+            case_insensitive: true,
+            argv_index: filter.argv_index,
+        };
+        if let Ok(c) = compile_filter(&folded_filter, budget)? {
+            return Ok(c);
         }
-    };
+    }
+    Ok(compiled)
+}
+
+/// The first of the hard-deny `probes` under `probe_root` that `matcher`
+/// selects (best-effort probe matching per §2 & brief).
+fn match_hard_deny_probes(
+    matcher: &CompiledFilter,
+    probe_root: &[u8],
+    probes: &[(Vec<u8>, &'static str)],
+    recursive: bool,
+    filter_part: &PartId,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    for (probe_bytes, hard_id) in probes {
+        let Some(rel_bytes) = under_bytes(probe_bytes, probe_root) else {
+            continue;
+        };
+        let Ok(rel_str) = std::str::from_utf8(rel_bytes) else {
+            continue;
+        };
+        let name = rel_str.rsplit('/').next().unwrap_or(rel_str);
+        if matcher.matches_probe(rel_str, name, recursive, budget)? {
+            budget.charge(probe_bytes.len() as u64 + 1)?;
+            budget.charge_alloc(probe_bytes.len().saturating_mul(3))?;
+            return push_charged(
+                outcomes,
+                PartResult {
+                    part: filter_part.clone(),
+                    outcome: PartOutcome::HardDenyHit(Hit {
+                        hard_deny_id: Some(hard_id),
+                        source: HitSource::BestEffort,
+                        matched: HitMatch::ProbeName {
+                            probe: String::from_utf8_lossy(probe_bytes).into_owned(),
+                        },
+                        part: filter_part.clone(),
+                    }),
+                },
+                budget,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Step 2 of [`check_filter_on_root`]: matches the filter against `dev`'s
+/// probe names.
+#[allow(clippy::too_many_arguments)]
+fn match_probes(
+    folded_root: &[u8],
+    probe_spellings: &[(Vec<u8>, Vec<u8>)],
+    filter: &SearchFilter,
+    compiled: CompiledFilter,
+    recursive: bool,
+    filter_part: &PartId,
+    protected: &ProtectedSet,
+    shared: &SharedSensitive,
+    budget: &mut ComputeBudget,
+    outcomes: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    let probe_matcher = probe_matcher(filter, compiled, protected.folds, budget)?;
 
     // Probes are matched relative to every spelling of the root: canonical,
     // written (D-147) and protected-root alias (D-154; review 7, finding 2).
@@ -1795,36 +2020,17 @@ fn check_filter_on_root_inner(
         .chain(probe_spellings.iter().map(|(_, f)| f.as_slice()))
         .collect();
     for probe_root in probe_roots {
-        // 2a. Hard-deny probes (best-effort probe matching per §2 & brief).
-        for (probe_bytes, hard_id) in shared.hard_deny_probes(budget)? {
-            let Some(rel_bytes) = under_bytes(&probe_bytes, probe_root) else {
-                continue;
-            };
-            let Ok(rel_str) = std::str::from_utf8(rel_bytes) else {
-                continue;
-            };
-            let name = rel_str.rsplit('/').next().unwrap_or(rel_str);
-            if probe_matcher.matches_probe(rel_str, name, recursive, budget)? {
-                budget.charge(probe_bytes.len() as u64 + 1)?;
-                budget.charge_alloc(probe_bytes.len().saturating_mul(3))?;
-                push_charged(
-                    outcomes,
-                    PartResult {
-                        part: filter_part.clone(),
-                        outcome: PartOutcome::HardDenyHit(Hit {
-                            hard_deny_id: Some(hard_id),
-                            source: HitSource::BestEffort,
-                            matched: HitMatch::ProbeName {
-                                probe: String::from_utf8_lossy(&probe_bytes).into_owned(),
-                            },
-                            part: filter_part.clone(),
-                        }),
-                    },
-                    budget,
-                )?;
-                break;
-            }
-        }
+        // 2a. Hard-deny probes.
+        let probes = shared.hard_deny_probes(budget)?;
+        match_hard_deny_probes(
+            &probe_matcher,
+            probe_root,
+            &probes,
+            recursive,
+            filter_part,
+            budget,
+            outcomes,
+        )?;
 
         // 2b. Store probes (CR-12 + CR-17; independent part per §5).
         let mut store_probe_hit = false;

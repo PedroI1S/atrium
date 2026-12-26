@@ -12735,3 +12735,307 @@ fn m1_52_r9_f4_function_sets_charge_their_own_scope() {
         );
     }
 }
+
+/// The units and effects of `;`-separated plain words, as P1 and P3 read
+/// them.
+fn read_plain(line: &str) -> (Vec<CommandUnit>, Vec<ToolEffects>) {
+    let mut budget = ComputeBudget::with_default_limits();
+    let units: Vec<CommandUnit> = line
+        .split(';')
+        .enumerate()
+        .map(|(n, part)| {
+            let argv = part.split_whitespace().map(|w| unquoted(w.as_bytes()));
+            let sep = [Separator::Start, Separator::Semi][n.min(1)];
+            unit(n, argv.collect(), vec![], sep, None)
+        })
+        .collect();
+    let effects = units
+        .iter()
+        .map(|u| crate::policy::v4::tools::classify_unit(u, &FoldRules::REV4, &mut budget).unwrap())
+        .collect();
+    (units, effects)
+}
+
+/// Issue 122: a search with an unknown option whose tree the call's own pass
+/// read is not walked again, and its hits are kept once each, however many
+/// words name the same file.
+#[test]
+fn issue122_the_second_reading_repeats_nothing() {
+    use crate::policy::model::{DirEntry, PathMetadata};
+    use std::cell::Cell;
+
+    struct Counting(FakeFs, Cell<usize>);
+    impl PathResolver for Counting {
+        fn stat(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<PathMetadata, ResolveError> {
+            self.0.stat(path, caps, budget)
+        }
+        fn lstat(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<PathMetadata, ResolveError> {
+            self.0.lstat(path, caps, budget)
+        }
+        fn read_link(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<Vec<u8>, ResolveError> {
+            self.0.read_link(path, caps, budget)
+        }
+        fn canonicalize(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<Vec<u8>, ResolveError> {
+            self.0.canonicalize(path, caps, budget)
+        }
+        fn read_dir(
+            &self,
+            path: &[u8],
+            caps: &mut FsCaps,
+            budget: &mut ComputeBudget,
+        ) -> Result<Vec<DirEntry>, ResolveError> {
+            if path == b"/h/u/proj/src/deep" {
+                self.1.set(self.1.get() + 1);
+            }
+            self.0.read_dir(path, caps, budget)
+        }
+    }
+
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_file(b"/h/u/proj/src/deep/main.rs");
+    fs.add_symlink(b"/h/u/proj/klink", b"/h/u/.ssh/id_rsa");
+    let fs = Counting(fs, Cell::new(0));
+    let prot = default_protected(&fs);
+    let run = |line: &str| {
+        let (units, effects) = read_plain(line);
+        fs.1.set(0);
+        let out = resolve_command_targets(
+            &units,
+            &effects,
+            b"/h/u/proj",
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut ComputeBudget::with_default_limits(),
+        )
+        .unwrap();
+        (out, fs.1.get())
+    };
+    // the tree named and the cwd it is in, once each
+    let known = run("rg foo src").1 + run("rg foo").1;
+    assert_eq!(run("rg --zz foo src").1, known);
+    // recursion only in doubt is a walk the call's own pass didn't make
+    assert!(run("grep -kr foo src").1 > run("grep -k foo src").1);
+    // (this is the reading that follows a `cd` past `--zz`.) It leaves what
+    // is in front of the `cd` to the first one
+    assert_eq!(run("grep -kr foo src; cd src; git --zz log").1, 0);
+    assert!(run("cd src; git --zz log; grep -kr foo deep").1 > 0);
+
+    let words: String = (1..60)
+        .map(|n| format!(" -m{}klink", "./".repeat(n)))
+        .collect();
+    let (out, _) = run(&format!("rg --zz foo{words}"));
+    let hits = out.outcomes.iter().filter(
+        |r| matches!(&r.outcome, PartOutcome::HardDenyHit(h) if h.source == HitSource::SearchWord),
+    );
+    assert_eq!(hits.count(), 1);
+}
+
+/// The whole evaluation of `line` at `/h/u`, which decides whether there is a
+/// second reading.
+fn issue122_evaluate(
+    fs: &FakeFs,
+    preset: atrium_protocol::policy::Preset,
+    line: &str,
+) -> crate::policy::model::CallEvaluation {
+    use std::path::Path;
+
+    let check = atrium_agents::ToolCheck {
+        call_id: None,
+        kind: atrium_protocol::agent::ToolKind::Execute,
+        name: "Bash".into(),
+        title: None,
+        input: serde_json::json!({ "command": line }),
+        subject: atrium_protocol::policy::ToolSubject::Command {
+            line: line.into(),
+            cwd: None,
+        },
+        turn: 1,
+    };
+    let input = crate::PolicyInput {
+        check: &check,
+        thread: &atrium_protocol::thread::ThreadId("t1".into()),
+        provider: atrium_protocol::agent::Provider::Claude,
+        preset,
+        cwd: Path::new("/h/u"),
+        home: Path::new("/h/u"),
+        atrium_data_paths: &[],
+        atrium_protected_paths: &[],
+        resolved_paths: &[],
+        folder: None,
+        git_dirs: &[],
+        workspace_id: None,
+    };
+    crate::policy::v4::evaluate::evaluate_call(&input, &[], &default_protected(fs), fs)
+}
+
+/// Issue 122, round 4, finding 2: what the second reading finds is recorded
+/// only when it denies in the call's preset. The first one doesn't know the
+/// folder of `sub/klink`, so it records the same whatever is there.
+#[test]
+fn issue122_a_second_reading_records_only_denies() {
+    use crate::PolicyVerdict;
+    use crate::policy::model::CallOutcome;
+    use atrium_protocol::policy::Preset;
+
+    let at = |link: &[u8]| {
+        let mut fs = FakeFs::new();
+        fs.add_file(b"/h/u/.ssh/id_rsa");
+        fs.add_file(b"/h/u/proj/README.md");
+        fs.add_symlink(b"/h/u/proj/sub/klink", link);
+        fs
+    };
+    let (key, harmless) = (at(b"/h/u/.ssh/id_rsa"), at(b"/h/u/proj/README.md"));
+    let line = "cd proj && git --zz-unknown log; rg sub/klink README.md";
+    let first: CallOutcome = issue122_evaluate(&harmless, Preset::FullAccess, line).outcome;
+    let full = issue122_evaluate(&key, Preset::FullAccess, line);
+    assert_eq!(full.outcome, first);
+    assert_eq!(full.verdict, PolicyVerdict::Ask);
+    // in Home the word denies
+    let home = issue122_evaluate(&key, Preset::Home, line);
+    let id = "credential-read";
+    assert_eq!(home.verdict, PolicyVerdict::HardDeny { id });
+}
+
+/// Issue 122, round 4, finding 1: on macOS a name of up to 765 bytes may be
+/// there, unless it is ASCII. The units of the name as written don't tell:
+/// a decomposed one finds a file with fewer.
+#[test]
+fn issue122_the_longest_name() {
+    let mut budget = ComputeBudget::with_default_limits();
+    let mut too_long = |name: &[u8]| {
+        crate::policy::v4::paths::command::longer_than_a_name(name, &mut budget).unwrap()
+    };
+    // the most of each that may be a name, in at most 255 or 765 bytes
+    for (c, most) in [
+        ("a", 255),
+        ("é", 382),
+        ("e\u{301}", 255),
+        ("あ", 255),
+        ("😀", 191),
+    ] {
+        assert!(!too_long(c.repeat(most).as_bytes()), "{most} x {c}");
+        let more = most + 1;
+        assert!(too_long(c.repeat(more).as_bytes()), "{more} x {c}");
+    }
+    assert!(!too_long(format!("{}é", "a".repeat(254)).as_bytes()));
+    assert!(!too_long(&[0xff; 256]));
+    assert!(!too_long(&[0xff; 765]));
+    assert!(too_long(&[0xff; 766]));
+    // only a name between the limits is read, and charged for
+    let cost = |bytes: usize| {
+        let mut budget = ComputeBudget::with_default_limits();
+        let before = budget.remaining_units();
+        crate::policy::v4::paths::command::longer_than_a_name(&vec![b'a'; bytes], &mut budget)
+            .unwrap();
+        before - budget.remaining_units()
+    };
+    assert_eq!([255, 256, 765, 766].map(cost), [0, 256, 765, 0]);
+}
+
+/// Issue 122, round 3, finding 2: whatever shells a line nests, its two
+/// readings have one extra budget in all for the searches in doubt.
+#[test]
+fn issue122_at_most_one_extra_budget() {
+    use crate::policy::v4::paths::command::EXTRA_BUDGETS;
+
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/proj/src/deep/main.rs");
+    let given = |line: &str| {
+        EXTRA_BUDGETS.take();
+        issue122_evaluate(&fs, atrium_protocol::policy::Preset::FullAccess, line);
+        EXTRA_BUDGETS.take()
+    };
+    let one = limits::COMPUTE_BUDGET_UNITS;
+    let git = "git --zz-unknown log";
+    let search = "rg --zz -g '*.rs' foo .";
+    for (want, line) in [
+        // the shell around `sh -c` stays where it is
+        (vec![one], format!("sh -c 'cd proj'; {git}; {search}")),
+        (
+            vec![one],
+            format!("sh -c 'sh -c \"cd proj\"'; {git}; {search}"),
+        ),
+        (
+            vec![one],
+            format!("sh -c 'cd proj'; sh -c 'cd proj/src'; {git}; {search}"),
+        ),
+        // (a second one could have the other half: it has nothing to search)
+        (
+            vec![one / 2],
+            format!("sh -c 'cd proj; sh -c \"cd src\"'; {git}; {search}"),
+        ),
+        // a shell inside is where the one around it went
+        (
+            vec![one / 2; 2],
+            format!("sh -c 'cd proj; sh -c \"rg --zz foo\"'; {git}; {search}"),
+        ),
+        (
+            vec![one / 2; 2],
+            format!("cd proj; sh -c 'cd src; rg --zz foo'; {git}; {search}"),
+        ),
+        (vec![one / 2; 2], format!("cd proj && {git}; {search}")),
+        // nothing to search behind the `cd`
+        (vec![one / 2], format!("{search}; cd proj && {git}")),
+        (vec![one], format!("{git}; {search}")),
+    ] {
+        assert_eq!(given(&line), want, "{line}");
+    }
+}
+
+/// Issue 122, round 1, finding 6: D-P011's budget shrinks for good to an
+/// eighth of what the call has left at a word, so a costly unit before the
+/// search leaves it less. The units are far from both ends of the range
+/// (350,000 to 410,000) in which only that runs it out.
+#[test]
+fn issue122_d_p011_has_less_after_a_costly_unit() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/.ssh/id_rsa");
+    fs.add_file(b"/h/u/proj/src/main.rs");
+    let prot = default_protected(&fs);
+    let files: String = (0..300).map(|n| format!(" f{n}")).collect();
+    let words: String = (0..200).map(|n| format!(" -e w{n}")).collect();
+    let (units, effects) = read_plain(&format!("cat{files}; rg{words} src"));
+    let out = resolve_command_targets(
+        &units,
+        &effects,
+        b"/h/u/proj",
+        &prot,
+        &fs,
+        &mut FsCaps::with_default_limits(),
+        &mut ComputeBudget::new(380_000, 1 << 23),
+    )
+    .unwrap();
+    let ran_out = out.outcomes.iter().any(|r| {
+        matches!(r.outcome, PartOutcome::Exhausted(_))
+            && matches!(
+                r.part,
+                PartId::Operand {
+                    unit: UnitIndex(1),
+                    ..
+                }
+            )
+    });
+    assert!(ran_out, "{:?}", out.outcomes);
+}

@@ -16,10 +16,10 @@ use serde_json::Value;
 use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, BestEffortRecord, CallEvaluation, CallOutcome, Cap, CodeExecution, CommandUnit,
-    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps,
-    LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet,
-    ResolvedCallPaths, RuleCoverage, RuleEvalContext, Target, TargetOrigin, TargetResolution,
-    ToolEffects, UnitIndex, UnreadReason,
+    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps, Hit,
+    HitSource, LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult,
+    ProtectedSet, ResolvedCallPaths, RuleCoverage, RuleEvalContext, Target, TargetOrigin,
+    TargetResolution, ToolEffects, UnitIndex, UnreadReason,
 };
 use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
@@ -34,7 +34,7 @@ use crate::policy::v4::paths::{
 use crate::policy::v4::rules::{
     AllowRules, evaluate_rules, evaluate_rules_covering, remember_matcher,
 };
-use crate::policy::v4::tools::{check_git_selection_into, classify_unit};
+use crate::policy::v4::tools::{check_git_selection_into, classify_unit, unknown_runner_options};
 use crate::policy::v4::units::{UnitReasonSink, build_units_with_hook};
 use crate::{PolicyInput, PolicyVerdict};
 use workspace::{ClearParts, clear_parts, clear_path_parts};
@@ -110,6 +110,20 @@ pub(crate) fn decide(
     )
 }
 
+/// The hit of `outcome` when it is a hard deny in `preset`. D-P011: a
+/// search's word that names a protected path, though the model reads it as no
+/// path, blocks in every setting but FullAccess.
+fn hard_deny_in(preset: Preset, outcome: &PartOutcome) -> Option<&Hit> {
+    match outcome {
+        PartOutcome::HardDenyHit(hit)
+            if hit.source != HitSource::SearchWord || preset != Preset::FullAccess =>
+        {
+            Some(hit)
+        }
+        _ => None,
+    }
+}
+
 /// [`decide`], with what the preset says about the Clear parts no rule
 /// covers (`clear`): rev 4's presets, or S1's table for a workspace call.
 fn decide_clear(
@@ -132,14 +146,9 @@ fn decide_clear(
 
     // Step 2: HardDenyHit (model or best-effort) → HardDeny.
     // Pick the first id in `HARD_DENY_DEFAULTS` list order for deterministic precedence (`dev`).
-    // D-P011: a search's word that names a protected path, though the model
-    // reads it as no path, blocks in every setting but FullAccess.
     let mut hard_ids: Vec<&'static str> = Vec::new();
     for p in &outcome.parts {
-        if let PartOutcome::HardDenyHit(hit) = &p.outcome
-            && !(hit.source == crate::policy::model::HitSource::SearchWord
-                && preset == Preset::FullAccess)
-        {
+        if let Some(hit) = hard_deny_in(preset, &p.outcome) {
             hard_ids.push(hit.hard_deny_id.unwrap_or("credential-read"));
         }
     }
@@ -565,6 +574,8 @@ fn evaluate_command(
     //    code-runner reasons are attached while units are built and `classify_unit`
     //    runs once per unit.
     let mut hook_effects: Vec<(UnitIndex, ToolEffects, bool)> = Vec::new();
+    // how many of the hook's reasons don't stop a `cd` (issue 122)
+    let mut unknown_options = 0usize;
     let parsed = {
         let mut hook = |unit: &CommandUnit,
                         _folded: &str,
@@ -592,6 +603,7 @@ fn evaluate_command(
                         sink.push(r.clone(), budget)?;
                     }
                     pushed_unread = true;
+                    unknown_options += unknown_runner_options(&eff);
                 }
             }
             push_vec_charged(&mut hook_effects, (unit.index, eff, pushed_unread), budget)?;
@@ -671,7 +683,11 @@ fn evaluate_command(
     // calls it a plain command that can't move the cwd (M1-52 round 3,
     // finding 4). Two units per outcome: the kind and the construct's first
     // byte.
+    // `read_twice`: every reason only names an option the hook doesn't know
+    // (`git`, `sed`, `find`). P1 read that line, so a second reading follows
+    // its `cd`s (step 7, issue 122).
     let mut p1_unread = false;
+    let mut unread_parts = 0usize;
     let mut p1_parens = false;
     let _ = budget.charge((parsed.outcomes.len() as u64).saturating_mul(2) + 1);
     for pr in &parsed.outcomes {
@@ -679,6 +695,7 @@ fn evaluate_command(
             p1_exhausted = true;
         }
         p1_unread |= matches!(pr.outcome, PartOutcome::Unread(_));
+        unread_parts += usize::from(matches!(pr.outcome, PartOutcome::Unread(_)));
         p1_parens |= matches!(
             &pr.outcome,
             PartOutcome::Unread(UnreadReason::ReservedWordOrConstruct { construct })
@@ -698,6 +715,7 @@ fn evaluate_command(
             p1_rejected_nested.insert(uid);
         }
     }
+    let read_twice = p1_unread && unread_parts <= unknown_options;
     outcome.parts.extend(parsed.outcomes);
 
     // §1 step 1, §8: the structural `MAX_USES` cap on the command's uses
@@ -876,7 +894,7 @@ fn evaluate_command(
     if !budget.is_exhausted()
         && !parsed.units.is_empty()
         && let Err(e) = resolve_kv_hard_deny_aliases(
-            &parsed.units,
+            (&parsed.units, None),
             &effects,
             &unit_cwds,
             &unit_last_known_cwds,
@@ -903,15 +921,15 @@ fn evaluate_command(
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
     //    (P5 rounds 4 and 5).
+    // its own caps, as P2 may have spent the call's (M2S1-06 round 3,
+    // finding 1)
+    let expander = P2Expand {
+        resolver,
+        caps: std::cell::RefCell::new(FsCaps::with_default_limits()),
+        globs: std::cell::RefCell::default(),
+        home: &protected.home,
+    };
     {
-        // its own caps, as P2 may have spent the call's (M2S1-06 round 3,
-        // finding 1)
-        let expander = P2Expand {
-            resolver,
-            caps: std::cell::RefCell::new(FsCaps::with_default_limits()),
-            globs: std::cell::RefCell::default(),
-            home: &protected.home,
-        };
         // D-209 (M1-52 round 18): the exact units by origin, which alone
         // lend `dev` the facts that remove a hit, only on a line P1 read in
         // full; on any other line `dev` keeps its own reading plus P2's
@@ -921,6 +939,7 @@ fn evaluate_command(
             (
                 &parsed.units,
                 read_in_full.then_some(parsed.origins.as_slice()),
+                None,
             ),
             &effects,
             &targets,
@@ -1032,7 +1051,7 @@ fn evaluate_command(
     } else {
         AllowRules::Cover
     };
-    let (rule_coverage, rules_exhausted) = {
+    let (mut rule_coverage, rules_exhausted) = {
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,
@@ -1064,6 +1083,40 @@ fn evaluate_command(
         budget,
         &mut outcome.parts,
     );
+
+    // 7. Issue 122, the second reading: the commands behind a `cd` that only
+    //    an unknown option of `git`, `sed` or `find` stopped, in the folder
+    //    that `cd` leads to. It runs last and gives back only denies. A call
+    //    that changes directory asks without one (D-218), so nothing else it
+    //    finds could count. Its budget and caps are copies of what is left:
+    //    when it runs out, the call didn't.
+    if read_twice && changes_dir {
+        let rule_ctx = RuleEvalContext {
+            check: input.check,
+            preset: input.preset,
+            thread_id: input.thread,
+            workspace_id: input.workspace_id,
+            units: &parsed.units,
+            effects: &effects,
+            best_effort: &parsed.best_effort,
+            targets: &[],
+            outcomes: &outcome.parts,
+            folds: &folds,
+        };
+        let (mut hits, deny) = read_behind_cd(
+            &rule_ctx,
+            (rules, allow),
+            p1_parens,
+            &effective_start_cwd,
+            protected,
+            (resolver, &expander),
+            std::mem::take(&mut targets),
+            fs_caps.clone(),
+            budget.clone(),
+        );
+        outcome.parts.append(&mut hits);
+        rule_coverage.deny = rule_coverage.deny.or(deny);
+    }
 
     // D-223, D-224, D-225 (an uncovered Unread part asks) are `decide`'s,
     // for every subject
@@ -1106,6 +1159,142 @@ fn evaluate_command(
     }
 }
 
+/// The second reading of a command line (issue 122), on `budget` and
+/// `fs_caps`: its hard denies, and the user's Deny rule that wins over its
+/// paths and the first reading's `targets`.
+#[allow(clippy::too_many_arguments)]
+fn read_behind_cd(
+    ctx: &RuleEvalContext<'_>,
+    (rules, allow): (&[Rule], AllowRules),
+    p1_parens: bool,
+    start_cwd: &[u8],
+    protected: &ProtectedSet,
+    on: (&dyn PathResolver, &P2Expand<'_>),
+    targets: Vec<Target>,
+    mut fs_caps: FsCaps,
+    mut budget: ComputeBudget,
+) -> (
+    Vec<PartResult>,
+    Option<(String, atrium_protocol::policy::RuleId)>,
+) {
+    let mut found: Vec<PartResult> = Vec::new();
+    let targets = targets_behind_cd(
+        ctx,
+        p1_parens,
+        start_cwd,
+        protected,
+        on,
+        targets,
+        &mut fs_caps,
+        &mut budget,
+        &mut found,
+    );
+    let deny = targets.ok().and_then(|targets| {
+        let ctx = RuleEvalContext {
+            targets: &targets,
+            ..*ctx
+        };
+        let (coverage, _) = evaluate_rules_reserving_deny_covering(&ctx, rules, allow, &mut budget);
+        coverage.deny
+    });
+    found.retain(|p| hard_deny_in(ctx.preset, &p.outcome).is_some());
+    (found, deny)
+}
+
+/// P2 with its `cd`s followed, for the commands behind the first of them in
+/// each shell, then their `key=value` words and `dev`'s checks of what they
+/// write, as in the first reading. What is found goes to `found`, whatever
+/// it is. Gives the call's targets: the first reading's, and this one's for
+/// the words it had no folder for, so a scoped Deny rule sees them all.
+#[allow(clippy::too_many_arguments)]
+fn targets_behind_cd(
+    ctx: &RuleEvalContext<'_>,
+    p1_parens: bool,
+    start_cwd: &[u8],
+    protected: &ProtectedSet,
+    (resolver, expander): (&dyn PathResolver, &P2Expand<'_>),
+    mut targets: Vec<Target>,
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    found: &mut Vec<PartResult>,
+) -> Result<Vec<Target>, Exhausted> {
+    let (units, effects) = (ctx.units, ctx.effects);
+    let behind = resolve_command_targets_with_unread(
+        units, effects, false, p1_parens, start_cwd, protected, resolver, fs_caps, budget,
+    )?;
+    *found = behind.outcomes;
+    // the units it read: the others are the first reading's
+    let (cwds, last_known) = (&behind.unit_cwds, &behind.unit_last_known_cwds);
+    budget.charge((cwds.len() + last_known.len() + units.len()) as u64 + 1)?;
+    budget.charge_alloc(units.len())?;
+    let mut read = vec![false; units.len()];
+    for (unit, ..) in cwds.iter().chain(last_known) {
+        read[unit.0] = true;
+    }
+
+    let (mut value_paths, mut value_targets) = (Vec::new(), Vec::new());
+    resolve_kv_hard_deny_aliases(
+        (units, Some(&read)),
+        effects,
+        cwds,
+        last_known,
+        (&behind.targets, &behind.last_known_targets),
+        start_cwd,
+        protected,
+        resolver,
+        fs_caps,
+        budget,
+        found,
+        // it only asks, as the call does
+        &mut false,
+        &mut value_paths,
+        &mut value_targets,
+    )?;
+    let mut hooks = command_hooks(
+        (units, None, Some(&read)),
+        effects,
+        &behind.targets,
+        &behind.last_known_targets,
+        &value_paths,
+        (cwds, last_known),
+        budget,
+    );
+    hooks.expand = Some(expander);
+
+    // Only for the units read here: a word in front of the first `cd` that
+    // has no folder is still a target no scope covers.
+    let n = targets.len() + behind.targets.len() + value_targets.len();
+    budget.charge(n as u64 + 1)?;
+    budget.charge_alloc(n * std::mem::size_of::<Target>())?;
+    targets.retain(|t| {
+        let unknown = matches!(
+            t.resolution,
+            TargetResolution::Unread(UnreadReason::UnknownCwd)
+        );
+        let unit = match &t.origin {
+            TargetOrigin::Operand { unit, .. }
+            | TargetOrigin::Redirect { unit, .. }
+            | TargetOrigin::ImplicitCwd { unit: Some(unit) } => unit.0,
+            _ => return true,
+        };
+        !(unknown && read[unit])
+    });
+    targets.extend(behind.targets);
+    targets.append(&mut value_targets);
+    // (when it runs out, the Deny rules have their reserve)
+    let _ = dev::check_command(
+        &[],
+        &ctx.best_effort.units,
+        start_cwd,
+        ctx.check.kind,
+        protected,
+        &hooks,
+        budget,
+        found,
+    );
+    Ok(targets)
+}
+
 /// The rev 4 facts the restored `dev` matching keeps (P5 rounds 4 and 5;
 /// review 3, findings 2–4; review 4, findings 3–6), from the exact model's
 /// units, P3's operand roles and P2's targets, per unit and per argv word
@@ -1123,12 +1312,14 @@ fn evaluate_command(
 /// indexed like `units`) goes to `Hooks::by_origin`, whole; every unit's
 /// additive facts merge into `Hooks::by_eff` by its effective argv. D-209
 /// (round 18): `origins` is `None` on a line P1 didn't read in full, and
-/// then `Hooks::by_origin` stays empty.
+/// then `Hooks::by_origin` stays empty. With `read`, only the units it
+/// marks have hooks.
 #[allow(clippy::type_complexity)]
 fn command_hooks(
-    (units, origins): (
+    (units, origins, read): (
         &[CommandUnit],
         Option<&[Option<crate::policy::model::UnitOrigin>]>,
+        Option<&[bool]>,
     ),
     effects: &[ToolEffects],
     targets: &[Target],
@@ -1170,6 +1361,9 @@ fn command_hooks(
     let mut plain: Vec<Vec<bool>> = Vec::new();
     let mut at: HashMap<UnitIndex, usize> = HashMap::new();
     for (u, e) in units.iter().zip(effects) {
+        if read.is_some_and(|read| !read[u.index.0]) {
+            continue;
+        }
         if budget
             .charge_alloc(
                 u.argv.len() * (std::mem::size_of::<dev::WordHook>() + 25) + 96 + origin_slot,
@@ -1861,10 +2055,11 @@ use crate::policy::v4::tools::options;
 /// outside the model (the lexer already marked the line Unread, §3 as
 /// amended by D-176); it keeps the home reading so a hard-deny target is
 /// still caught. A relative value of a unit whose cwd P2 doesn't know is
-/// left alone: P2 already left the unit Unread.
+/// left alone: P2 already left the unit Unread. With `read`, only the units
+/// it marks are looked at.
 #[allow(clippy::too_many_arguments)]
 fn resolve_kv_hard_deny_aliases<'a>(
-    units: &'a [CommandUnit],
+    (units, read): (&'a [CommandUnit], Option<&[bool]>),
     effects: &[ToolEffects],
     unit_cwds: &'a [(UnitIndex, Vec<u8>, Vec<u8>)],
     unit_last_known_cwds: &'a [(UnitIndex, Vec<u8>, Vec<u8>)],
@@ -1934,6 +2129,9 @@ fn resolve_kv_hard_deny_aliases<'a>(
     let mut speculative: Vec<Speculative> = Vec::new();
     let mut spellings: Vec<Spelling<'a>> = Vec::new();
     for (idx, u) in units.iter().enumerate() {
+        if read.is_some_and(|read| !read[idx]) {
+            continue;
+        }
         let eff = effects.get(idx);
         // D-230: the unit's option reading, as P3 reads it (M1-59 round 2).
         // Below it is used only for a word that starts with `-` or for the

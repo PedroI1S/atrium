@@ -340,6 +340,23 @@ pub(super) fn apply_git(
         }
     }
 
+    // 1c. `git --zz x grep …`: the word taken for the subcommand may be the
+    //     unknown option's value, so it is `git grep` in some reading too
+    //     (issue 122). What the first reading says stays: a word keeps its
+    //     access, and becomes a path as after any unknown option.
+    if let Some(at) = options::git_grep_in_doubt(&argv[..], &read, budget)? {
+        budget.charge(argv.len() as u64 + 1)?;
+        let from = read.unknown.map_or(at, |u| u + 1);
+        for (j, role) in effects.roles.iter_mut().enumerate().skip(from) {
+            *role = if j == at {
+                OperandRole::Command
+            } else {
+                OperandRole::Path
+            };
+        }
+        reads_as_git_grep(true, effects);
+    }
+
     // 2. `--output=<file>` (or `--output <file>`) anywhere after the
     //    command word writes that file, whatever the subcommand: the word
     //    is a path written to, so P2 resolves its value (and the next word,
@@ -630,17 +647,32 @@ fn git_grep(
             *a = access;
         }
     }
+    reads_as_git_grep(read.unknown.is_some(), effects);
+    Ok(())
+}
+
+/// What `git grep` reads: trees, and the cwd when it names none.
+fn reads_as_git_grep(in_doubt: bool, effects: &mut ToolEffects) {
     effects.reads_recursively = true;
     // With a word git's table doesn't know, an operand taken for a tree may
     // be that option's value: `grep --no-index` still reads the cwd.
-    effects.cwd_read_too = read.unknown.is_some();
+    effects.cwd_read_too = in_doubt;
     effects.searches_cwd = true;
     effects.search_words = true;
     effects.links = LinkPolicy {
         at_root: true,
         below_root: false,
     };
-    Ok(())
+}
+
+/// Whether `git`'s table lacks an option of `unit`, so that [`git_grep`]
+/// read the words after it as paths (issue 122).
+pub(super) fn git_option_unknown(
+    unit: &CommandUnit,
+    budget: &mut ComputeBudget,
+) -> Result<bool, Exhausted> {
+    let read = options::read_unit(&unit.argv[..], options::Lists::Git, budget)?;
+    Ok(read.unknown.is_some())
 }
 
 /// D-233: `find`'s closed list of leading options and primaries
