@@ -12837,6 +12837,10 @@ fn issue122_the_second_reading_repeats_nothing() {
     assert_eq!(run("rg --zz foo src").1, known);
     // recursion only in doubt is a walk the call's own pass didn't make
     assert!(run("grep -kr foo src").1 > run("grep -k foo src").1);
+    // (this is the reading that follows a `cd` past `--zz`.) It leaves what
+    // is in front of the `cd` to the first one
+    assert_eq!(run("grep -kr foo src; cd src; git --zz log").1, 0);
+    assert!(run("cd src; git --zz log; grep -kr foo deep").1 > 0);
 
     let words: String = (1..60)
         .map(|n| format!(" -m{}klink", "./".repeat(n)))
@@ -12846,6 +12850,42 @@ fn issue122_the_second_reading_repeats_nothing() {
         |r| matches!(&r.outcome, PartOutcome::HardDenyHit(h) if h.source == HitSource::SearchWord),
     );
     assert_eq!(hits.count(), 1);
+}
+
+/// Issue 122: the searches in doubt have one extra budget in all, so each of
+/// two readings has half of it.
+#[test]
+fn issue122_two_readings_share_the_extra_budget() {
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/proj/src/main.rs");
+    let prot = default_protected(&fs);
+    let runs_out = |line: &str, p1_unread: bool| {
+        let (units, effects) = read_plain(line);
+        // far more than the call has: only the extra one can run out
+        let mut own = ComputeBudget::new(1 << 40, 1 << 40);
+        let out = resolve_command_targets_with_unread(
+            &units,
+            &effects,
+            p1_unread,
+            false,
+            b"/h/u/proj",
+            &prot,
+            &fs,
+            &mut FsCaps::with_default_limits(),
+            &mut own,
+        )
+        .unwrap();
+        let spent = |r: &PartResult| matches!(r.outcome, PartOutcome::Exhausted(_));
+        out.outcomes.iter().any(spent)
+    };
+    // half of it is enough for 2,500 words, and all of it for 3,900
+    let words: String = (0..3200).map(|k| format!(" -e w{k}")).collect();
+    let search = format!("rg --zz{words} src");
+    assert!(!runs_out(&search, false));
+    let first = format!("{search}; cd src; git --zz log; cat x");
+    assert!(runs_out(&first, true));
+    let second = format!("cd src; git --zz log; {search}");
+    assert!(runs_out(&second, false));
 }
 
 /// Issue 122, round 1, finding 6: D-P011's budget shrinks for good to an
