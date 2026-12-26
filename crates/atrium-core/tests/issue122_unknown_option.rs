@@ -846,27 +846,24 @@ fn a_cd_in_a_shell_of_its_own() {
             format!("{inside}; cat{}; {cd}; cat sub/klink", words(750, "w")),
         ),
         (
-            'D',
-            "values",
-            format!("sh -c 'cat{}'; {cd}; cat k=sub/klink", words(500, "k=/x")),
-        ),
-        (
             '!',
-            "values, write",
+            "values",
             format!(
                 "sh -c 'cat{}'; {cd}; echo x > sub/devlink",
-                words(450, "k=/x")
+                words(410, "k=/opt/none/x")
             ),
         ),
-        // the outer shell is still at home
+        // each shell is where its own `cd` led
         ('D', "", format!("{inside}; {cd}; cat sub/klink")),
         ('D', "", "sh -c 'cd proj; git --zz x; cat sub/klink'".into()),
-        ('U', "", format!("sh -c '{cd}'; cat sub/klink")),
         (
-            'U',
+            'D',
             "",
-            format!("sh -c 'cd proj'; {cd}; cat proj/sub/klink"),
+            "cd proj; sh -c 'cd sub; git --zz x; cat klink'".into(),
         ),
+        ('D', "", format!("{cd}; sh -c 'cd sub'; cat sub/klink")),
+        ('U', "", format!("sh -c '{cd}'; cat sub/klink")),
+        ('U', "", format!("{cd}; sh -c 'cd sub'; cat klink")),
     ] {
         let got = w.verdict(&home, Setting::Full, &line);
         let end = line.rsplit("; ").next().unwrap();

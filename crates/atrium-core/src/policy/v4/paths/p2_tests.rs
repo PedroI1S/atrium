@@ -12852,48 +12852,6 @@ fn issue122_the_second_reading_repeats_nothing() {
     assert_eq!(hits.count(), 1);
 }
 
-/// Issue 122: the searches in doubt have one extra budget in all, so each of
-/// two readings has half of it.
-#[test]
-fn issue122_two_readings_share_the_extra_budget() {
-    let mut fs = FakeFs::new();
-    fs.add_file(b"/h/u/proj/src/main.rs");
-    let prot = default_protected(&fs);
-    let runs_out = |line: &str, p1_unread: bool| {
-        let (units, effects) = read_plain(line);
-        // far more than the call has: only the extra one can run out
-        let mut own = ComputeBudget::new(1 << 40, 1 << 40);
-        let out = resolve_command_targets_with_unread(
-            &units,
-            &effects,
-            p1_unread,
-            false,
-            b"/h/u/proj",
-            &prot,
-            &fs,
-            &mut FsCaps::with_default_limits(),
-            &mut own,
-        )
-        .unwrap();
-        let spent = |r: &PartResult| matches!(r.outcome, PartOutcome::Exhausted(_));
-        out.outcomes.iter().any(spent)
-    };
-    // half of it is enough for 2,500 words, and all of it for 3,900
-    let words: String = (0..3200).map(|k| format!(" -e w{k}")).collect();
-    let search = format!("rg --zz{words} src");
-    assert!(!runs_out(&search, false));
-    let first = format!("{search}; cd src; git --zz log; cat x");
-    assert!(runs_out(&first, true));
-    let second = format!("cd src; git --zz log; {search}");
-    assert!(runs_out(&second, false));
-
-    // the second one leaves a search in front of the `cd` to the first
-    let words: String = (0..3200).map(|k| format!(" -e /x/w{k}")).collect();
-    let front = format!("rg --zz{words} src; cd src; git --zz log; cat x");
-    assert!(runs_out(&front, true));
-    assert!(!runs_out(&front, false));
-}
-
 /// Issue 122, round 3, finding 2: whatever shells a line nests, its two
 /// readings have one extra budget in all for the searches in doubt. Asked of
 /// the whole evaluation, which decides whether there is a second one.
