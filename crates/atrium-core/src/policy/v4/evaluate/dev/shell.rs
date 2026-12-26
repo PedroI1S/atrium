@@ -3978,7 +3978,8 @@ fn read_env_argv(
         .find(|&k| !stops_without_its_number(&out, &numbers, k));
     if let Some(first) = first {
         let later = &out[first + 1..];
-        // (these take a command in an option, no other wrapper does)
+        // (these take a command in an option; of the others only `env` does,
+        // and it is read above)
         let carried = out[from - 1..]
             .iter()
             .any(|w| matches!(&*base(w, m), "flock" | "script"));

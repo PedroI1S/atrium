@@ -788,7 +788,7 @@ fn in_doubt_no_blocked_command_passes() {
             }
         }
     }
-    // (about 3,400 lines, a few milliseconds each)
+    // (about 3,000 lines, a few milliseconds each)
     let judge = |lines: &[(String, &str)]| {
         let w = World::new();
         let mut wrong = vec![];
