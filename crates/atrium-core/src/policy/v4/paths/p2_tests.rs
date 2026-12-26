@@ -12943,6 +12943,15 @@ fn issue122_the_longest_name() {
     assert!(!too_long(&[0xff; 256]));
     assert!(!too_long(&[0xff; 765]));
     assert!(too_long(&[0xff; 766]));
+    // only a name between the limits is read, and charged for
+    let cost = |bytes: usize| {
+        let mut budget = ComputeBudget::with_default_limits();
+        let before = budget.remaining_units();
+        crate::policy::v4::paths::command::longer_than_a_name(&vec![b'a'; bytes], &mut budget)
+            .unwrap();
+        before - budget.remaining_units()
+    };
+    assert_eq!([255, 256, 765, 766].map(cost), [0, 256, 765, 0]);
 }
 
 /// Issue 122, round 3, finding 2: whatever shells a line nests, its two
