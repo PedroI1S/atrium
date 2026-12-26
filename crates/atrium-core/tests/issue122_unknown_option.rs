@@ -513,6 +513,61 @@ fn a_value_attached_behind_an_unknown_letter() {
     );
 }
 
+/// The same for a long cluster: the readers that peel one letter by letter
+/// stop after 64, and an unknown letter moves the others one further. `f`
+/// takes a path, `e` a pattern, `m` a number. A `--` after an unknown option
+/// may be its value, and one after `-e` is.
+#[test]
+fn a_value_attached_behind_many_letters() {
+    let w = World::new();
+    let home = w.t.home.clone();
+    let mut lost: Vec<String> = Vec::new();
+    let mut denied = [0usize; 2];
+    // (each length from 0 to 130 was tried by hand)
+    let lengths = [0, 1, 30, 61, 62, 63, 64, 65, 66, 100, 130];
+    for (tool, letters) in [
+        ("rg", "efm"),
+        ("grep", "efm"),
+        ("egrep", "ef"),
+        ("zgrep", "ef"),
+        ("rgrep", "ef"),
+        ("git grep --no-index", "efmO"),
+    ] {
+        for (letter, n) in letters.chars().flat_map(|l| lengths.map(|n| (l, n))) {
+            let known = "n".repeat(n);
+            let middle = format!("{}k{}", &known[..n / 2], &known[n / 2..]);
+            let clusters = [
+                format!("k{known}"),
+                middle,
+                format!("{known}k"),
+                known.clone(),
+            ];
+            for (at, setting) in [Setting::Home, Setting::Full].into_iter().enumerate() {
+                for (sure, words) in [("", &["", "--zz -- "][..]), ("-e -- ", &["-e -- "])] {
+                    let line = |words: &str, cluster: &str| {
+                        format!("cd proj && {tool} {words}-{cluster}{letter}sub/klink empty")
+                    };
+                    if w.verdict(&home, setting, &line(sure, &known)) != 'D' {
+                        continue;
+                    }
+                    denied[at] += 1;
+                    for line in words
+                        .iter()
+                        .flat_map(|words| clusters.iter().map(|c| line(words, c)))
+                    {
+                        let got = w.verdict(&home, setting, &line);
+                        if got != 'D' {
+                            lost.push(format!("{setting:?} {got} {n} {line}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{} lost\n{}", lost.len(), lost.join("\n"));
+    assert!(denied[0] >= 200 && denied[1] >= 80, "{denied:?} denied");
+}
+
 /// A filter that is sure to be one still narrows the links a cluster in
 /// doubt may follow.
 #[test]
@@ -793,7 +848,7 @@ fn a_long_line_loses_nothing() {
     let w = World::new();
     // the call's own pass gets to the end with a few, and a call has at most
     // 4096 words (`MAX_USES`)
-    for n in [200, 500, 1000] {
+    for n in [200, 500, 1000, 2000] {
         let words: String = (0..n).map(|k| format!("-e w{k} ")).collect();
         for tail in ["-g klink .", "-g 'k?ink' .", "-L ."] {
             for option in ["", "--zz "] {
@@ -803,6 +858,17 @@ fn a_long_line_loses_nothing() {
                     assert_eq!(got, 'D', "{setting:?} rg {option}{n} words {tail}");
                 }
             }
+        }
+    }
+
+    // the longest names there can be, on the longest line (128 KiB), with
+    // half of the extra budget
+    let words = format!("-e '{}' ", "あ".repeat(255)).repeat(160);
+    for tail in ["-g klink .", "-L ."] {
+        for option in ["", "--zz "] {
+            let line = format!("cd proj && git --zz-unknown log; rg {option}{words}{tail}");
+            let got = w.verdict(&w.t.home, Setting::Full, &line);
+            assert_eq!(got, 'D', "rg {option}160 long names {tail}");
         }
     }
 }
@@ -816,11 +882,12 @@ fn long_words_leave_the_tree_its_share() {
     let home = w.t.home.clone();
     let a = "a".repeat(4000);
     let words = [
-        // no option has the letter `.`: it may take the rest as its value
-        format!(" -{}{a}", ".".repeat(64)),
+        // no option has the letter `é`: it may take the rest as its value
+        // (of an ASCII letter, only the first one is asked)
+        format!(" '-{}{a}'", "\u{e9}".repeat(64)),
         // the rest is a path, or the value of an option (`-m`)
-        format!(" -{}k/{a}", ".".repeat(60)),
-        format!(" -{}m{a}", ".".repeat(60)),
+        format!(" '-{}k/{a}'", "\u{e9}".repeat(60)),
+        format!(" '-{}m{a}'", "\u{e9}".repeat(60)),
     ];
     // a second reading has half of the extra budget
     for (cwd, cd, n) in [

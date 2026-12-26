@@ -1355,39 +1355,55 @@ fn by_letter<T: Copy, I: Iterator<Item = (Option<char>, T)>>(
     Ok(move |c| table.get(c as usize).copied().flatten())
 }
 
-/// The most letters of a cluster whose value is only guessed at, the letter
-/// being unlisted, as D-P011 and `attached_values` read them.
+/// The most letters D-P011 and `attached_values` peel from a cluster; and the
+/// most outside ASCII whose value is looked at here.
 const TAIL_MAX_LETTERS: usize = 64;
 
 /// Adds to `tails` the values attached in short cluster `word` behind an
 /// unlisted letter. Any character may be such a letter, except the `/` and
-/// `=` no tool has an option for: a path or a value has begun there. The
-/// readers that peel a cluster letter by letter (D-P011, `attached_values`)
-/// stop at the first that is no ASCII letter or digit, so only what is behind
-/// one is added here, and every path. `letter` reads the table in one step
-/// ([`by_letter`]); `tok` is argv word `word`.
+/// `=` no tool has an option for: a path or a value has begun there. An
+/// option that takes a value takes the rest at its first letter, so a letter
+/// that comes again isn't looked at again.
+///
+/// The readers that peel a cluster letter by letter (D-P011,
+/// `attached_values`) stop after [`TAIL_MAX_LETTERS`], or at the first that
+/// is no ASCII letter or digit, so only what is behind that is added here,
+/// and every path; all of it when they don't read the word (`unpeeled`).
+/// `letter` reads the table in one step ([`by_letter`]); `tok` is argv word
+/// `word`.
 fn attached_tails(
     tok: &str,
     word: usize,
     unlisted_is_path: bool,
+    mut unpeeled: bool,
     letter: impl Fn(char) -> Letter,
     tails: &mut Vec<Tail>,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
-    let (mut behind, mut unpeeled) = (false, false);
+    let mut behind = false;
+    // the unlisted letters so far: the ASCII ones, and how many others
+    let (mut seen, mut others) = (0u128, 0);
     for (n, (at, c)) in tok.char_indices().skip(1).enumerate() {
         if matches!(c, '/' | '=') {
             break;
         }
         budget.charge(1)?;
-        unpeeled |= !c.is_ascii_alphanumeric();
+        unpeeled |= !c.is_ascii_alphanumeric() || n >= TAIL_MAX_LETTERS;
         // (`-kf=<path>` is read as any `key=value` word is)
         let from = at + c.len_utf8();
         let (value, path) = match letter(c) {
             Letter::NoValue => continue,
             Letter::Unlisted => {
                 behind = true;
-                if n >= TAIL_MAX_LETTERS {
+                let skip = if let Some(bit) = 1u128.checked_shl(c as u32) {
+                    let again = seen & bit != 0;
+                    seen |= bit;
+                    again
+                } else {
+                    others += 1;
+                    others > TAIL_MAX_LETTERS
+                };
+                if skip {
                     continue;
                 }
                 (false, unlisted_is_path)
@@ -1515,7 +1531,10 @@ pub(crate) fn read_search_in_doubt(
 
 /// The values attached behind an unlisted letter in the words of a `git
 /// grep`. Its list leaves out the options that name a file (`-f`, `-O`), so
-/// the value of an unlisted letter is a path, as for `attached_values`.
+/// the value of an unlisted letter is a path, as for `attached_values`. A
+/// `--` ends nothing here: beside an unknown option it is an option's value
+/// (`-e --`), or may be the unknown one's. `attached_values` doesn't read
+/// what is behind it.
 fn git_grep_tails(
     unit: &CommandUnit,
     effects: &ToolEffects,
@@ -1539,12 +1558,11 @@ fn git_grep_tails(
             path: options::value_access(v).is_some(),
         },
     };
+    let mut ended = false;
     for (i, word) in unit.argv.iter().enumerate().skip(1) {
         let bytes = word.literal_bytes();
         budget.charge(1)?;
-        if bytes == b"--" {
-            break;
-        }
+        ended |= bytes == b"--";
         if !bytes.starts_with(b"-")
             || bytes.starts_with(b"--")
             || effects.roles.get(i) == Some(&OperandRole::Command)
@@ -1554,7 +1572,7 @@ fn git_grep_tails(
         let Some(tok) = word_as_str_budgeted(word, budget)? else {
             continue;
         };
-        attached_tails(tok, i, true, letter, &mut tails, budget)?;
+        attached_tails(tok, i, true, ended, letter, &mut tails, budget)?;
     }
     Ok(tails)
 }
@@ -1652,7 +1670,7 @@ fn search_in_doubt(
                     path: !matches!(role, ValueRole::Pattern | ValueRole::Text),
                 },
             };
-            attached_tails(tok, i, false, letter, &mut tails, budget)?;
+            attached_tails(tok, i, false, false, letter, &mut tails, budget)?;
         }
         let mut letters = if long.is_some() { "" } else { &tok[1..] }.char_indices();
         loop {
