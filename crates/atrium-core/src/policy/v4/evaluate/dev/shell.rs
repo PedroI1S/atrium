@@ -4286,13 +4286,8 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
         let next = if rest.starts_with("--") {
             // (the name is ASCII when it matches)
             let name = rest.bytes().take(16).position(|b| b == b'=');
-            // (`--iS` is a cluster)
-            let cluster = || {
-                let at = rest.find(|c| !"-i0v".contains(c));
-                at.filter(|n| !doubt && rest[*n..].starts_with('S'))
-            };
             name.filter(|n| *n > 2 && "--split-string".starts_with(&rest[..*n]))
-                .or_else(cluster)
+                .or_else(|| dashed_split(rest))
         } else if rest.starts_with('-') {
             let ends = |c: char| c == 'S' || VARS.contains(&c) || (!doubt && "uCPaLU".contains(c));
             rest.find(ends).filter(|n| rest[*n..].starts_with('S'))
@@ -4303,10 +4298,20 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
         if at + n + 1 == w.len() {
             break;
         }
-        unknown |= !rest.starts_with("--") && rest[1..n].contains(|c| !"i0v".contains(c));
+        unknown |= !rest.starts_with("--") && rest[1..n].contains(|c| !FLAGS.contains(c));
         at += n + 1;
     }
     (at, unknown)
+}
+
+/// The letters of `env`'s options that take no value. The `-` is one on
+/// macOS, as measured, so `--iSx` is a cluster there; it is none for GNU's.
+const FLAGS: &str = "-i0v";
+
+/// Where the `S` of a `--iSx` stands.
+fn dashed_split(w: &str) -> Option<usize> {
+    let at = w.find(|c| !FLAGS.contains(c))?;
+    w[at..].starts_with('S').then_some(at)
 }
 
 /// Where in a cluster of `env`'s options (`-iSx`) the first letter that takes
@@ -4318,7 +4323,7 @@ fn value_letter(w: &str) -> usize {
 
 /// Whether a build knows every flag before that letter.
 fn flags_are_known(w: &str) -> bool {
-    !w[1..value_letter(w)].contains(|c| !"i0v".contains(c))
+    !w[1..value_letter(w)].contains(|c| !FLAGS.contains(c))
 }
 
 /// The options and assignments of an `env`, for [`read_env_argv`]: takes
@@ -4502,6 +4507,7 @@ fn read_env_options(
                 env_long(&w, m)
                     .filter(|full| full.starts_with("--split-string"))
                     .map(|_| w.find('=').map_or(w.len(), |at| at + 1))
+                    .or_else(|| dashed_split(&w).map(|at| at + 1))
             } else if is_option(&w) {
                 // (any letter before it may be a flag)
                 w.find(|c| c == 'S' || VARS.contains(&c))

@@ -1002,9 +1002,16 @@ fn a_cluster_behind_two_dashes_is_read() {
         (r"env --iS'sudo\_id'", PRIV),
         ("env --vS 'sudo id'", PRIV),
         (r"env --iS-S--S'sudo\_id'", PRIV),
+        (r"env ---S'sudo\_id'", PRIV),
+        (r"env -i-S'sudo\_id'", PRIV),
+        // (in doubt too, in either reading)
+        (r"env -Z --iS'sudo\_id'", PRIV),
+        (r#"env -S '-u ${A} make ${B} --iS"sudo\\_id"'"#, ASK),
         (r#"env -S '--S"rm\\_-rf\\_/"'"#, RM),
         ("env -S '--P/bin \"sudo\" id'", PRIV),
-        (r"env - --S='=x\_sudo' id", ASK),
+        // (a text for macOS, an assignment for GNU's)
+        (r"env - --S='=x\_sudo' id", PRIV),
+        (r"env - --S='=x\_node' x.js", ASK),
     ]);
 }
 
