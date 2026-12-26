@@ -1225,14 +1225,25 @@ fn read_behind_cd(
     );
     hooks.expand = Some(expander);
 
+    // Only for the units read here: a word in front of the first `cd` that
+    // has no folder is still a target no scope covers.
     let n = targets.len() + behind.targets.len() + value_targets.len();
-    budget.charge(n as u64 + 1)?;
-    budget.charge_alloc(n * std::mem::size_of::<Target>())?;
+    let mut read = vec![false; units.len()];
+    budget.charge((n + read.len()) as u64 + 1)?;
+    budget.charge_alloc(n * std::mem::size_of::<Target>() + read.len())?;
+    for (unit, ..) in cwds.iter().chain(last_known) {
+        read[unit.0 - first] = true;
+    }
     targets.retain(|t| {
-        !matches!(
+        let unknown = matches!(
             t.resolution,
             TargetResolution::Unread(UnreadReason::UnknownCwd)
-        )
+        );
+        let unit = match &t.origin {
+            TargetOrigin::Operand { unit, .. } | TargetOrigin::Redirect { unit, .. } => unit.0,
+            _ => return true,
+        };
+        !(unknown && unit >= first && read[unit - first])
     });
     targets.extend(behind.targets);
     targets.append(&mut value_targets);
