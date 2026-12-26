@@ -546,8 +546,10 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         ("env -S 'timeout ${T} kill 5 g${X}it push -f'", ASK),
         // (round 4: no word with a variable is taken for harmless)
         ("env -S 'flock ${L} make -j${J}'", ASK),
-        ("env -S 'timeout ${T} 5 node src/${D}/x.js'", ASK),
         ("env -S '-u${A} -u${B} node --config=${X}'", ASK),
+        // (`flock` knows `-v`)
+        ("flock l -vcsudo", PRIV),
+        ("env -S 'flock l -vcsudo'", PRIV),
     ]);
     // without its number the wrapper stops, so nothing moves
     full_access_allows([
@@ -568,6 +570,7 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         "env -S 'timeout ${T} 5 make -j${J}'",
         "env -S 'timeout ${T} 5 node --config=${P}'",
         "env -S 'timeout ${T} 5 head -n${N} f'",
+        "env -S 'timeout ${T} 5 node src/${D}/x.js'",
         "env -S 'flock ${L} make'",
     ]);
 }
@@ -727,11 +730,12 @@ fn in_doubt_no_blocked_command_passes() {
     }
     // round 4: a variable in the place of each character of each later word
     let every_place = |cmd: &str| -> Vec<String> {
-        let mut known = true;
+        // (not inside `${D}`)
+        let mut outside = true;
         let places = cmd.char_indices().filter(|&(at, c)| {
-            known = known && !cmd[at..].starts_with("${");
-            let place = known && !" \"\\".contains(c);
-            known |= c == '}';
+            outside &= !cmd[at..].starts_with("${");
+            let place = outside && !" \"\\".contains(c);
+            outside |= c == '}';
             place
         });
         places

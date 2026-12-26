@@ -3748,7 +3748,8 @@ const UNKNOWN_COMMAND_ASKS: bool = true;
 
 /// **The rule for a word with a variable in the command's place**, behind
 /// `env` ([`read_env_options`]) and behind a wrapper ([`read_env_argv`]).
-/// (Once the reading is in doubt: [`asks_in_doubt`].)
+/// (Once the reading of `env` is in doubt, or behind `flock` and `script`:
+/// [`asks_in_doubt`].)
 /// - A variable inside the name always makes the line ask.
 /// - A whole word (`${X}`), or the start of its path, does so too
 ///   (`UNKNOWN_COMMAND_ASKS`), but not in the `Unset` reading of `env`'s own
@@ -3980,10 +3981,11 @@ fn read_env_argv(
         // (these take a command in an option, no other wrapper does)
         let carried = out[from - 1..]
             .iter()
-            .any(|w| matches!(&*base(w, m), "flock" | "script" | "env"));
-        opaque |= later
-            .iter()
-            .any(|w| (carried || !is_option(w)) && asks_in_doubt(w, false));
+            .any(|w| matches!(&*base(w, m), "flock" | "script"));
+        opaque |= later.iter().any(|w| match carried {
+            true => asks_in_doubt(w, false),
+            false => !is_option(w) && unknown_command_asks(w, false),
+        });
         let mut entry = vec!["env".to_string()];
         for (k, w) in words.iter().enumerate().skip(from) {
             if k < command && out[k].contains(VARS) {
