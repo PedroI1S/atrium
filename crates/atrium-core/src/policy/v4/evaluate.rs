@@ -1079,12 +1079,9 @@ fn evaluate_command(
     //    an unknown option of `git`, `sed` or `find` stopped, in the folder
     //    that `cd` leads to. It runs last and gives back only denies. A call
     //    that changes directory asks without one (D-218), so nothing else it
-    //    finds could count. Its budget and caps are copies of what is left,
-    //    less `decide`'s look at the parts: when it runs out, the call
-    //    didn't.
+    //    finds could count. Its budget and caps are copies of what is left:
+    //    when it runs out, the call didn't.
     if read_twice && changes_dir {
-        let mut left = budget.clone();
-        let _ = left.charge(outcome.parts.len() as u64 + 1);
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,
@@ -1106,7 +1103,7 @@ fn evaluate_command(
             (resolver, &expander),
             std::mem::take(&mut targets),
             fs_caps.clone(),
-            left,
+            budget.clone(),
         );
         outcome.parts.append(&mut hits);
         rule_coverage.deny = rule_coverage.deny.or(deny);
