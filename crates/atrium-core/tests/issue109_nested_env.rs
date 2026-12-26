@@ -1036,7 +1036,28 @@ fn a_dash_that_only_some_builds_take_for_a_flag_asks() {
     ] {
         lines.push((line.into(), ASK));
     }
+    // `-u` hides no word: what is behind it is found, and `--user` may pass
+    for way in ["--uX", "--u X", "--u", "--user", "--iu X"] {
+        for (cmd, id) in [
+            ("sudo id", PRIV),
+            ("rm -rf /", RM),
+            ("cat ${HOME}/.ssh/id_rsa", CRED),
+        ] {
+            lines.push((format!("env -S '-u ${{A}} make ${{B}} {way} {cmd}'"), id));
+        }
+    }
     check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
+    full_access_allows([
+        "env -S '-u ${N} npm ${X} --user'",
+        "env -S '-u ${N} npm ${X} --update'",
+        "env -S '-u ${N} git ${X} push --upstream'",
+        "env -S '-u ${N} curl ${X} --url x'",
+        "env -S '-u ${N} pip install --user ${X}'",
+        // (no build gets through these)
+        "env -S '-u ${N} git ${X} --all --amend --author x --version'",
+        "env -S '-u ${N} grep ${X} --ignore-case --include x --verbose'",
+        "env -S '-u ${N} npm ${X} --install --value x --path x --config x'",
+    ]);
 }
 
 /// Review round 6, finding 3: the program that downloads is found in any

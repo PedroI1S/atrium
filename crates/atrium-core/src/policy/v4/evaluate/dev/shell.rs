@@ -3882,7 +3882,8 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 /// - the `Unset` reading, which ordinary lines get to (`-u ${NAME} make ${X}
 ///   install ${Y}`), leaves every word as it is. It asks for a word with a
 ///   variable unless it is a whole `${X}` ([`asks_in_doubt`]), for a text
-///   that `env` would split into other words, and for a word like `--iSx`.
+///   that `env` would split into other words, and for a word like `--iSx`
+///   (not for `--user`).
 ///
 /// The second value: whether a variable may make other words the command
 /// (`Unit::moved`).
@@ -4304,6 +4305,10 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
     (at, unknown)
 }
 
+/// The letters of `env`'s options that take no value, and the `-` that only
+/// some builds take for one.
+const FLAGS: [char; 4] = ['i', '0', 'v', '-'];
+
 /// Whether `w` is a cluster with a `-` among its flags for macOS and FreeBSD
 /// (`---`, `--iSx`, `-i-C/`; as measured on macOS). GNU's knows no such flag:
 /// the word is an error there, if it is no long option (`--unset`).
@@ -4311,7 +4316,7 @@ fn dash_is_a_flag(w: &str) -> bool {
     let Some(cluster) = w.strip_prefix('-').filter(|c| *c != "-") else {
         return false;
     };
-    let rest = cluster.trim_start_matches(|c| "-i0v".contains(c));
+    let rest = cluster.trim_start_matches(FLAGS);
     cluster[..cluster.len() - rest.len()].contains('-')
         && (rest.is_empty() || rest.starts_with(|c| "SuCPLU".contains(c) || VARS.contains(&c)))
 }
@@ -4494,7 +4499,9 @@ fn read_env_options(
         // two builds read it as two things, and `dev` as neither
         let differs = (doubt || !ended) && dash_is_a_flag(&w) && env_long(&w, m).is_none();
         if doubt {
-            opaque |= unset && differs;
+            // (but for `--user`: `-u` hides no word, and moves no folder)
+            let unsets = || w.trim_start_matches(FLAGS).starts_with('u');
+            opaque |= unset && differs && !unsets();
             // where the text starts that `env` would split, if it is `env`'s
             let text_at = if w.starts_with("--") {
                 env_long(&w, m)
