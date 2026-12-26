@@ -8,7 +8,9 @@ use std::io::{BufRead, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -179,6 +181,46 @@ impl Drop for KillOnDrop {
                 // start time just above.
                 unsafe { libc::kill(raw(identity.pid), libc::SIGKILL) };
             }
+        }
+    }
+}
+
+/// Imitates a build: 8 threads that start one process after another. Dropping it
+/// stops them and waits until they have ended, also when the test fails.
+struct Build {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Build {
+    fn start() -> Self {
+        // Made first, so that the threads end even if a later one can't start.
+        let mut build = Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+        };
+        for _ in 0..8 {
+            let stop = Arc::clone(&build.stop);
+            build.threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = Command::new("true").status();
+                }
+            }));
+        }
+        build
+    }
+}
+
+impl Drop for Build {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut panicked = false;
+        for thread in self.threads.drain(..) {
+            panicked |= thread.join().is_err();
+        }
+        // A second panic would abort the run and hide the test's own failure.
+        if !std::thread::panicking() {
+            assert!(!panicked, "a thread of the build panicked");
         }
     }
 }
@@ -1117,18 +1159,7 @@ async fn s10_non_reading_shell_doesnt_block_output() {
 /// `Unverified` would block the worktree.
 #[tokio::test]
 async fn s10_close_is_verified_during_a_build() {
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let stop = std::sync::Arc::new(stop);
-    let builders: Vec<_> = (0..8)
-        .map(|_| {
-            let stop = std::sync::Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = Command::new("true").status();
-                }
-            })
-        })
-        .collect();
+    let build = Build::start();
     let mut cleanups = Vec::new();
     for _ in 0..10 {
         let mut terminal = Terminal::open(spec(
@@ -1138,10 +1169,7 @@ async fn s10_close_is_verified_during_a_build() {
         terminal.read_line_after("READY:").await;
         cleanups.push(terminal.pty.close(Duration::from_millis(20)).await);
     }
-    stop.store(true, Ordering::Relaxed);
-    for builder in builders {
-        builder.join().expect("builder");
-    }
+    drop(build);
     assert_eq!(cleanups, [Cleanup::Verified; 10]);
 }
 
@@ -1161,26 +1189,8 @@ async fn s10_a_living_member_is_never_missed_during_a_build() {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    /// Stops the build, also when the test fails.
-    struct Build(std::sync::Arc<std::sync::atomic::AtomicBool>);
-    impl Drop for Build {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
 
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let build = Build(std::sync::Arc::clone(&stop));
-    let builders: Vec<_> = (0..8)
-        .map(|_| {
-            let stop = std::sync::Arc::clone(&stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = Command::new("true").status();
-                }
-            })
-        })
-        .collect();
+    let build = Build::start();
     for (what, member) in [
         (
             "one that stays",
@@ -1243,9 +1253,6 @@ async fn s10_a_living_member_is_never_missed_during_a_build() {
         assert!(live_members(sid).is_empty(), "{what}");
     }
     drop(build);
-    for builder in builders {
-        builder.join().expect("builder");
-    }
 }
 
 /// S10: a shell stuck on output that nobody reads, or with input stuck, is
