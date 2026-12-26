@@ -559,10 +559,34 @@ impl Drop for Unanswered<'_> {
         }
     }
 }
+/// Whether the child that `identity` was recorded for still has its pid: it
+/// lives, is exiting or is a zombie. Another process with that pid by now
+/// started at another time.
+fn is_unreaped(identity: &ProcessIdentity) -> bool {
+    process_state(identity.pid)
+        .is_some_and(|(_, started)| started == identity.start_time / START_TIME_UNIT)
+}
+
+/// What [`process_state`]'s start time counts, in units of
+/// [`ProcessIdentity::start_time`].
 #[cfg(target_os = "linux")]
-fn process_state(pid: u32) -> Option<u8> {
+const START_TIME_UNIT: u64 = 1;
+/// `ps` shows whole seconds, and the identity has microseconds. That is enough:
+/// a pid comes back only after all the others were used, not within a second.
+#[cfg(target_os = "macos")]
+const START_TIME_UNIT: u64 = 1_000_000;
+
+/// The state of the process that has `pid` now, zombies included, and when it
+/// started. `None` only if there is none; panics if that can't be told.
+#[cfg(target_os = "linux")]
+fn process_state(pid: u32) -> Option<(u8, u64)> {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => Some(stat.rsplit_once(") ").unwrap().1.as_bytes()[0]),
+        Ok(stat) => {
+            // From field 3, the state, on; the start time is field 22.
+            let fields = stat.rsplit_once(") ").unwrap().1;
+            let started = fields.split_whitespace().nth(19).unwrap();
+            Some((fields.as_bytes()[0], started.parse().unwrap()))
+        }
         Err(e)
             if e.kind() == std::io::ErrorKind::NotFound
                 || e.raw_os_error() == Some(libc::ESRCH) =>
@@ -574,27 +598,76 @@ fn process_state(pid: u32) -> Option<u8> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_state(pid: u32) -> Option<u8> {
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    let state = std::str::from_utf8(&output.stdout).unwrap().trim();
+fn process_state(pid: u32) -> Option<(u8, u64)> {
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC0")
+            .output()
+            .unwrap()
+    };
+    let output = run(
+        "/bin/ps",
+        &["-o", "stat=", "-o", "lstart=", "-p", &pid.to_string()],
+    );
+    let shown = std::str::from_utf8(&output.stdout).unwrap().trim();
     if output.status.success() {
-        Some(
-            *state
-                .as_bytes()
-                .first()
-                .expect("ps must report the process state"),
-        )
+        let (state, started) = shown
+            .split_once(' ')
+            .expect("ps must report the process state and its start");
+        let seconds = run(
+            "/bin/date",
+            &["-j", "-f", "%a %b %d %T %Y", started.trim(), "+%s"],
+        );
+        assert!(
+            seconds.status.success() && seconds.stderr.is_empty(),
+            "no start time in {output:?}: {seconds:?}"
+        );
+        let seconds = std::str::from_utf8(&seconds.stdout).unwrap().trim();
+        Some((state.as_bytes()[0], seconds.parse().unwrap()))
     } else {
         assert_eq!(output.status.code(), Some(1));
         assert!(
-            state.is_empty() && output.stderr.is_empty(),
+            shown.is_empty() && output.stderr.is_empty(),
             "ps failed: {output:?}"
         );
         None
     }
+}
+
+#[tokio::test]
+async fn a_child_is_unreaped_until_it_is_waited_for() {
+    /// Leaves neither a process nor a zombie, also when the test fails.
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // It waits for input that never comes.
+    let mut child = Child(
+        std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let identity = identify(child.0.id()).unwrap().expect("the child runs");
+    // Recorded for a process that had the same pid and started at another time.
+    let mut other = identity.clone();
+    other.start_time += 10_000_000;
+
+    assert!(is_unreaped(&identity), "it lives");
+    assert!(!is_unreaped(&other), "the pid is another process's");
+
+    child.0.kill().unwrap();
+    wait_until(|| matches!(process_state(identity.pid), Some((b'Z', _)))).await;
+    assert!(is_unreaped(&identity), "it is a zombie");
+    assert!(!is_unreaped(&other), "the pid is another process's zombie");
+
+    child.0.wait().unwrap();
+    assert!(!is_unreaped(&identity), "it was reaped");
 }
 
 #[derive(Default)]
@@ -694,7 +767,7 @@ impl ProcessRecorder for Recorder {
         Box::pin(async move {
             *self.ended_at.lock().unwrap() = Some(tokio::time::Instant::now());
             if let Some(identity) = self.by_id.lock().unwrap().remove(&id.0) {
-                assert_eq!(process_state(identity.pid), None, "child must be reaped");
+                assert!(!is_unreaped(&identity), "child must be reaped");
             }
             self.events.lock().unwrap().push("clear".into());
             self.cleanup_complete
@@ -2196,7 +2269,7 @@ fn dropped_runtime_terminates_child_and_keeps_recovery_record() {
     });
     drop(runtime);
     for identity in h.recorder.identities.lock().unwrap().iter() {
-        assert!(!Path::new(&format!("/proc/{}", identity.pid)).exists());
+        assert!(!is_unreaped(identity), "child must be reaped");
     }
     assert_eq!(
         *h.recorder.events.lock().unwrap(),

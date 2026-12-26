@@ -1189,6 +1189,15 @@ async fn s10_a_living_member_is_never_missed_during_a_build() {
             let _ = std::fs::remove_file(&self.0);
         }
     }
+    /// Reaped also when the test fails; killed first, so that the wait ends.
+    /// Neither does anything to a shell that was already waited for.
+    struct Shell(std::process::Child);
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     let build = Build::start();
     for (what, member) in [
@@ -1220,8 +1229,8 @@ async fn s10_a_living_member_is_never_missed_during_a_build() {
                 Ok(())
             });
         }
-        let mut shell = command.spawn().expect("start the shell");
-        let sid = shell.id();
+        let mut shell = Shell(command.spawn().expect("start the shell"));
+        let sid = shell.0.id();
         home.sid = Some(sid);
         // Dropped before the home folder, which waits for the members.
         let running = Running(home.dir.join("running"));
@@ -1231,8 +1240,8 @@ async fn s10_a_living_member_is_never_missed_during_a_build() {
             assert!(Instant::now() < deadline, "{what}: no member");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        drop(shell.stdin.take());
-        shell.wait().expect("reap the shell");
+        drop(shell.0.stdin.take());
+        shell.0.wait().expect("reap the shell");
 
         assert_eq!(
             kill_recorded_session(&recorded),
