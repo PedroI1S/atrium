@@ -651,7 +651,9 @@ fn git_grep(
     Ok(())
 }
 
-/// What `git grep` reads: trees, and the cwd when it names none.
+/// What `git grep` reads: trees, and the cwd when it names none. `in_doubt`:
+/// an option of its line is unknown, which `cwd_read_too` keeps for
+/// `read_search_in_doubt` (issue 122).
 fn reads_as_git_grep(in_doubt: bool, effects: &mut ToolEffects) {
     effects.reads_recursively = true;
     // With a word git's table doesn't know, an operand taken for a tree may
@@ -663,16 +665,6 @@ fn reads_as_git_grep(in_doubt: bool, effects: &mut ToolEffects) {
         at_root: true,
         below_root: false,
     };
-}
-
-/// Whether `git`'s table lacks an option of `unit`, so that [`git_grep`]
-/// read the words after it as paths (issue 122).
-pub(super) fn git_option_unknown(
-    unit: &CommandUnit,
-    budget: &mut ComputeBudget,
-) -> Result<bool, Exhausted> {
-    let read = options::read_unit(&unit.argv[..], options::Lists::Git, budget)?;
-    Ok(read.unknown.is_some())
 }
 
 /// D-233: `find`'s closed list of leading options and primaries

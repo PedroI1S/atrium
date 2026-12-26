@@ -919,6 +919,26 @@ fn long_words_leave_the_tree_its_share() {
             }
         }
     }
+
+    // one word of up to 100 KB is read once, not once for each letter or
+    // each row of `git`'s table
+    for kb in [20, 60, 100] {
+        let a = "a".repeat(kb * 1000);
+        let dots = ".".repeat(64);
+        for (setting, line) in [
+            (
+                Setting::Full,
+                format!("git grep --no-index --zz -e foo {a} -.fsub/klink empty"),
+            ),
+            (
+                Setting::Home,
+                format!("rg --zz foo -{dots}{a} -.esub/klink empty"),
+            ),
+        ] {
+            let end = &line[line.len() - 20..];
+            assert_eq!(w.verdict(&w.proj, setting, &line), 'D', "{kb} KB ... {end}");
+        }
+    }
 }
 
 /// A `cd` in a shell of its own moves nothing outside it: what stands before

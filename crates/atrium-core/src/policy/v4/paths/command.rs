@@ -1014,8 +1014,13 @@ fn tail_word(
     from: usize,
     budget: &mut ComputeBudget,
 ) -> Result<Option<Word>, Exhausted> {
-    budget.charge(word.len() as u64 + 1)?;
-    if word.len() - from > SEARCH_MAX_PATH || word.has_unquoted_glob() {
+    // a word far over a path's length has many such ends: they cost nothing
+    budget.charge(1)?;
+    if word.len() - from > SEARCH_MAX_PATH {
+        return Ok(None);
+    }
+    budget.charge(word.len() as u64)?;
+    if word.has_unquoted_glob() {
         return Ok(None);
     }
     crate::policy::v4::tools::slice_word_budgeted(word, from, budget).map(Some)

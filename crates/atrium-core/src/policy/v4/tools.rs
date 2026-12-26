@@ -1512,8 +1512,9 @@ pub(crate) fn read_search_in_doubt(
     match lookup_tool_budgeted(name, budget)?.map(|s| s.kind) {
         Some(ToolRowKind::Search(row)) => search_in_doubt(unit, name, row, budget),
         // `git grep` always reads trees and has no filter: only its words
-        // are in doubt, and the cwd is searched when they name no tree
-        _ if trees::git_option_unknown(unit, budget)? => Ok(Some(SearchDoubt {
+        // are in doubt, and the cwd is searched when they name no tree. (It
+        // has `cwd_read_too` for an unknown option only.)
+        _ if effects.cwd_read_too => Ok(Some(SearchDoubt {
             filters: [Vec::new(), Vec::new()],
             recursive: effects.reads_recursively,
             links: effects.links,
