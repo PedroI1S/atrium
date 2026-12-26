@@ -546,7 +546,8 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
         ("env -S 'timeout ${T} kill 5 g${X}it push -f'", ASK),
         // (round 4: no word with a variable is taken for harmless)
         ("env -S 'flock ${L} make -j${J}'", ASK),
-        ("env -S 'flock ${L} make -C ${D}'", ASK),
+        ("env -S 'flock ${L} make ${X}'", ASK),
+        ("env -S 'script -o ${A} 0 f ${X}'", ASK),
         ("env -S '-u${A} -u${B} node --config=${X}'", ASK),
         // (`flock` knows `-v`)
         ("flock l -vcsudo", PRIV),

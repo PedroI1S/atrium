@@ -4478,8 +4478,7 @@ fn read_env_options(
                 true => w_of(todo),
                 false => &w[at..],
             };
-            // (a variable in it is split again)
-            opaque |= text.contains(VARS);
+            // (a variable in it is split again: the reading that splits asks)
             let words = split_env_text(text, std::mem::take(folders), m);
             let same = matches!(&words[..], [one] if one == text);
             // Split or not, a plain word is the same. (`-Sx`: `dev` tries
