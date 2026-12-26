@@ -12894,6 +12894,87 @@ fn issue122_two_readings_share_the_extra_budget() {
     assert!(!runs_out(&front, false));
 }
 
+/// Issue 122, round 3, finding 2: whatever shells a line nests, its two
+/// readings have one extra budget in all for the searches in doubt. Asked of
+/// the whole evaluation, which decides whether there is a second one.
+#[test]
+fn issue122_at_most_one_extra_budget() {
+    use crate::policy::v4::paths::command::EXTRA_BUDGETS;
+    use atrium_protocol::agent::{Provider, ToolKind};
+    use atrium_protocol::policy::{Preset, ToolSubject};
+    use std::path::Path;
+
+    let mut fs = FakeFs::new();
+    fs.add_file(b"/h/u/proj/src/deep/main.rs");
+    let prot = default_protected(&fs);
+    let given = |line: &str| {
+        let check = atrium_agents::ToolCheck {
+            call_id: None,
+            kind: ToolKind::Execute,
+            name: "Bash".into(),
+            title: None,
+            input: serde_json::json!({ "command": line }),
+            subject: ToolSubject::Command {
+                line: line.into(),
+                cwd: None,
+            },
+            turn: 1,
+        };
+        let input = crate::PolicyInput {
+            check: &check,
+            thread: &atrium_protocol::thread::ThreadId("t1".into()),
+            provider: Provider::Claude,
+            preset: Preset::FullAccess,
+            cwd: Path::new("/h/u"),
+            home: Path::new("/h/u"),
+            atrium_data_paths: &[],
+            atrium_protected_paths: &[],
+            resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
+        };
+        EXTRA_BUDGETS.take();
+        crate::policy::v4::evaluate::evaluate_call(&input, &[], &prot, &fs);
+        EXTRA_BUDGETS.take()
+    };
+    let one = limits::COMPUTE_BUDGET_UNITS;
+    let git = "git --zz-unknown log";
+    let search = "rg --zz -g '*.rs' foo .";
+    for (want, line) in [
+        // the shell around `sh -c` stays where it is
+        (vec![one], format!("sh -c 'cd proj'; {git}; {search}")),
+        (
+            vec![one],
+            format!("sh -c 'sh -c \"cd proj\"'; {git}; {search}"),
+        ),
+        (
+            vec![one],
+            format!("sh -c 'cd proj'; sh -c 'cd proj/src'; {git}; {search}"),
+        ),
+        // (a second one could have the other half: it has nothing to search)
+        (
+            vec![one / 2],
+            format!("sh -c 'cd proj; sh -c \"cd src\"'; {git}; {search}"),
+        ),
+        // a shell inside is where the one around it went
+        (
+            vec![one / 2; 2],
+            format!("sh -c 'cd proj; sh -c \"rg --zz foo\"'; {git}; {search}"),
+        ),
+        (
+            vec![one / 2; 2],
+            format!("cd proj; sh -c 'cd src; rg --zz foo'; {git}; {search}"),
+        ),
+        (vec![one / 2; 2], format!("cd proj && {git}; {search}")),
+        // nothing to search behind the `cd`
+        (vec![one / 2], format!("{search}; cd proj && {git}")),
+        (vec![one], format!("{git}; {search}")),
+    ] {
+        assert_eq!(given(&line), want, "{line}");
+    }
+}
+
 /// Issue 122, round 1, finding 6: D-P011's budget shrinks for good to an
 /// eighth of what the call has left at a word, so a costly unit before the
 /// search leaves it less. The units are far from both ends of the range

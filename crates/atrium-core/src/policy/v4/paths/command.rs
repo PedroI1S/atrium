@@ -490,8 +490,6 @@ struct InDoubt<'a> {
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
     left: ComputeBudget,
-    /// An eighth of what it starts with.
-    eighth: (u64, usize),
     /// The call's caps, for a fresh set in each stage.
     caps: &'a FsCaps,
     aliases: RootAliases,
@@ -512,7 +510,8 @@ struct Stage<'a> {
 }
 
 impl InDoubt<'_> {
-    /// Runs one stage on at most `most` of what is left.
+    /// Runs one stage on at most `most` of what is left. A stage has no way
+    /// to spend more: it only sees its own budget.
     fn stage(
         &mut self,
         most: (u64, usize),
@@ -541,52 +540,6 @@ impl InDoubt<'_> {
         self.spend(units - budget.remaining_units());
         self.spend_alloc(alloc - budget.remaining_alloc_bytes());
         self.keep(found);
-    }
-
-    /// D-P011's check on the words that became paths, on its own share.
-    fn words(&mut self, searches: &[DoubtedSearch<'_>], start: &[u8]) {
-        let most = self.eighth;
-        let mut words = SearchWords::new(most, self.caps.fresh());
-        let on = (self.protected, self.resolver);
-        for s in searches {
-            // a word with any other role is checked by `check_search_word`,
-            // which doesn't reach the values behind an unknown letter
-            let whole = s.doubt.words.iter().filter(|&&i| is_path_role(s.role(i)));
-            let tails = s.doubt.tails.iter().filter(|t| !t.path);
-            for (i, from) in whole
-                .map(|&i| (i, 0))
-                .chain(tails.map(|t| (t.word, t.from)))
-            {
-                if words.exhausted.is_some() {
-                    break;
-                }
-                let mut word = &s.unit.argv[i];
-                let tail;
-                if from > 0 {
-                    match tail_word(word, from, &mut self.left) {
-                        Ok(Some(cut)) => tail = cut,
-                        Ok(None) => continue,
-                        Err(e) => {
-                            self.exhausted = self.exhausted.or(Some(e.reason));
-                            break;
-                        }
-                    }
-                    word = &tail;
-                }
-                let cwd = match s.cwd {
-                    Some(here) if s.known => here,
-                    _ if is_absolute_or_tilde(word) => (start, start),
-                    // the unit is Unread already, as for `check_search_word`
-                    _ => continue,
-                };
-                let (units, alloc) =
-                    words.check(word, (s.unit.index, i), cwd, most, on, &mut self.aliases);
-                self.spend(units);
-                self.spend_alloc(alloc);
-            }
-        }
-        self.exhausted = self.exhausted.or(words.exhausted.map(|(_, reason)| reason));
-        self.keep(words.outcomes);
     }
 
     /// Takes off what a share spent: never more than is left.
@@ -662,15 +615,15 @@ impl DoubtedSearch<'_> {
 /// [`InDoubt`]'s checks on the call's searches, after the call's own pass,
 /// which left what it resolved in `out`. `finished` is false when that pass
 /// ran out: the options that became paths cost it far more than as options,
-/// so the paths it didn't get to are looked at here. `second`: this is the
-/// call's second reading ([`is_second_reading`]), and `half`: there may be
-/// two, so half of the extra budget is the other's. Gives the hard denies
+/// so the paths it didn't get to are looked at here. `read` marks the units
+/// it read. `half`: the call may be read twice ([`is_second_reading`]), so
+/// half of the extra budget is the other reading's. Gives the hard denies
 /// found, and why a stage ran out, if one did.
 #[allow(clippy::too_many_arguments)]
 fn searches_in_doubt(
-    (units, effects, visited): (&[CommandUnit], &[ToolEffects], &[bool]),
+    (units, effects, read): (&[CommandUnit], &[ToolEffects], &[bool]),
     start: &[u8],
-    (second, half): (bool, bool),
+    half: bool,
     finished: bool,
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -680,8 +633,8 @@ fn searches_in_doubt(
     let doubtful: Vec<(&CommandUnit, &ToolEffects)> = units
         .iter()
         .zip(effects)
-        .zip(visited)
-        .filter(|((_, e), visited)| **visited && e.search_words && !e.unread.is_empty())
+        .zip(read)
+        .filter(|((_, e), read)| **read && e.search_words && !e.unread.is_empty())
         .map(|(search, _)| search)
         .collect();
     if doubtful.is_empty() {
@@ -690,12 +643,13 @@ fn searches_in_doubt(
     let readings = if half { 2 } else { 1 };
     let units = limits::COMPUTE_BUDGET_UNITS / readings;
     let alloc = limits::COMPUTE_BUDGET_ALLOC_BYTES / readings as usize;
-    let quarter = (units / 4, alloc / 4);
+    #[cfg(test)]
+    EXTRA_BUDGETS.with_borrow_mut(|given| given.push(units));
+    let (quarter, eighth) = ((units / 4, alloc / 4), (units / 8, alloc / 8));
     let mut run = InDoubt {
         protected,
         resolver,
         left: ComputeBudget::new(units, alloc),
-        eighth: (units / 8, alloc / 8),
         caps,
         aliases: RootAliases::default(),
         hits: Vec::new(),
@@ -705,7 +659,7 @@ fn searches_in_doubt(
     // 1. The names a filter selects, on every tree, before any walk: a big
     //    tree named first can't hide them.
     run.stage(quarter, |s| {
-        read_doubts(&doubtful, out, second, &mut s.budget, &mut searches)?;
+        read_doubts(&doubtful, out, &mut s.budget, &mut searches)?;
         if searches.is_empty() {
             return Ok(());
         }
@@ -727,7 +681,7 @@ fn searches_in_doubt(
     });
     // 2. D-P011's words, 3. the paths, 4. the walks of the filters: plain
     //    names on every tree, then patterns, which may select a whole one.
-    run.words(&searches, start);
+    run.stage(eighth, |s| doubt_words(&searches, start, s));
     run.stage(quarter, |s| doubt_path_hits(&searches, finished, s));
     run.stage((u64::MAX, usize::MAX), |s| {
         for kind in 0..2 {
@@ -769,7 +723,6 @@ fn walk_ran_short(r: &PartResult) -> bool {
 fn read_doubts<'a>(
     doubtful: &[(&'a CommandUnit, &'a ToolEffects)],
     out: &'a ResolvedCallPaths,
-    second: bool,
     budget: &mut ComputeBudget,
     searches: &mut Vec<DoubtedSearch<'a>>,
 ) -> Result<(), Exhausted> {
@@ -781,10 +734,6 @@ fn read_doubts<'a>(
         };
         let own = out.unit_cwds.iter().find_map(of_unit);
         let cwd = own.or_else(|| last_known.iter().find_map(of_unit));
-        // before the `cd`: the first reading's
-        if second && cwd.is_none() {
-            continue;
-        }
         let Some(doubt) = read_search_in_doubt(unit, eff, budget)? else {
             continue;
         };
@@ -799,6 +748,62 @@ fn read_doubts<'a>(
         });
     }
     Ok(())
+}
+
+/// D-P011's check on the words that became paths.
+fn doubt_words(
+    searches: &[DoubtedSearch<'_>],
+    start: &[u8],
+    s: &mut Stage<'_>,
+) -> Result<(), Exhausted> {
+    // no share of its own: a word may spend what the stage has left
+    let mut words = SearchWords::new((u64::MAX, usize::MAX), s.caps.clone());
+    for search in searches {
+        // a word with any other role is checked by `check_search_word`,
+        // which doesn't reach the values behind an unknown letter
+        let doubt = &search.doubt;
+        let whole = (doubt.words.iter()).filter(|&&i| is_path_role(search.role(i)));
+        let tails = doubt.tails.iter().filter(|t| !t.path);
+        for (i, from) in whole
+            .map(|&i| (i, 0))
+            .chain(tails.map(|t| (t.word, t.from)))
+        {
+            let mut word = &search.unit.argv[i];
+            let tail;
+            if from > 0 {
+                let Some(cut) = tail_word(word, from, &mut s.budget)? else {
+                    continue;
+                };
+                tail = cut;
+                word = &tail;
+            }
+            let cwd = match search.cwd {
+                Some(here) if search.known => here,
+                _ if is_absolute_or_tilde(word) => (start, start),
+                // the unit is Unread already, as for `check_search_word`
+                _ => continue,
+            };
+            let most = (s.budget.remaining_units(), s.budget.remaining_alloc_bytes());
+            let on = (s.protected, s.resolver);
+            let (units, alloc) =
+                words.check(word, (search.unit.index, i), cwd, most, on, s.aliases);
+            s.found.append(&mut words.outcomes);
+            s.budget.charge(units)?;
+            s.budget.charge_alloc(alloc)?;
+            if let Some((_, reason)) = words.exhausted {
+                return Err(Exhausted { reason });
+            }
+        }
+    }
+    Ok(())
+}
+
+// The extra budget each reading of this thread's calls had for its searches
+// in doubt: a call never has more than one in all.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXTRA_BUDGETS: std::cell::RefCell<Vec<u64>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What P2 expanded the glob words of the searches to.
@@ -1214,9 +1219,6 @@ struct ExecCtx<'a> {
     /// function body, a substitution…): a `cd` anywhere in it may not run
     /// in this shell, so none is followed (§5, D-201; M1-52 round 2).
     p1_unread: bool,
-    /// This is the call's second reading ([`is_second_reading`]) and no `cd`
-    /// is followed yet: the first one read the unit where it is.
-    before_cd: bool,
     /// P1 saw parentheses in the call (`(`, `)`, `()`): a function
     /// definition (`f()`, `f ( )`) may hide there, so every unit sets
     /// state in `may_change_cwd` and no `cd` is followed (M1-52 round 3,
@@ -1437,8 +1439,15 @@ fn last_known_checks(
 /// model knew (D-206): a child scope inherits its parent's. In this scope it
 /// becomes the cwd before the first unit that made the cwd unknown. `None`
 /// when the call had no cwd: then nothing is resolved there.
+///
+/// `before_cd`: this is the call's second reading ([`is_second_reading`])
+/// and no `cd` is followed yet on the way here, so the first one read the
+/// units where they are. Each shell has its own: a `cd` in it moves the
+/// commands behind it and their children, not the shell around it.
+#[allow(clippy::too_many_arguments)]
 fn exec_unit_sequence(
     indices: &[usize],
+    mut before_cd: bool,
     initial_cwd: CwdState,
     initial_last_known: Option<(Vec<u8>, Vec<u8>)>,
     inherited_pipeline_taint: Option<UnitIndex>,
@@ -1513,7 +1522,7 @@ fn exec_unit_sequence(
         }
         // the unit's own words and redirects are left out (issue 122); its
         // children, its `cd` and its writes still count
-        let skip = ctx.before_cd;
+        let skip = before_cd;
         let (argv, redirects) = if skip {
             (&[][..], &[][..])
         } else {
@@ -2478,6 +2487,7 @@ fn exec_unit_sequence(
             let mut child_earlier_cd_writer = *earlier_cd_writer;
             exec_unit_sequence(
                 children,
+                before_cd,
                 child_entry_cwd,
                 child_last_known,
                 pipeline_taint,
@@ -2593,7 +2603,7 @@ fn exec_unit_sequence(
                     last_known = Some((c, w));
                 }
                 prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
-                ctx.before_cd &= !prev_cd_succeeded;
+                before_cd &= !prev_cd_succeeded;
             }
         }
 
@@ -2799,7 +2809,6 @@ pub(crate) fn resolve_command_targets_impl(
         units,
         effects,
         p1_unread,
-        before_cd: second,
         p1_parens,
         state_set: false,
         functions: FunctionDefs::default(),
@@ -2823,6 +2832,7 @@ pub(crate) fn resolve_command_targets_impl(
 
     exec_unit_sequence(
         &top_level,
+        second,
         CwdState::Known(start_cwd.to_vec(), start_cwd.to_vec()),
         None,
         None,
@@ -2840,6 +2850,7 @@ pub(crate) fn resolve_command_targets_impl(
         if !remaining.is_empty() {
             exec_unit_sequence(
                 &remaining,
+                second,
                 CwdState::Unknown,
                 // detached units: no cwd the model knew for them
                 None,
@@ -2865,13 +2876,20 @@ pub(crate) fn resolve_command_targets_impl(
             && !budget.is_exhausted()
             && !caps.padded()
             && !out.outcomes.iter().any(walk_ran_short);
-        let line = (units, effects, &visited[..]);
+        // a second reading read only what it has a cwd for
+        let mut read = visited;
+        if second {
+            read.fill(false);
+            for (unit, ..) in out.unit_cwds.iter().chain(&out.unit_last_known_cwds) {
+                read[unit.0] = true;
+            }
+        }
         // a second reading may follow a first one that stopped at a `cd`
         let half = second || unknown_option && !out.unit_last_known_cwds.is_empty();
         searches_in_doubt(
-            line,
+            (units, effects, &read),
             start_cwd,
-            (second, half),
+            half,
             finished,
             protected,
             resolver,
