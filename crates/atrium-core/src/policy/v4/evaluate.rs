@@ -706,7 +706,7 @@ fn evaluate_command(
             p1_rejected_nested.insert(uid);
         }
     }
-    let read_twice = p1_unread && !p1_exhausted && unread_parts <= unknown_options;
+    let read_twice = p1_unread && unread_parts <= unknown_options;
     outcome.parts.extend(parsed.outcomes);
 
     // §1 step 1, §8: the structural `MAX_USES` cap on the command's uses
@@ -1078,7 +1078,7 @@ fn evaluate_command(
     //    an unknown option of `git`, `sed` or `find` stopped, in the folder
     //    that `cd` leads to. It runs last, on what is left of the call's
     //    budget, and only adds denies: its hard denies, and the Deny rules
-    //    over its paths. Nothing else it finds counts, nor that it ran out:
+    //    over its paths. Nothing else it finds counts, and it may run out:
     //    a call that changes directory asks anyway (D-218).
     if read_twice && changes_dir {
         let mut found: Vec<PartResult> = Vec::new();

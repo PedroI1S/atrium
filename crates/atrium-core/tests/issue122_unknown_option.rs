@@ -868,6 +868,29 @@ fn a_long_line_after_a_followed_cd() {
     }
 }
 
+/// A line without a `cd` has no second reading. That would spend the last of
+/// the budget, and a long line that Full Access allows would ask.
+#[test]
+fn a_long_line_without_a_cd_is_read_once() {
+    let w = World::new();
+    let allowed = |git: &str, n: usize| {
+        let line = format!("{git}{}", "; echo a b c d".repeat(n));
+        w.verdict(&w.t.home, Setting::Full, &line) == 'A'
+    };
+    // the longest line the budget is enough for
+    let (mut most, mut over) = (100, 500);
+    assert!(allowed("git log", most) && !allowed("git log", over));
+    while over - most > 1 {
+        let n = (most + over) / 2;
+        if allowed("git log", n) {
+            most = n;
+        } else {
+            over = n;
+        }
+    }
+    assert!(allowed("git --zz-unknown log", most - 1), "{most} commands");
+}
+
 /// The user's Deny rules see the paths behind a followed `cd` as well. One
 /// with a path scope still needs every path of the call inside it.
 #[test]
