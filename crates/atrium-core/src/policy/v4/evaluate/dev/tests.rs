@@ -2491,6 +2491,9 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
             format!("env {}'x${{HOME}}${{X}}'", "-S".repeat(n))
         }),
         ("glued, long", |n| format!("env {}x", "--s=".repeat(n))),
+        ("glued, two dashes", |n| {
+            format!("env {}x", "--iS".repeat(n))
+        }),
         ("glued, doubted", |n| format!("env -Z {}x", "-uS".repeat(n))),
         ("a pipe", |n| {
             format!("env -S '-u ${{A}} x'{}", " | env -S '-u ${B} y'".repeat(n))

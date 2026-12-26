@@ -4286,7 +4286,13 @@ fn glued_splits(w: &str, doubt: bool) -> (usize, bool) {
         let next = if rest.starts_with("--") {
             // (the name is ASCII when it matches)
             let name = rest.bytes().take(16).position(|b| b == b'=');
+            // (`--iS` is a cluster)
+            let cluster = || {
+                let at = rest.find(|c| !"-i0v".contains(c));
+                at.filter(|n| !doubt && rest[*n..].starts_with('S'))
+            };
             name.filter(|n| *n > 2 && "--split-string".starts_with(&rest[..*n]))
+                .or_else(cluster)
         } else if rest.starts_with('-') {
             let ends = |c: char| c == 'S' || VARS.contains(&c) || (!doubt && "uCPaLU".contains(c));
             rest.find(ends).filter(|n| rest[*n..].starts_with('S'))

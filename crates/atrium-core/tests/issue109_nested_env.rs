@@ -1001,6 +1001,7 @@ fn a_cluster_behind_two_dashes_is_read() {
     check_all([
         (r"env --iS'sudo\_id'", PRIV),
         ("env --vS 'sudo id'", PRIV),
+        (r"env --iS-S--S'sudo\_id'", PRIV),
         (r#"env -S '--S"rm\\_-rf\\_/"'"#, RM),
         ("env -S '--P/bin \"sudo\" id'", PRIV),
         (r"env - --S='=x\_sudo' id", ASK),
