@@ -891,7 +891,7 @@ fn a_long_line_loses_nothing() {
     }
     // as a word, each is longer than any system allows: the lookup fails,
     // and nothing more is asked of it
-    let words = format!("-.f'{}' ", "あ".repeat(255)).repeat(160);
+    let words = format!("-.f'{}' ", "あ".repeat(254)).repeat(160);
     for end in ["-g klink foo .", "-.fsub/klink foo empty"] {
         let got = w.verdict(&w.proj, Setting::Full, &format!("rg {words}{end}"));
         assert_eq!(got, 'D', "rg, 160 long attached names, {end}");
