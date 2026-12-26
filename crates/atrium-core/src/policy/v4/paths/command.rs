@@ -8,9 +8,9 @@ use crate::policy::limits;
 use crate::policy::model::{
     AccessMode, ByteProvenance, Cap, CodeExecution, CommandUnit, ComputeBudget,
     DerivedDestinations, ExhaustReason, Exhausted, FileType, FilterDialect, FoldRules, FsCap,
-    FsCaps, Hit, HitMatch, HitSource, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult,
-    PipelineId, ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator, Target,
-    TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
+    FsCaps, FsIoError, Hit, HitMatch, HitSource, ModelRedirect, OperandRole, PartId, PartOutcome,
+    PartResult, PipelineId, ProtectedSet, ResolveError, ResolvedCallPaths, SearchFilter, Separator,
+    Target, TargetOrigin, TargetResolution, ToolEffects, UnitIndex, UnreadReason, ValueRole, Word,
     WrapperKind,
 };
 use crate::policy::v4::lex::fold_command_word;
@@ -994,13 +994,18 @@ fn may_name<'a>(
     if longer_than_a_name(first, &mut s.budget)? {
         return Ok(false);
     }
-    if first_name_exists(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {
-        return Ok(true);
+    match look_up_first_name(bytes, cwd, s.resolver, &mut s.caps, &mut s.budget)? {
+        // the system refuses a name this long ("File name too long"), so it
+        // can't look the whole path up either; no protected name has one
+        Err(ResolveError::NotFound | ResolveError::Io(FsIoError::Other))
+            if first.len() > NAME_MAX =>
+        {
+            return Ok(false);
+        }
+        Err(ResolveError::NotFound) => {}
+        _ => return Ok(true),
     }
     let ways = ways.of(cwd, s)?;
-    if ways.is_empty() {
-        return Ok(false);
-    }
     s.budget.charge(ways.len() as u64)?;
     let folded = fold_listed_component(first, s.protected.folds, &mut s.budget)?;
     Ok(ways.contains(&folded.as_slice()))
@@ -1184,16 +1189,25 @@ fn first_name_exists(
     caps: &mut FsCaps,
     budget: &mut ComputeBudget,
 ) -> Result<bool, Exhausted> {
+    let found = look_up_first_name(cand, cwd, resolver, caps, budget)?;
+    Ok(!matches!(found, Err(ResolveError::NotFound)))
+}
+
+/// What that `lstat` says; `Ok` where none is needed.
+fn look_up_first_name(
+    cand: &[u8],
+    cwd: &[u8],
+    resolver: &dyn PathResolver,
+    caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+) -> Result<Result<(), ResolveError>, Exhausted> {
     let first = cand.split(|&b| b == b'/').next().unwrap_or(&[]);
     if first.is_empty() || first == b"." || first == b".." {
-        return Ok(true);
+        return Ok(Ok(()));
     }
     budget.charge_alloc(cwd.len() + first.len() + 1)?;
     let probe = join_bytes(cwd, first);
-    Ok(!matches!(
-        resolver.lstat(&probe, caps, budget),
-        Err(ResolveError::NotFound)
-    ))
+    Ok(resolver.lstat(&probe, caps, budget).map(|_| ()))
 }
 
 fn is_path_role(role: OperandRole) -> bool {

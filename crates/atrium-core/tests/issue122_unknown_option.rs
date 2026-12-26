@@ -889,6 +889,13 @@ fn a_long_line_loses_nothing() {
             assert_eq!(got, 'D', "rg {option}160 long names {tail}");
         }
     }
+    // as a word, each is longer than any system allows: the lookup fails,
+    // and nothing more is asked of it
+    let words = format!("-.f'{}' ", "あ".repeat(255)).repeat(160);
+    for end in ["-g klink foo .", "-.fsub/klink foo empty"] {
+        let got = w.verdict(&w.proj, Setting::Full, &format!("rg {words}{end}"));
+        assert_eq!(got, 'D', "rg, 160 long attached names, {end}");
+    }
 }
 
 /// Long words that may each hold 64 values, up to the longest line there is
@@ -1255,7 +1262,7 @@ fn an_attached_path_that_is_not_there() {
     let many = "k".repeat(100);
     for tool in ["rg", "grep"] {
         for cluster in ["k", "k.", many.as_str()] {
-            for name in [".netrc", ".kube/config"] {
+            for name in [".netrc", ".NetRC", ".kube/config"] {
                 let line = format!("cd ~ && {tool} -{cluster}f{name} foo /dev/null");
                 assert_eq!(w.verdict(&home, Setting::Full, &line), 'D', "{line}");
             }
