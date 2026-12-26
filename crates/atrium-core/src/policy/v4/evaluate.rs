@@ -15,9 +15,9 @@ use serde_json::Value;
 
 use crate::policy::limits;
 use crate::policy::model::{
-    AccessMode, BestEffortRecord, CallEvaluation, CallOutcome, Cap, CodeExecution, CommandUnit,
-    ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap, FsCaps,
-    LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet,
+    AccessMode, BestEffortRecord, BestEffortUnit, CallEvaluation, CallOutcome, Cap, CodeExecution,
+    CommandUnit, ComputeBudget, DerivedDestinations, ExhaustReason, Exhausted, FoldRules, FsCap,
+    FsCaps, LinkPolicy, ModelRedirect, OperandRole, PartId, PartOutcome, PartResult, ProtectedSet,
     ResolvedCallPaths, RuleCoverage, RuleEvalContext, Target, TargetOrigin, TargetResolution,
     ToolEffects, UnitIndex, UnreadReason,
 };
@@ -25,8 +25,7 @@ use crate::policy::tools::{self, ToolRowKind};
 use crate::policy::v4::lex::lex_best_effort;
 use crate::policy::v4::paths::sensitive::{
     ASK_FILES, ASK_NAME_PREFIXES, ASK_TREES, BROWSER_ROOTS, CRED_FILES, CRED_TREES, RootAliases,
-    SharedSensitive, fold_path_listed, lexical_spelling, push_charged, push_target_records,
-    under_bytes,
+    SharedSensitive, fold_path_listed, push_charged, push_target_records, under_bytes,
 };
 use crate::policy::v4::paths::{
     PathResolver, resolve_command_targets_with_unread, resolve_literal, resolve_subject_paths,
@@ -675,9 +674,9 @@ fn evaluate_command(
     // calls it a plain command that can't move the cwd (M1-52 round 3,
     // finding 4). Two units per outcome: the kind and the construct's first
     // byte.
-    // `cd_stops`: `p1_unread` without the hook's reasons that only name an
-    // option it doesn't know (`git`, `sed`, `find`): P1 read that line, and
-    // its `cd`s are followed (issue 122).
+    // `read_twice`: every reason only names an option the hook doesn't know
+    // (`git`, `sed`, `find`). P1 read that line, so a second reading follows
+    // its `cd`s (step 7, issue 122).
     let mut p1_unread = false;
     let mut unread_parts = 0usize;
     let mut p1_parens = false;
@@ -707,7 +706,7 @@ fn evaluate_command(
             p1_rejected_nested.insert(uid);
         }
     }
-    let cd_stops = p1_unread && (p1_exhausted || unread_parts > unknown_options);
+    let read_twice = p1_unread && !p1_exhausted && unread_parts <= unknown_options;
     outcome.parts.extend(parsed.outcomes);
 
     // §1 step 1, §8: the structural `MAX_USES` cap on the command's uses
@@ -851,7 +850,7 @@ fn evaluate_command(
         match resolve_command_targets_with_unread(
             &parsed.units,
             &effects,
-            cd_stops,
+            p1_unread,
             p1_parens,
             &effective_start_cwd,
             protected,
@@ -883,45 +882,26 @@ fn evaluate_command(
     //     M1-52 B2).
     let mut value_paths: Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)> = Vec::new();
     let mut value_targets: Vec<Target> = Vec::new();
-    if !budget.is_exhausted() && !parsed.units.is_empty() {
-        let mut look = |second: bool, budget: &mut ComputeBudget| {
-            resolve_kv_hard_deny_aliases(
-                &parsed.units,
-                &effects,
-                &unit_cwds,
-                &unit_last_known_cwds,
-                (&targets, &last_known_targets),
-                (!second).then_some(&effective_start_cwd[..]),
-                protected,
-                resolver,
-                fs_caps,
-                budget,
-                &mut outcome.parts,
-                &mut outcome.multiply_linked_file,
-                &mut value_paths,
-                &mut value_targets,
-            )
-        };
-        // Issue 122: a unit after a `cd` followed past an option the hook
-        // doesn't know has two folders. The one before the `cd` comes first,
-        // on the whole budget, as without the `cd`. The other gets a share of
-        // what is left: were all of it spent, the checks below would lose
-        // the write targets P2 found (`command_hooks`), for the reserve too.
-        let looked = look(false, budget).and_then(|two_folders| {
-            if !two_folders {
-                return Ok(());
-            }
-            let units = budget.remaining_units() / 2;
-            let alloc = budget.remaining_alloc_bytes() / 2;
-            let mut share = ComputeBudget::new(units, alloc);
-            let looked = look(true, &mut share);
-            budget.charge(units - share.remaining_units())?;
-            budget.charge_alloc(alloc - share.remaining_alloc_bytes())?;
-            looked.map(|_| ())
-        });
-        if let Err(e) = looked {
-            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
-        }
+    if !budget.is_exhausted()
+        && !parsed.units.is_empty()
+        && let Err(e) = resolve_kv_hard_deny_aliases(
+            &parsed.units,
+            &effects,
+            &unit_cwds,
+            &unit_last_known_cwds,
+            (&targets, &last_known_targets),
+            &effective_start_cwd,
+            protected,
+            resolver,
+            fs_caps,
+            budget,
+            &mut outcome.parts,
+            &mut outcome.multiply_linked_file,
+            &mut value_paths,
+            &mut value_targets,
+        )
+    {
+        record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
     }
 
     // D-218 (rev 4 §2, "A directory change always asks"): a unit that
@@ -932,15 +912,15 @@ fn evaluate_command(
     // 4. §2 best-effort pass: `dev`'s matching (restored, D-178) over the raw
     //    text and every tolerant-lexer unit, with the rev 4 facts it keeps
     //    (P5 rounds 4 and 5).
+    // its own caps, as P2 may have spent the call's (M2S1-06 round 3,
+    // finding 1)
+    let expander = P2Expand {
+        resolver,
+        caps: std::cell::RefCell::new(FsCaps::with_default_limits()),
+        globs: std::cell::RefCell::default(),
+        home: &protected.home,
+    };
     {
-        // its own caps, as P2 may have spent the call's (M2S1-06 round 3,
-        // finding 1)
-        let expander = P2Expand {
-            resolver,
-            caps: std::cell::RefCell::new(FsCaps::with_default_limits()),
-            globs: std::cell::RefCell::default(),
-            home: &protected.home,
-        };
         // D-209 (M1-52 round 18): the exact units by origin, which alone
         // lend `dev` the facts that remove a hit, only on a line P1 read in
         // full; on any other line `dev` keeps its own reading plus P2's
@@ -1061,7 +1041,7 @@ fn evaluate_command(
     } else {
         AllowRules::Cover
     };
-    let (rule_coverage, rules_exhausted) = {
+    let (mut rule_coverage, rules_exhausted) = {
         let rule_ctx = RuleEvalContext {
             check: input.check,
             preset: input.preset,
@@ -1093,6 +1073,57 @@ fn evaluate_command(
         budget,
         &mut outcome.parts,
     );
+
+    // 7. Issue 122, the second reading: the commands behind a `cd` that only
+    //    an unknown option of `git`, `sed` or `find` stopped, in the folder
+    //    that `cd` leads to. It runs last, on what is left of the call's
+    //    budget, and only adds denies: its hard denies, and the Deny rules
+    //    over its paths. When it runs out the call is Exhausted, which
+    //    changes nothing: a call that changes directory asks anyway (D-218).
+    if read_twice && changes_dir && !budget.is_exhausted() {
+        let mut found: Vec<PartResult> = Vec::new();
+        let read = read_behind_cd(
+            (&parsed.units, &effects, &parsed.best_effort.units),
+            p1_parens,
+            &effective_start_cwd,
+            input.check.kind,
+            protected,
+            (resolver, &expander),
+            fs_caps,
+            budget,
+            &mut targets,
+            &mut found,
+        );
+        if let Err(e) = read {
+            record_exhausted(&mut outcome.parts, PartId::WholeCall, e.reason);
+        }
+        fs_caps.add_padding_of(&expander.caps.borrow());
+        let _ = budget.charge(found.len() as u64 + 1);
+        found.retain(|p| {
+            matches!(
+                p.outcome,
+                PartOutcome::HardDenyHit(_) | PartOutcome::Exhausted(_)
+            )
+        });
+        outcome.parts.append(&mut found);
+        if rule_coverage.deny.is_none() {
+            let rule_ctx = RuleEvalContext {
+                check: input.check,
+                preset: input.preset,
+                thread_id: input.thread,
+                workspace_id: input.workspace_id,
+                units: &parsed.units,
+                effects: &effects,
+                best_effort: &parsed.best_effort,
+                targets: &targets,
+                outcomes: &outcome.parts,
+                folds: &folds,
+            };
+            let (again, _) =
+                evaluate_rules_reserving_deny_covering(&rule_ctx, rules, allow, budget);
+            rule_coverage.deny = again.deny;
+        }
+    }
 
     // D-223, D-224, D-225 (an uncovered Unread part asks) are `decide`'s,
     // for every subject
@@ -1133,6 +1164,98 @@ fn evaluate_command(
         outcome: std::mem::take(outcome),
         remember_matcher: remember,
     }
+}
+
+/// The second reading of a command line (issue 122): P2 with its `cd`s
+/// followed, for the commands behind the first of them, then their
+/// `key=value` words and `dev`'s checks of what they write, as in the first
+/// reading. What is found goes to `found`, whatever it is. `targets` become
+/// this reading's: a word the first one had no folder for gets its path
+/// here, so a scoped Deny rule still sees every target of the call.
+#[allow(clippy::too_many_arguments)]
+fn read_behind_cd(
+    (units, effects, best_effort): (&[CommandUnit], &[ToolEffects], &[BestEffortUnit]),
+    p1_parens: bool,
+    start_cwd: &[u8],
+    kind: ToolKind,
+    protected: &ProtectedSet,
+    (resolver, expander): (&dyn PathResolver, &P2Expand<'_>),
+    fs_caps: &mut FsCaps,
+    budget: &mut ComputeBudget,
+    targets: &mut Vec<Target>,
+    found: &mut Vec<PartResult>,
+) -> Result<(), Exhausted> {
+    let behind = resolve_command_targets_with_unread(
+        units, effects, false, p1_parens, start_cwd, protected, resolver, fs_caps, budget,
+    )?;
+    *found = behind.outcomes;
+    let (cwds, last_known) = (&behind.unit_cwds, &behind.unit_last_known_cwds);
+    budget.charge((cwds.len() + last_known.len()) as u64 + 1)?;
+    let Some(first) = cwds.iter().chain(last_known).map(|(u, ..)| u.0).min() else {
+        return Ok(());
+    };
+    let (units, effects) = (&units[first..], &effects[first..]);
+
+    // on half of what is left: a long line of values leaves the checks of
+    // what is written the rest
+    let half = (
+        budget.remaining_units() / 2,
+        budget.remaining_alloc_bytes() / 2,
+    );
+    let mut share = ComputeBudget::new(half.0, half.1);
+    let (mut value_paths, mut value_targets) = (Vec::new(), Vec::new());
+    let values = resolve_kv_hard_deny_aliases(
+        units,
+        effects,
+        cwds,
+        last_known,
+        (&behind.targets, &behind.last_known_targets),
+        start_cwd,
+        protected,
+        resolver,
+        fs_caps,
+        &mut share,
+        found,
+        // it only asks, as the call does
+        &mut false,
+        &mut value_paths,
+        &mut value_targets,
+    );
+    budget.charge(half.0 - share.remaining_units())?;
+    budget.charge_alloc(half.1 - share.remaining_alloc_bytes())?;
+
+    let mut hooks = command_hooks(
+        (units, None),
+        effects,
+        &behind.targets,
+        &behind.last_known_targets,
+        &value_paths,
+        (cwds, last_known),
+        budget,
+    );
+    hooks.expand = Some(expander);
+    let n = targets.len() + behind.targets.len() + value_targets.len();
+    budget.charge(n as u64 + 1)?;
+    budget.charge_alloc(n * std::mem::size_of::<Target>())?;
+    targets.retain(|t| {
+        !matches!(
+            t.resolution,
+            TargetResolution::Unread(UnreadReason::UnknownCwd)
+        )
+    });
+    targets.extend(behind.targets);
+    targets.append(&mut value_targets);
+    dev::check_command(
+        &[],
+        best_effort,
+        start_cwd,
+        kind,
+        protected,
+        &hooks,
+        budget,
+        found,
+    )?;
+    values
 }
 
 /// The rev 4 facts the restored `dev` matching keeps (P5 rounds 4 and 5;
@@ -1891,12 +2014,6 @@ use crate::policy::v4::tools::options;
 /// amended by D-176); it keeps the home reading so a hard-deny target is
 /// still caught. A relative value of a unit whose cwd P2 doesn't know is
 /// left alone: P2 already left the unit Unread.
-///
-/// Issue 122: a unit after a `cd` followed past an unknown option has one
-/// more cwd in `unit_last_known_cwds`, the one before that `cd`. Its values
-/// are resolved there, and the answer is whether there is such a unit. Then a
-/// second look, without `start_cwd`, resolves at the cwd after the `cd` what
-/// depends on it: those units' relative values.
 #[allow(clippy::too_many_arguments)]
 fn resolve_kv_hard_deny_aliases<'a>(
     units: &'a [CommandUnit],
@@ -1904,7 +2021,7 @@ fn resolve_kv_hard_deny_aliases<'a>(
     unit_cwds: &'a [(UnitIndex, Vec<u8>, Vec<u8>)],
     unit_last_known_cwds: &'a [(UnitIndex, Vec<u8>, Vec<u8>)],
     globbed: (&'a [Target], &'a [Target]),
-    start_cwd: Option<&'a [u8]>,
+    start_cwd: &'a [u8],
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
     fs_caps: &mut FsCaps,
@@ -1913,9 +2030,8 @@ fn resolve_kv_hard_deny_aliases<'a>(
     multiply_linked_file: &mut bool,
     value_paths: &mut Vec<(UnitIndex, usize, dev::ValueKey, Vec<u8>)>,
     value_targets: &mut Vec<Target>,
-) -> Result<bool, Exhausted> {
-    let second_look = start_cwd.is_none();
-    budget.charge(start_cwd.map_or(1, |c| c.len().max(1)) as u64)?;
+) -> Result<(), Exhausted> {
+    budget.charge(start_cwd.len().max(1) as u64)?;
     budget.charge((unit_cwds.len() + unit_last_known_cwds.len()) as u64 + 1)?;
     // One charged index of P2's cwds, built once, and one alias table for
     // the call (§8; M1-52 round 1, finding 7): no scan per operand. The
@@ -1928,27 +2044,17 @@ fn resolve_kv_hard_deny_aliases<'a>(
     }
     let mut last_known_of: UnitCwdMap<'_> =
         std::collections::HashMap::with_capacity(unit_last_known_cwds.len());
-    // the cwd before the `cd` of a unit that has another one
-    let mut before_of: UnitCwdMap<'_> = std::collections::HashMap::new();
     for (unit, c, w) in unit_last_known_cwds {
-        let at = (c.as_slice(), w.as_slice());
-        if cwd_of.contains_key(unit) || last_known_of.contains_key(unit) {
-            before_of.insert(*unit, at);
-        } else {
-            last_known_of.insert(*unit, at);
-        }
+        last_known_of
+            .entry(*unit)
+            .or_insert((c.as_slice(), w.as_slice()));
     }
     // P2's established glob matches of each operand, by (unit, argv
     // index), at the unit's cwd (`globbed.0`) or its last known one
     // (`globbed.1`): one charged index, built once (round 10, finding 2)
-    // All of them in the first look, each at the folder it was expanded at.
-    let (at_cwd, at_last) = if second_look {
-        (&[][..], &[][..])
-    } else {
-        globbed
-    };
+    let (at_cwd, at_last) = globbed;
     budget.charge((at_cwd.len() + at_last.len()) as u64 + 1)?;
-    type Matches<'t> = Vec<(&'t Target, (&'t [u8], &'t [u8]), bool)>;
+    type Matches<'t> = Vec<(&'t Target, bool)>;
     let mut matches_of: std::collections::HashMap<(UnitIndex, usize), Matches<'_>> =
         std::collections::HashMap::new();
     for (n, t) in at_cwd.iter().chain(at_last).enumerate() {
@@ -1961,42 +2067,14 @@ fn resolve_kv_hard_deny_aliases<'a>(
         };
         // an established match only (the no-match fallback has no
         // spelling: it is the word itself, read below as written)
-        let Some(spelled) = t.spelled.as_deref() else {
+        if t.spelled.is_none() {
             continue;
-        };
-        let last = n >= at_cwd.len();
-        // of a unit's two last known cwds, the one its written path is on
-        let mut folders = if last {
-            [last_known_of.get(unit), before_of.get(unit)]
-        } else {
-            [cwd_of.get(unit), None]
-        };
-        if let [Some(after), Some(before)] = folders {
-            let home = &protected.home;
-            let on = |at: &(&[u8], &[u8]), budget: &mut ComputeBudget| {
-                lexical_spelling(spelled, at.1, home, budget).map(|w| w == t.written)
-            };
-            folders = match (on(after, budget)?, on(before, budget)?) {
-                (true, false) => [Some(after), None],
-                (false, true) => [None, Some(before)],
-                _ => folders,
-            };
         }
-        for &at in folders.into_iter().flatten() {
-            budget.charge_alloc(std::mem::size_of::<(&Target, (&[u8], &[u8]), bool)>() + 64)?;
-            matches_of
-                .entry((*unit, *argv_index))
-                .or_default()
-                .push((t, at, last));
-        }
-    }
-    // the cwds the values are resolved at in this look
-    budget.charge(before_of.len() as u64 + 1)?;
-    if !second_look {
-        for (&unit, &at) in &before_of {
-            cwd_of.remove(&unit);
-            last_known_of.insert(unit, at);
-        }
+        budget.charge_alloc(std::mem::size_of::<(&Target, bool)>() + 64)?;
+        matches_of
+            .entry((*unit, *argv_index))
+            .or_default()
+            .push((t, n >= at_cwd.len()));
     }
     let mut aliases = RootAliases::default();
     // The words whose attached values are read speculatively, after every
@@ -2008,10 +2086,6 @@ fn resolve_kv_hard_deny_aliases<'a>(
     let mut speculative: Vec<Speculative> = Vec::new();
     let mut spellings: Vec<Spelling<'a>> = Vec::new();
     for (idx, u) in units.iter().enumerate() {
-        if second_look && !before_of.contains_key(&u.index) {
-            budget.charge(1)?;
-            continue;
-        }
         let eff = effects.get(idx);
         // D-230: the unit's option reading, as P3 reads it (M1-59 round 2).
         // Below it is used only for a word that starts with `-` or for the
@@ -2178,8 +2252,13 @@ fn resolve_kv_hard_deny_aliases<'a>(
             let Some(ms) = matches_of.get(&(u.index, argv_index)) else {
                 continue;
             };
-            for &(t, (c, wc), last) in ms {
-                let Some(spelled) = t.spelled.as_deref() else {
+            for &(t, last) in ms {
+                let at = if last {
+                    last_known_of.get(&u.index)
+                } else {
+                    cwd_of.get(&u.index)
+                };
+                let (Some(&(c, wc)), Some(spelled)) = (at, t.spelled.as_deref()) else {
                     continue;
                 };
                 budget.charge(spelled.len() as u64 + 1)?;
@@ -2277,9 +2356,8 @@ fn resolve_kv_hard_deny_aliases<'a>(
             }
         }
     }
-    let two_folders = !before_of.is_empty();
     if speculative.is_empty() {
-        return Ok(two_folders);
+        return Ok(());
     }
     // M1-59 round 2, finding 6: the speculative readings run last, on their
     // own small budget and filesystem caps, carved out of the call's (at
@@ -2364,7 +2442,7 @@ fn resolve_kv_hard_deny_aliases<'a>(
             budget,
         )?;
     }
-    Ok(two_folders)
+    Ok(())
 }
 
 /// The speculative readings' budget and filesystem caps (entries read,
@@ -2457,21 +2535,20 @@ fn speculative_word(
 
 /// The cwd a value of unit `u` is resolved at, as `(real, written, at the
 /// last known one)`: the unit's, else the start for an absolute value,
-/// else its last known one (D-206); `None` when there is none, and for an
-/// absolute value in a second look, which has no `start_cwd`.
+/// else its last known one (D-206); `None` when there is none.
 fn word_cwd<'a>(
     u: &CommandUnit,
     val: &[u8],
     home_tilde: bool,
     cwds: (&UnitCwdMap<'a>, &UnitCwdMap<'a>),
-    start_cwd: Option<&'a [u8]>,
+    start_cwd: &'a [u8],
 ) -> Option<(&'a [u8], &'a [u8], bool)> {
     let (cwd_of, last_known_of) = cwds;
     match cwd_of.get(&u.index).copied() {
         Some((c, w)) => Some((c, w, false)),
         // an absolute value, or one read from the home (`--x=~/k`), needs
         // no cwd (M1-59 round 3, finding 5: as `literal_kv` reads it)
-        None if val.starts_with(b"/") || home_tilde => start_cwd.map(|c| (c, c, false)),
+        None if val.starts_with(b"/") || home_tilde => Some((start_cwd, start_cwd, false)),
         None => last_known_of.get(&u.index).map(|&(c, w)| (c, w, true)),
     }
 }
@@ -2480,7 +2557,7 @@ fn word_cwd<'a>(
 /// at, or at its unit's ([`word_cwd`]).
 enum ValueCwd<'m, 'a> {
     Fixed(&'a [u8], &'a [u8], bool),
-    OfUnit((&'m UnitCwdMap<'a>, &'m UnitCwdMap<'a>), Option<&'a [u8]>),
+    OfUnit((&'m UnitCwdMap<'a>, &'m UnitCwdMap<'a>), &'a [u8]),
 }
 
 /// Whether the value of word `w` from byte `at` on, right after its first
@@ -2571,7 +2648,7 @@ fn literal_kv(
     eq: usize,
     access: AccessMode,
     cwds: (&UnitCwdMap<'_>, &UnitCwdMap<'_>),
-    start_cwd: Option<&[u8]>,
+    start_cwd: &[u8],
     sink: &mut KvSink<'_>,
     budget: &mut ComputeBudget,
 ) -> Result<(), Exhausted> {
@@ -2606,11 +2683,9 @@ fn literal_kv(
     let mut at_last_known = false;
     let (cwd, written_cwd) = match cwd {
         Some(c) => c,
-        None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => match start_cwd {
-            Some(start) => (start, start),
-            // read by the first look (issue 122)
-            None => return Ok(()),
-        },
+        None if val.starts_with(b"/") || value.starts_with_unquoted_tilde() => {
+            (start_cwd, start_cwd)
+        }
         None => match last_known_of.get(&u.index) {
             Some(&c) => {
                 at_last_known = true;
@@ -2703,7 +2778,7 @@ fn attached_values<'u>(
     argv_index: usize,
     access: AccessMode,
     cwds: (&UnitCwdMap<'u>, &UnitCwdMap<'u>),
-    start_cwd: Option<&'u [u8]>,
+    start_cwd: &'u [u8],
     fixed_cwd: Option<(&'u [u8], &'u [u8], bool)>,
     seen: &mut AttachedSeen<'u>,
     sink: &mut KvSink<'_>,

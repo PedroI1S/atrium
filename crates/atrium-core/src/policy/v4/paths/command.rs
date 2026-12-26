@@ -473,22 +473,16 @@ fn check_search_word(
     debug_assert!(charged.is_ok(), "D-P011's share fits the call's budget");
 }
 
-/// A share of the extra budget the searches in doubt have (a quarter): the
-/// protected names are matched on the first, and the paths checked on
-/// another. D-P011's check has its own ([`SEARCH_UNITS`]), and the walks of
-/// the filters what is left.
-const DOUBT_SHARE: (u64, usize) = (
-    limits::COMPUTE_BUDGET_UNITS / 4,
-    limits::COMPUTE_BUDGET_ALLOC_BYTES / 4,
-);
-
 /// What the searches of a call that have an unknown option, or one out of
 /// its place, may do beside what their effects say ([`SearchDoubt`]),
 /// checked for hard denies only (issue 122). It runs after the call's own
 /// checks and doesn't repeat them, on one extra budget as large as the
 /// call's: without it, the options that became paths would spend what finds
-/// a hard deny, and ordinary searches would newly ask. Each stage has a
-/// share of it ([`DOUBT_SHARE`]), so none starves the next.
+/// a hard deny, and ordinary searches would newly ask. When the call may be
+/// read twice ([`is_second_reading`]), each reading has half of it. Each
+/// stage has a share, so none starves the next: a quarter for the protected
+/// names, an eighth for D-P011's words, a quarter for the paths, and what is
+/// left for the walks of the filters.
 ///
 /// A stage that runs out makes the call Exhausted, as the same filter does
 /// without the option (D-P003); what it found before still stands.
@@ -496,6 +490,8 @@ struct InDoubt<'a> {
     protected: &'a ProtectedSet,
     resolver: &'a dyn PathResolver,
     left: ComputeBudget,
+    /// An eighth of what it starts with.
+    eighth: (u64, usize),
     /// The call's caps, for a fresh set in each stage.
     caps: &'a FsCaps,
     aliases: RootAliases,
@@ -549,11 +545,12 @@ impl InDoubt<'_> {
 
     /// D-P011's check on the words that became paths, on its own share.
     fn words(&mut self, searches: &[DoubtedSearch<'_>], start: &[u8]) {
-        let mut words = SearchWords::new((SEARCH_UNITS, SEARCH_ALLOC), self.caps.fresh());
+        let most = self.eighth;
+        let mut words = SearchWords::new(most, self.caps.fresh());
         let on = (self.protected, self.resolver);
         // what cutting the values out of their words may cost
-        let units = SEARCH_UNITS.min(self.left.remaining_units());
-        let alloc = SEARCH_ALLOC.min(self.left.remaining_alloc_bytes());
+        let units = most.0.min(self.left.remaining_units());
+        let alloc = most.1.min(self.left.remaining_alloc_bytes());
         let mut cuts = ComputeBudget::new(units, alloc);
         for s in searches {
             // a word with any other role is checked by `check_search_word`,
@@ -580,13 +577,12 @@ impl InDoubt<'_> {
                     }
                     word = &tail;
                 }
-                let cwd = match s.cwds.first() {
-                    Some(&here) if s.known => here,
+                let cwd = match s.cwd {
+                    Some(here) if s.known => here,
                     _ if is_absolute_or_tilde(word) => (start, start),
                     // the unit is Unread already, as for `check_search_word`
                     _ => continue,
                 };
-                let most = (SEARCH_UNITS, SEARCH_ALLOC);
                 let (units, alloc) =
                     words.check(word, (s.unit.index, i), cwd, most, on, &mut self.aliases);
                 self.spend(units);
@@ -632,12 +628,12 @@ struct DoubtedSearch<'a> {
     unit: &'a CommandUnit,
     eff: &'a ToolEffects,
     doubt: SearchDoubt,
-    /// The cwds (real, written) its relative words are looked up in: its
-    /// own when `known`, then those only a hard deny counts in.
-    cwds: Vec<(&'a [u8], &'a [u8])>,
+    /// The cwd (real, written) its relative words are looked up in: its own
+    /// when `known`, else the last one the model knew (D-206).
+    cwd: Option<(&'a [u8], &'a [u8])>,
     known: bool,
     /// What it may read, each path once: what its words name and, for a
-    /// tree search, the cwds.
+    /// tree search, the cwd.
     roots: Vec<Cow<'a, Target>>,
 }
 
@@ -672,11 +668,15 @@ impl DoubtedSearch<'_> {
 /// [`InDoubt`]'s checks on the call's searches, after the call's own pass,
 /// which left what it resolved in `out`. `finished` is false when that pass
 /// ran out: the options that became paths cost it far more than as options,
-/// so the paths it didn't get to are looked at here. Gives the hard denies
+/// so the paths it didn't get to are looked at here. `second`: this is the
+/// call's second reading ([`is_second_reading`]), and `half`: there may be
+/// two, so half of the extra budget is the other's. Gives the hard denies
 /// found, and why a stage ran out, if one did.
+#[allow(clippy::too_many_arguments)]
 fn searches_in_doubt(
     (units, effects, visited): (&[CommandUnit], &[ToolEffects], &[bool]),
     start: &[u8],
+    (second, half): (bool, bool),
     finished: bool,
     protected: &ProtectedSet,
     resolver: &dyn PathResolver,
@@ -693,13 +693,15 @@ fn searches_in_doubt(
     if doubtful.is_empty() {
         return (Vec::new(), None);
     }
+    let readings = if half { 2 } else { 1 };
+    let units = limits::COMPUTE_BUDGET_UNITS / readings;
+    let alloc = limits::COMPUTE_BUDGET_ALLOC_BYTES / readings as usize;
+    let quarter = (units / 4, alloc / 4);
     let mut run = InDoubt {
         protected,
         resolver,
-        left: ComputeBudget::new(
-            limits::COMPUTE_BUDGET_UNITS,
-            limits::COMPUTE_BUDGET_ALLOC_BYTES,
-        ),
+        left: ComputeBudget::new(units, alloc),
+        eighth: (units / 8, alloc / 8),
         caps,
         aliases: RootAliases::default(),
         hits: Vec::new(),
@@ -708,8 +710,8 @@ fn searches_in_doubt(
     let mut searches: Vec<DoubtedSearch<'_>> = Vec::new();
     // 1. The names a filter selects, on every tree, before any walk: a big
     //    tree named first can't hide them.
-    run.stage(DOUBT_SHARE, |s| {
-        read_doubts(&doubtful, out, &mut s.budget, &mut searches)?;
+    run.stage(quarter, |s| {
+        read_doubts(&doubtful, out, second, &mut s.budget, &mut searches)?;
         if searches.is_empty() {
             return Ok(());
         }
@@ -732,7 +734,7 @@ fn searches_in_doubt(
     // 2. D-P011's words, 3. the paths, 4. the walks of the filters: plain
     //    names on every tree, then patterns, which may select a whole one.
     run.words(&searches, start);
-    run.stage(DOUBT_SHARE, |s| doubt_path_hits(&searches, finished, s));
+    run.stage(quarter, |s| doubt_path_hits(&searches, finished, s));
     run.stage((u64::MAX, usize::MAX), |s| {
         for kind in 0..2 {
             for search in &searches {
@@ -773,29 +775,32 @@ fn walk_ran_short(r: &PartResult) -> bool {
 fn read_doubts<'a>(
     doubtful: &[(&'a CommandUnit, &'a ToolEffects)],
     out: &'a ResolvedCallPaths,
+    second: bool,
     budget: &mut ComputeBudget,
     searches: &mut Vec<DoubtedSearch<'a>>,
 ) -> Result<(), Exhausted> {
     let last_known = &out.unit_last_known_cwds;
     for &(unit, eff) in doubtful {
-        let Some(doubt) = read_search_in_doubt(unit, eff, budget)? else {
-            continue;
-        };
         budget.charge((out.unit_cwds.len() + last_known.len()) as u64 + 1)?;
-        budget.charge_alloc(std::mem::size_of::<DoubtedSearch<'_>>() * 2 + 128)?;
         let of_unit = |(u, c, w): &'a (UnitIndex, Vec<u8>, Vec<u8>)| {
             (*u == unit.index).then_some((c.as_slice(), w.as_slice()))
         };
         let own = out.unit_cwds.iter().find_map(of_unit);
+        let cwd = own.or_else(|| last_known.iter().find_map(of_unit));
+        // before the `cd`: the first reading's
+        if second && cwd.is_none() {
+            continue;
+        }
+        let Some(doubt) = read_search_in_doubt(unit, eff, budget)? else {
+            continue;
+        };
+        budget.charge_alloc(std::mem::size_of::<DoubtedSearch<'_>>() * 2 + 64)?;
         searches.push(DoubtedSearch {
             unit,
             eff,
             doubt,
             known: own.is_some(),
-            cwds: own
-                .into_iter()
-                .chain(last_known.iter().filter_map(of_unit))
-                .collect(),
+            cwd,
             roots: Vec::new(),
         });
     }
@@ -841,7 +846,7 @@ fn expanded_roots<'a>(
 }
 
 /// Adds to the roots of a search what its words name (its glob words only
-/// with `globs`: P2 may have expanded them) and, for a tree search, the cwds
+/// with `globs`: P2 may have expanded them) and, for a tree search, the cwd
 /// (D-P010); then keeps each path once. The roots found before the budget is
 /// spent stay.
 fn doubt_roots(
@@ -857,58 +862,48 @@ fn doubt_roots(
         .collect();
     s.budget.charge(search.unit.argv.len() as u64 + 1)?;
     s.budget.charge_alloc(named.len() * 8)?;
-    let nowhere = [(start, start)];
-    let cwds = if search.cwds.is_empty() {
-        &nowhere[..]
-    } else {
-        &search.cwds[..]
-    };
-    for (n, &from) in cwds.iter().enumerate() {
-        let trees = search.doubt.recursive && !search.cwds.is_empty();
-        let cwd = trees.then_some(None);
-        for subject in named.iter().map(|&i| Some(i)).chain(cwd) {
-            let word = subject.map(|i| &search.unit.argv[i]);
-            if let Some(w) = word {
-                s.budget.charge(2 * w.len() as u64 + 1)?;
-                let anywhere = is_absolute_or_tilde(w);
-                if anywhere && n > 0
-                    || !anywhere && search.cwds.is_empty()
-                    || !globs && w.has_unquoted_glob()
-                {
-                    continue;
-                }
-                // most words of a long line are options and their values,
-                // which name nothing here: one `lstat` each, so they can't
-                // spend the budget before the tree that is searched
-                if !anywhere && !w.has_unquoted_glob() && !may_name(w, from.0, probes, s)? {
-                    continue;
-                }
+    let from = search.cwd.unwrap_or((start, start));
+    let trees = search.doubt.recursive && search.cwd.is_some();
+    let cwd = trees.then_some(None);
+    for subject in named.iter().map(|&i| Some(i)).chain(cwd) {
+        let word = subject.map(|i| &search.unit.argv[i]);
+        if let Some(w) = word {
+            s.budget.charge(2 * w.len() as u64 + 1)?;
+            let anywhere = is_absolute_or_tilde(w);
+            if !anywhere && search.cwd.is_none() || !globs && w.has_unquoted_glob() {
+                continue;
             }
-            let (part, origin) = match subject {
-                Some(argv_index) => (
-                    PartId::Operand { unit, argv_index },
-                    TargetOrigin::Operand { unit, argv_index },
-                ),
-                None => (
-                    PartId::Unit(unit),
-                    TargetOrigin::ImplicitCwd { unit: Some(unit) },
-                ),
-            };
-            let (targets, _) = subject_targets(
-                word,
-                from,
-                &part,
-                origin,
-                AccessMode::Read,
-                &s.protected.home,
-                s.resolver,
-                &mut s.caps,
-                &mut s.budget,
-            )?;
-            for root in targets {
-                if matches!(root.resolution, TargetResolution::Resolved { .. }) {
-                    push_charged(&mut search.roots, Cow::Owned(root), &mut s.budget)?;
-                }
+            // most words of a long line are options and their values, which
+            // name nothing here: one `lstat` each, so they can't spend the
+            // budget before the tree that is searched
+            if !anywhere && !w.has_unquoted_glob() && !may_name(w, from.0, probes, s)? {
+                continue;
+            }
+        }
+        let (part, origin) = match subject {
+            Some(argv_index) => (
+                PartId::Operand { unit, argv_index },
+                TargetOrigin::Operand { unit, argv_index },
+            ),
+            None => (
+                PartId::Unit(unit),
+                TargetOrigin::ImplicitCwd { unit: Some(unit) },
+            ),
+        };
+        let (targets, _) = subject_targets(
+            word,
+            from,
+            &part,
+            origin,
+            AccessMode::Read,
+            &s.protected.home,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+        )?;
+        for root in targets {
+            if matches!(root.resolution, TargetResolution::Resolved { .. }) {
+                push_charged(&mut search.roots, Cow::Owned(root), &mut s.budget)?;
             }
         }
     }
@@ -970,8 +965,7 @@ fn tail_word(
 }
 
 /// The hard denies of the paths attached to an option behind an unknown
-/// letter (`rg -kf<path>`): files the search reads, in every folder its
-/// words are looked up in.
+/// letter (`rg -kf<path>`): files the search reads.
 fn tail_path_hits(
     search: &DoubtedSearch<'_>,
     start: &[u8],
@@ -982,41 +976,37 @@ fn tail_path_hits(
         let Some(word) = tail_word(&search.unit.argv[tail.word], tail.from, &mut s.budget)? else {
             continue;
         };
-        let nowhere = [(start, start)];
-        let cwds = if is_absolute_or_tilde(&word) {
-            &nowhere[..]
-        } else {
-            &search.cwds[..]
+        let anywhere = is_absolute_or_tilde(&word).then_some((start, start));
+        let Some((cwd, written)) = anywhere.or(search.cwd) else {
+            continue;
         };
-        for &(cwd, written) in cwds {
-            if !may_name(&word, cwd, probes, s)? {
-                continue;
-            }
-            let target = crate::policy::v4::paths::resolve_word_target(
-                &word,
-                cwd,
-                written,
-                &s.protected.home,
-                TargetOrigin::Operand {
-                    unit: search.unit.index,
-                    argv_index: tail.word,
-                },
-                AccessMode::Read,
-                s.resolver,
-                &mut s.caps,
-                &mut s.budget,
-            )?;
-            push_target_records(
-                &target,
-                s.protected,
-                s.resolver,
-                &mut s.caps,
-                &mut s.budget,
-                s.aliases,
-                &mut s.found,
-                false,
-            )?;
+        if !may_name(&word, cwd, probes, s)? {
+            continue;
         }
+        let target = crate::policy::v4::paths::resolve_word_target(
+            &word,
+            cwd,
+            written,
+            &s.protected.home,
+            TargetOrigin::Operand {
+                unit: search.unit.index,
+                argv_index: tail.word,
+            },
+            AccessMode::Read,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+        )?;
+        push_target_records(
+            &target,
+            s.protected,
+            s.resolver,
+            &mut s.caps,
+            &mut s.budget,
+            s.aliases,
+            &mut s.found,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -1230,10 +1220,9 @@ struct ExecCtx<'a> {
     /// function body, a substitution…): a `cd` anywhere in it may not run
     /// in this shell, so none is followed (§5, D-201; M1-52 round 2).
     p1_unread: bool,
-    /// `p1_unread` is false though `git`, `sed` or `find` has an option its
-    /// table doesn't list: the `cd`s are followed, and a later word is also
-    /// looked up where the line started (issue 122).
-    cd_in_doubt: bool,
+    /// This is the call's second reading ([`is_second_reading`]) and no `cd`
+    /// is followed yet: the first one read the unit where it is.
+    before_cd: bool,
     /// P1 saw parentheses in the call (`(`, `)`, `()`): a function
     /// definition (`f()`, `f ( )`) may hide there, so every unit sets
     /// state in `may_change_cwd` and no `cd` is followed (M1-52 round 3,
@@ -1454,17 +1443,10 @@ fn last_known_checks(
 /// model knew (D-206): a child scope inherits its parent's. In this scope it
 /// becomes the cwd before the first unit that made the cwd unknown. `None`
 /// when the call had no cwd: then nothing is resolved there.
-///
-/// `initial_first` is the cwd before the first `cd` that is only followed
-/// because an unread option doesn't stop it (`ExecCtx::cd_in_doubt`): the
-/// folder `dev` looks the later words up in. They are looked up there too,
-/// as in a last known cwd, so none of those hard denies is lost (issue 122).
-#[allow(clippy::too_many_arguments)]
 fn exec_unit_sequence(
     indices: &[usize],
     initial_cwd: CwdState,
     initial_last_known: Option<(Vec<u8>, Vec<u8>)>,
-    initial_first: Option<(Vec<u8>, Vec<u8>)>,
     inherited_pipeline_taint: Option<UnitIndex>,
     earlier_writer: &mut Option<UnitIndex>,
     earlier_cd_writer: &mut Option<UnitIndex>,
@@ -1478,7 +1460,6 @@ fn exec_unit_sequence(
         CwdState::Known(..) => None,
         CwdState::Unknown => initial_last_known,
     };
-    let mut first_cwd = initial_first;
     let mut active_pipeline: Option<PipelineId> = None;
     let mut active_pipeline_writer: Option<UnitIndex> = None;
     let mut active_pipeline_cd_writer: Option<UnitIndex> = None;
@@ -1536,9 +1517,19 @@ fn exec_unit_sequence(
             ctx.exhausted_err = Some((PartId::WholeCall, err));
             return;
         }
+        // the unit's own words and redirects are left out (issue 122); its
+        // children, its `cd` and its writes still count
+        let skip = ctx.before_cd;
+        let (argv, redirects) = if skip {
+            (&[][..], &[][..])
+        } else {
+            (&unit.argv[..], &unit.redirects[..])
+        };
         // The cwd this unit runs in, for checks that resolve part of one of
         // its words later (`key=value` values; §5, M1-52 B2). Charged first.
-        if let CwdState::Known(c, w) = &cwd_state {
+        if let CwdState::Known(c, w) = &cwd_state
+            && !skip
+        {
             let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
             if let Err(err) = ctx
                 .budget
@@ -1550,22 +1541,12 @@ fn exec_unit_sequence(
             }
             ctx.out.unit_cwds.push((unit.index, c.clone(), w.clone()));
         }
-        // Where else a relative part is looked up, for hard denies only: at
-        // an unknown cwd, the last one the model knew (D-206), and the one
-        // before the first `cd` followed past an unread option (issue 122).
-        let looks: [Option<(&[u8], &[u8])>; 2] = {
-            let last = match &cwd_state {
-                CwdState::Known(..) => None,
-                CwdState::Unknown => last_known.as_ref(),
-            };
-            let first = first_cwd.as_ref().filter(|(c, w)| match &cwd_state {
-                CwdState::Known(cc, cw) => (c, w) != (cc, cw),
-                CwdState::Unknown => last.is_none_or(|(lc, lw)| (c, w) != (lc, lw)),
-            });
-            [last, first].map(|look| look.map(|(c, w)| (c.as_slice(), w.as_slice())))
-        };
-        // For the same later checks. Charged first.
-        for (c, w) in looks.into_iter().flatten() {
+        // At an unknown cwd, the last one the model knew, for the same later
+        // checks (D-206). Charged first.
+        if matches!(cwd_state, CwdState::Unknown)
+            && !skip
+            && let Some((c, w)) = &last_known
+        {
             let bytes = c.len() + w.len() + std::mem::size_of::<(UnitIndex, Vec<u8>, Vec<u8>)>();
             if let Err(err) = ctx
                 .budget
@@ -1577,7 +1558,7 @@ fn exec_unit_sequence(
             }
             ctx.out
                 .unit_last_known_cwds
-                .push((unit.index, c.to_vec(), w.to_vec()));
+                .push((unit.index, c.clone(), w.clone()));
         }
 
         // `mv`'s trigger is a directory SOURCE (annex: `WhenSourceIsDir`). With
@@ -1591,7 +1572,7 @@ fn exec_unit_sequence(
             std::collections::HashSet::new();
 
         // Resolve operands according to ToolEffects roles & access modes.
-        for (argv_index, word) in unit.argv.iter().enumerate() {
+        for (argv_index, word) in argv.iter().enumerate() {
             let (role, access) = match eff {
                 Some(e) => {
                     let r = e
@@ -1712,28 +1693,26 @@ fn exec_unit_sequence(
                 }
             }
 
-            // D-206: a hard-deny hit at the last known cwd
-            for look in looks.into_iter().flatten() {
-                if is_absolute_or_tilde(word) {
-                    break;
-                }
-                if let Err(err) = last_known_hits(
-                    Some(word),
-                    look,
-                    &part,
-                    origin.clone(),
-                    access,
-                    eff.filter(|_| is_rec_root),
-                    ctx,
-                ) {
-                    ctx.exhausted_err = Some((part, err));
-                    return;
-                }
-            }
             let (cur_cwd, cur_written): (&[u8], &[u8]) = match &cwd_state {
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(word) {
+                        // D-206: a hard-deny hit at the last known cwd
+                        if let Some((lc, lw)) = &last_known {
+                            let rec_root = eff.filter(|_| is_rec_root);
+                            if let Err(err) = last_known_hits(
+                                Some(word),
+                                (lc, lw),
+                                &part,
+                                origin.clone(),
+                                access,
+                                rec_root,
+                                ctx,
+                            ) {
+                                ctx.exhausted_err = Some((part, err));
+                                return;
+                            }
+                        }
                         let unread_t = Target {
                             origin,
                             access,
@@ -2044,6 +2023,7 @@ fn exec_unit_sequence(
         // into a folder, and the targets of `ln -s`, read against the link's
         // folder. At an unknown cwd the unit is already Unread.
         if let CwdState::Known(cur, cur_written) = &cwd_state
+            && !skip
             && let Err(err) = derived_names(unit, eff, cur, cur_written, ctx)
         {
             ctx.exhausted_err = Some((PartId::Unit(unit.index), err));
@@ -2059,6 +2039,7 @@ fn exec_unit_sequence(
         let cwd_in_full = !saw_explicit_recursive_root || eff.is_some_and(|e| e.cwd_read_too);
         let cwd_hits_only = !cwd_in_full && eff.is_some_and(|e| e.searches_cwd);
         if let Some(e) = eff
+            && !skip
             && e.reads_recursively
             && (cwd_in_full || cwd_hits_only)
         {
@@ -2070,23 +2051,6 @@ fn exec_unit_sequence(
             {
                 ctx.exhausted_err = Some((PartId::WholeCall, err));
                 return;
-            }
-            // D-206: a hard-deny hit under the last known cwd
-            for look in looks.into_iter().flatten().filter(|_| !cwd_hits_only) {
-                if let Err(err) = last_known_hits(
-                    None,
-                    look,
-                    &implicit_part,
-                    TargetOrigin::ImplicitCwd {
-                        unit: Some(unit.index),
-                    },
-                    AccessMode::Read,
-                    Some(e),
-                    ctx,
-                ) {
-                    ctx.exhausted_err = Some((implicit_part, err));
-                    return;
-                }
             }
             match &cwd_state {
                 // checked once per cwd in a call
@@ -2209,6 +2173,23 @@ fn exec_unit_sequence(
                 // known one would be walked (D-206), so no check of it here
                 CwdState::Unknown if cwd_hits_only => {}
                 CwdState::Unknown => {
+                    // D-206: a hard-deny hit under the last known cwd
+                    if let Some((lc, lw)) = &last_known
+                        && let Err(err) = last_known_hits(
+                            None,
+                            (lc, lw),
+                            &implicit_part,
+                            TargetOrigin::ImplicitCwd {
+                                unit: Some(unit.index),
+                            },
+                            AccessMode::Read,
+                            Some(e),
+                            ctx,
+                        )
+                    {
+                        ctx.exhausted_err = Some((implicit_part, err));
+                        return;
+                    }
                     if let Err(err) = push_charged(
                         &mut ctx.out.targets,
                         Target {
@@ -2230,7 +2211,7 @@ fn exec_unit_sequence(
         }
 
         // Redirects (§3, §5).
-        for (redirect_index, redir) in unit.redirects.iter().enumerate() {
+        for (redirect_index, redir) in redirects.iter().enumerate() {
             let Some(target_word) = redir.target() else {
                 continue;
             };
@@ -2270,28 +2251,25 @@ fn exec_unit_sequence(
                 return;
             }
 
-            // D-206: a hard-deny hit at the last known cwd
-            for look in looks.into_iter().flatten() {
-                if is_absolute_or_tilde(target_word) {
-                    break;
-                }
-                if let Err(err) = last_known_hits(
-                    Some(target_word),
-                    look,
-                    &part,
-                    origin.clone(),
-                    access,
-                    None,
-                    ctx,
-                ) {
-                    ctx.exhausted_err = Some((part, err));
-                    return;
-                }
-            }
             let (cur_cwd, cur_written): (&[u8], &[u8]) = match &cwd_state {
                 CwdState::Known(c, w) => (c.as_slice(), w.as_slice()),
                 CwdState::Unknown => {
                     if !is_absolute_or_tilde(target_word) {
+                        // D-206: a hard-deny hit at the last known cwd
+                        if let Some((lc, lw)) = &last_known
+                            && let Err(err) = last_known_hits(
+                                Some(target_word),
+                                (lc, lw),
+                                &part,
+                                origin.clone(),
+                                access,
+                                None,
+                                ctx,
+                            )
+                        {
+                            ctx.exhausted_err = Some((part, err));
+                            return;
+                        }
                         if let Err(err) = push_charged(
                             &mut ctx.out.outcomes,
                             PartResult {
@@ -2502,22 +2480,12 @@ fn exec_unit_sequence(
                 }
                 _ => None,
             };
-            if let Some((c, w)) = &first_cwd
-                && let Err(err) = ctx
-                    .budget
-                    .charge((c.len() + w.len()) as u64 + 1)
-                    .and_then(|()| ctx.budget.charge_alloc(c.len() + w.len()))
-            {
-                ctx.exhausted_err = Some((PartId::WholeCall, err));
-                return;
-            }
             let mut child_earlier_writer = *earlier_writer;
             let mut child_earlier_cd_writer = *earlier_cd_writer;
             exec_unit_sequence(
                 children,
                 child_entry_cwd,
                 child_last_known,
-                first_cwd.clone(),
                 pipeline_taint,
                 &mut child_earlier_writer,
                 &mut child_earlier_cd_writer,
@@ -2625,24 +2593,13 @@ fn exec_unit_sequence(
                 // The first unit that makes the cwd unknown: the cwd before
                 // it is the last known one for the rest of the scope (D-206)
                 let prev = std::mem::replace(&mut cwd_state, next);
-                if let CwdState::Known(c, w) = prev {
-                    if ctx.cd_in_doubt && first_cwd.is_none() {
-                        let bytes = c.len() + w.len();
-                        if let Err(err) = ctx
-                            .budget
-                            .charge(bytes as u64 + 1)
-                            .and_then(|()| ctx.budget.charge_alloc(bytes))
-                        {
-                            ctx.exhausted_err = Some((PartId::WholeCall, err));
-                            return;
-                        }
-                        first_cwd = Some((c.clone(), w.clone()));
-                    }
-                    if matches!(cwd_state, CwdState::Unknown) {
-                        last_known = Some((c, w));
-                    }
+                if let CwdState::Known(c, w) = prev
+                    && matches!(cwd_state, CwdState::Unknown)
+                {
+                    last_known = Some((c, w));
                 }
                 prev_cd_succeeded = matches!(cwd_state, CwdState::Known(..));
+                ctx.before_cd &= !prev_cd_succeeded;
             }
         }
 
@@ -2669,6 +2626,15 @@ fn exec_unit_sequence(
     if let Some(pw) = active_pipeline_cd_writer.take() {
         earlier_cd_writer.get_or_insert(pw);
     }
+}
+
+/// Whether this is the second reading of a call (issue 122), which follows a
+/// `cd` past an option `git`, `sed` or `find` doesn't list
+/// (`unknown_option`). P1 leaves every such line Unread, so the first one,
+/// `dev`'s, has `p1_unread`. The second only reads the commands behind the
+/// first `cd` it follows, and its caller only keeps what adds a deny.
+fn is_second_reading(p1_unread: bool, unknown_option: bool) -> bool {
+    unknown_option && !p1_unread
 }
 
 /// Implementation of `v4::paths::resolve_command_targets` (contract §5, §8).
@@ -2833,12 +2799,13 @@ pub(crate) fn resolve_command_targets_impl(
         SEARCH_ALLOC.min(budget.remaining_alloc_bytes() / 8),
     );
     budget.charge(effects.len() as u64 + 1)?;
-    let cd_in_doubt = !p1_unread && effects.iter().any(|e| unknown_runner_options(e) > 0);
+    let unknown_option = effects.iter().any(|e| unknown_runner_options(e) > 0);
+    let second = is_second_reading(p1_unread, unknown_option);
     let mut ctx = ExecCtx {
         units,
         effects,
         p1_unread,
-        cd_in_doubt,
+        before_cd: second,
         p1_parens,
         state_set: false,
         functions: FunctionDefs::default(),
@@ -2865,7 +2832,6 @@ pub(crate) fn resolve_command_targets_impl(
         CwdState::Known(start_cwd.to_vec(), start_cwd.to_vec()),
         None,
         None,
-        None,
         &mut earlier_writer,
         &mut earlier_cd_writer,
         &mut ctx,
@@ -2882,7 +2848,6 @@ pub(crate) fn resolve_command_targets_impl(
                 &remaining,
                 CwdState::Unknown,
                 // detached units: no cwd the model knew for them
-                None,
                 None,
                 None,
                 &mut earlier_writer,
@@ -2907,7 +2872,18 @@ pub(crate) fn resolve_command_targets_impl(
             && !caps.padded()
             && !out.outcomes.iter().any(walk_ran_short);
         let line = (units, effects, &visited[..]);
-        searches_in_doubt(line, start_cwd, finished, protected, resolver, caps, &out)
+        // a second reading may follow a first one that stopped at a `cd`
+        let half = second || unknown_option && !out.unit_last_known_cwds.is_empty();
+        searches_in_doubt(
+            line,
+            start_cwd,
+            (second, half),
+            finished,
+            protected,
+            resolver,
+            caps,
+            &out,
+        )
     };
     let search_exhausted =
         search_exhausted.or(doubt_exhausted.map(|reason| (PartId::WholeCall, reason)));
