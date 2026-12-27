@@ -314,7 +314,20 @@ fn an_unknown_variable_that_may_change_the_command_asks() {
     );
     // (read without it too)
     check_all(["env -S '${X} sudo id'", "env -S '${X}/x sudo id'"].map(|l| (l, PRIV)));
+    // behind a wrapper it may be one more option
+    check_all(
+        [
+            "env -S 'nohup ${V}/x sudo id'",
+            "env -S 'xargs ${V}/bin/python rm -rf /'",
+            "env -S 'timeout 5 ${V}/x \"sudo\" id'",
+            "env -S 'nice -n 5 ${V}/x s${U}do id'",
+        ]
+        .map(|l| (l, ASK)),
+    );
     full_access_allows([
+        "env -S 'nohup ${VIRTUAL_ENV}/bin/python x.py'",
+        "env -S 'timeout ${T} ${V}/bin/node x.js'",
+        "env -S 'xargs -n ${N} /opt/${V}/bin/node --port=${P} x.js'",
         "env -S '${CMD} id'",
         r#"env -S "${CMD}""#,
         "env -S 'nohup ${X} id'",

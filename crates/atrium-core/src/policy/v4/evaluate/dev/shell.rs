@@ -4015,7 +4015,9 @@ fn read_env_argv(
         });
         let mut entry = vec!["env".to_string()];
         for (k, w) in words.iter().enumerate().skip(from) {
-            if k < command && out[k].contains(VARS) {
+            // (the command `${V}/x` too: it moves nothing but as one more
+            // option, and what is behind it runs then)
+            if k <= command && out[k].contains(VARS) {
                 continue;
             }
             if grow(&mut entry, m) {
