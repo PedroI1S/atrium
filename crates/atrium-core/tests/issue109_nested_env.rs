@@ -1643,6 +1643,9 @@ fn a_substitution_in_a_text_ends_where_the_shell_ends_it() {
     }
     let opened = "$(printf N '(')";
     lines.push((format!("env -S \"-u {opened} sudo id #)\""), PRIV));
+    // no substitution: its `$` and `(` stand in two pairs of quotes
+    let line = "env -S \"-u '\\$\"\"(' \\\"sudo\\\" id ')')\"";
+    lines.push((line.to_string(), PRIV));
     // where the end, or what the shell runs, isn't clear
     for line in [
         "env -S \"-u $(case x in x) printf N;; esac) make x\"",
@@ -1653,6 +1656,9 @@ fn a_substitution_in_a_text_ends_where_the_shell_ends_it() {
         // both kinds of quotes in one command
         "env -S '-u `x y`' \"`x y`\"",
         "env -S '-u '\\''$('\\'' make x '\\'')'\\'')' $(x)",
+        "env -S \"-u '${X:-a' make' b}' make x\" '`'",
+        "env -S \"-u $[ 1 + 1 ] make x\" '`'",
+        "env -S \"-u `a \\`b c\\` d` make x\"",
         "env -S \"-u ${X:-'} '} make x\"",
         "env -S \"-u \"<(echo a b)\" make x\"",
         // the outer shell runs it, whatever the inner quotes are

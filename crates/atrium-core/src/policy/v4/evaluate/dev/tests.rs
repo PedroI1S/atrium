@@ -2426,7 +2426,8 @@ fn i109_what_the_shell_runs_is_no_text_of_env() {
         ("$(a <<b) c", &["$(a <<b)", "c"], true),
         ("$(case a in b) c", &["$(case a in b)", "c"], true),
         (r"$(ca\⏎se a in b) c", &["$(ca\\\nse a in b)", "c"], true),
-        (r"$(a $'\'') c", &[r"$(a $'\'') c"], true),
+        (r"$(a $'\')' b) c", &[r"$(a $'\') b) c"], true),
+        ("a ${b c", &["a", "${b", "c"], true),
         // the output may start with anything
         (r"\$(a b) c", &["$(a b)", "c"], true),
     ] {
