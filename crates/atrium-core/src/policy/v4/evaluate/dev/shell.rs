@@ -4514,10 +4514,9 @@ fn read_env_options(
             };
             // (`-S${X}`, `--split=${X}`: a text)
             let text = before.starts_with("--s") || (!long && before.contains('S'));
-            // (`make -j${J}` with `make` taken for a value: `-j` stops it)
+            // (`make -j${J}` with `make` taken for a value: `-j` stops it,
+            // whatever `J` is. As a value itself it hides nothing either.)
             let stops = unset
-                && !may_take
-                && !dashed
                 && !long
                 && before
                     .trim_start_matches(FLAGS)

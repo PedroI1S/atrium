@@ -1202,7 +1202,11 @@ fn a_variable_in_an_argument_is_read_as_the_shells() {
         ("env -S '${A} -q flock l --command=s${U}do'", ASK),
         ("env -S '${A} -j${J} flock l --command=s${U}do'", ASK),
         ("env -S '- -u ${A} X -q flock l --command=s${U}do'", ASK),
-        ("env -S '- -u ${A} X -j${J} flock l --command=s${U}do'", ASK), // what is denied without the variable
+        ("env -S '- -u ${A} X -j${J} flock l --command=s${U}do'", ASK),
+        // (a long option may be a real one with the variable in it)
+        ("env -S '--chdi${X} rm -rf tmp'", ASK),
+        ("env -S '-u ${NAME} --ignore-env${X} make'", ASK),
+        // what is denied without the variable
         ("env -S '-u ${NAME} rm -rf ${BUILD}/x /'", RM),
         ("env -S '-u ${NAME} rm -rf /${X}'", RM),
         ("env -S '-u ${NAME} rm -rf ~/${X}'", RM),
