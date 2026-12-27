@@ -2532,6 +2532,12 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
         ("options", |n| {
             format!("env -S '{}\"x\"'", "-u A ".repeat(n))
         }),
+        ("unset", |n| {
+            format!("env {}-S 'x y'", "--unset A ".repeat(n))
+        }),
+        ("folders, doubted", |n| {
+            format!("env -S '-u ${{A}} x -q {}x'", "${B}/a;".repeat(n))
+        }),
         ("assignments", |n| {
             format!("env -S '{}\"x\"'", "a.b=1 ".repeat(n))
         }),

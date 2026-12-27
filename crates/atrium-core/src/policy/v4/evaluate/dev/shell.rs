@@ -3774,11 +3774,7 @@ fn empty_vars(w: String, m: &mut ComputeBudget) -> String {
     // (a text for a shell has more than one word)
     let ends = |c: char| c.is_whitespace() || ";&|()<>`'\"\\".contains(c);
     for word in w.split_inclusive(ends) {
-        let at = word
-            .rfind('/')
-            // (not one in a variable's name)
-            .filter(|at| word[..*at].rfind(VARS) <= word[..*at].rfind(VAR_END));
-        let (folder, name) = word.split_at(at.unwrap_or(0));
+        let (folder, name) = word.split_at(word.rfind('/').unwrap_or(0));
         out.push_str(&show_vars(folder.to_string(), false, m));
         out.push_str(&show_vars(name.to_string(), true, m));
     }
@@ -4572,8 +4568,7 @@ fn read_env_options(
                 // on `dev` (issue 134).
                 Some("--unset") if w != "--u" => {
                     two_words = true;
-                    let option = |v: &String| v.starts_with('-') && v != "-" && v != "--";
-                    state.split || (state.texts && todo.last().is_some_and(option))
+                    state.split || (state.texts && w_of(todo).starts_with('-'))
                 }
                 Some(_) => false,
             };
