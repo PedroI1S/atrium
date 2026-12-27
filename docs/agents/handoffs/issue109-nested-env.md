@@ -1,13 +1,13 @@
 # issue109-nested-env handoff
 
-Branch `agent/opus/issue109-nested-env`, issue 109. No contract change. Updated after review round 12. This version says what holds now; how each round got there is in git (`git log -- docs/agents/handoffs/issue109-nested-env.md`) and in the reviews.
+Branch `agent/opus/issue109-nested-env`, issue 109. No contract change. Updated after review round 13. This version says what holds now; how each round got there is in git (`git log -- docs/agents/handoffs/issue109-nested-env.md`) and in the reviews.
 
 ## For Pedro: ordinary lines that newly ask (D-013)
 Under Full Access these go from Allow to an Ask that can't be remembered. In the other presets they asked before too. A command that is itself a variable is no longer among them: it passes, as you decided in D-P019.
 
-**How many:** 461 of 2,312 ordinary `env -S` lines that I made up, 465 after round 10 and 569 before it. The lines are chosen for their variables, so this says nothing about how often a real line asks. **Round 12 changes no line of the five lists.** It adds three rare kinds that the lists don't have: rows 13 to 15 below.
+**How many:** 461 of 2,312 ordinary `env -S` lines that I made up, 465 after round 10 and 569 before it. The lines are chosen for their variables, so this says nothing about how often a real line asks. **Rounds 12 and 13 change no line of the five lists.** They add three rare kinds that the lists don't have: rows 13 to 15 below. Round 13 lets ``env -S "A=`date +%s` node x.js"`` pass again, and asks for other lines with a substitution instead (row 14).
 
-| List | Lines | Ask, round 9 | Ask, round 10 | Ask, rounds 11 and 12 |
+| List | Lines | Ask, round 9 | Ask, round 10 | Ask, rounds 11 to 13 |
 | --- | --- | --- | --- | --- |
 | 1. 29 beginnings by 43 commands | 1,247 | 150 | 150 | 150 |
 | 2. A variable in the folder of a path (`rm -rf ${BUILD}/x`), behind 12 beginnings | 552 | 196 | 196 | 196 |
@@ -82,10 +82,10 @@ I ran the forms of these rows on this Mac with a harmless `echo` behind them, an
 | 9 | A word that one build of `env` takes for its option and another doesn't. No variable needed | `env - -S'node --a=b' x.js`, `env - -uA=1 make`, `env -S '- --unset=A make'`, `env --i -S 'node x.js'`; new in round 8: `env --unset NODE_OPTIONS -S 'node x.js'`, `env -S '--unset NODE_OPTIONS node x.js'` | The builds run different commands. In the last two macOS runs a program named `NODE_OPTIONS`. `-u NODE_OPTIONS` and `--unset=NODE_OPTIONS` don't ask |
 | 10 | Two commands that each have a variable which may move them, with a pipe in the line, or one inside the other (`sh -c`, `$(…)`, `find -exec`) | `env -S 'timeout ${T} node a.js' \| env -S 'timeout ${T} node b.js'`, `env -S '-u ${A} make' && env -S '-u ${B} make' \| tee log`, `env -S 'timeout ${T} make' && sh -c 'env -S "timeout \${T} make test"'` | One may be empty and the other set |
 | 11 | More than 4 wrapper options that may or may not take a value, in a pipe to `make`, `at`, `batch`, `chroot` or `script` | `curl x \| xargs -i -i -i -i -i make` | The reading stops at 4 |
-| 12 | A very long line with `env -S` | `env -S 'node --flag'` and about 260 file names (`file12.js`), `env -S 'node ${X}'` and about 200, `env -S '${PYTHON} -u x.py'` and about 140 (200 before round 11) | Each further reading takes its share of at most half of the budget that is left. On `dev` it asks from about 520 names. Measured again in rounds 11 and 12, in steps of 20 names. The numbers here before (600 to 850) were too high |
-| 13 | New in round 12: a variable at the start of the command, then text, then a second variable or a `$(…)`, with no `/` between them | `env -S '${ARCH}-${OS}/bin/gcc x.c'`, `env -S '${D}$(date)/x y'` | With a `-` in the first one it may be a text whose blanks are in the second (`${B}Srm${C}/etc`). `${D}/${SUB}/tool`, `${ROOT}${SUFFIX}/bin/tool` and `"${D}/a b"` pass |
-| 14 | New in round 12: a backtick substitution with a blank, without quotes in the text, at the command or in an assignment before it | ``env -S "`git rev-parse --show-toplevel`/bin/x a"``, ``env -S "A=`date +%s` node x.js"`` | In `'…'` a backtick is a plain sign and `env` splits at the blank, in `"…"` it isn't, and the reading can't tell. The same with `$(…)` passes, and so does ``node `pwd`/x.js`` |
-| 15 | New in round 12: a newline, `\v`, `\f` or `\r` character between two words of a text | `env -S 'A=1⏎node x.js'` (⏎ is a real newline) | GNU's `env` 8.30 to 8.32 keeps it in the word. At the start or the end of the text, or inside quotes, it doesn't ask |
+| 12 | A very long line with `env -S` | `env -S 'node --flag'` and about 260 file names (`file12.js`), `env -S 'node ${X}'` and about 200, `env -S '${PYTHON} -u x.py'` and about 140 (200 before round 11) | Each further reading takes its share of at most half of the budget that is left. On `dev` it asks from about 520 names. Measured again in rounds 11 to 13, in steps of 20 names. The numbers here before (600 to 850) were too high |
+| 13 | New in round 12: a variable at the start of the command, then text, then a second variable or a `$(…)`, unless a `/` comes right behind the first one | `env -S '${ARCH}-${OS}/bin/gcc x.c'`, `env -S '${PREFIX}-tools/${SUB}/gcc x.c'`, `env -S '${D}$(date)/x y'` | With a `-` in the first one it may be a text whose blanks are in the second (`${B}Srm${C}/etc`, and `${B}S-C/${C}/x`, so a `/` before the second one doesn't help). `${D}/${SUB}/tool`, `${ROOT}${SUFFIX}/bin/tool` and `"${D}/a b"` pass |
+| 14 | New in round 13, in place of round 12's row: a `$(…)` or `` `…` `` with a blank in it, in a text, when it isn't clear that the shell runs it or where it ends. **(a)** The `env` is in an inner line. **(b)** The command also has a `$(` or a backtick that the shell leaves as it is, or a `$` right before a closing quote, or a `<(…)`. **(c)** The substitution has a comment, a `<<`, a `case`, a `$'…'` or a backtick inside backticks. **(d)** The old `$[…]` | **(a)** `bash -c 'env -S "A=$(date +%s) node x.js"'`, `X=$(env -S "A=$(date +%s) node x.js")`, `find . -exec env -S "A=$(date +%s) node" {} \;`. **(b)** ``env -S "A=$(date +%s) git commit -m" 'fix `foo`'``, `env -S "A=$(date +%s) grep" 'foo$' f`. **(c)** `env -S "X=$(git log --format='%h # %s') node x.js"`. **(d)** `env -S "node $[1+2]"` | See "Review round 13". On the line itself, in `"…"` or in `'…'`, a substitution passes: ``env -S "A=`date +%s` node x.js"``, `env -S "PATH=$(dirname $(which node)):\${PATH} node x.js"`, `env -S "A=$(date +%s) awk" '{print $1}' f`, `env -S 'bash -c "echo \$(date +%s)"'`. One without a blank passes everywhere: `bash -c 'env -S "node $(pwd)/x.js"'` |
+| 15 | New in round 12: a newline, `\v`, `\f` or `\r` character between two words of a text. Since round 13 also at its end, behind an option | `env -S 'A=1⏎node x.js'` (⏎ is a real newline), `env -S 'tail -f⏎' x.log` | GNU's `env` 8.30 to 8.32 keeps it in the word. At the start of the text, at the end behind a word that is no option (`env -S 'node x.js⏎'`), or inside quotes, it doesn't ask |
 
 **`${HOME}/…` and `${PWD}/…` as the command** pass like any variable, and count as one for rows 5 to 7 and 10 only when something in the line may have changed them: `env -S '${HOME}/bin/tool x${Y}.js'` passes, `git pull && env -S '${HOME}/bin/tool x${Y}.js'` asks (see "The folder check").
 
@@ -128,11 +128,57 @@ Up to round 7 `env -S '-u ${NAME} rm -rf ${BUILD}/x'` was denied too. The orches
 | The same, when only an option that no build knows made the doubt (`-u ${NAME} rm -rf …`, with `rm` as the value) | Asks for a variable inside a name only |
 | But when a word before it starts with a variable and that option may be one more assignment (`${A} -q=1`, `${A}/x -q=1`) | Asks like any doubt in `Unset` |
 | A whole `${A}` in the place of an option, before an option, an empty word, a word with a `=` or a variable, or a wrapper | The line is read once more from the word behind that one (`Taken`), by all the rules above. A plain word doesn't count: `${A} make sudo id` passes (D-P019) |
-| More words behind a variable in the command's place, without a `/` between (`${B}S"rm -rf /etc"`): any of the six blanks, a `\`, a quote, a second variable or a substitution | Asks: with a `-` in the variable it is a text for `env`. Variables in a row count as one (`${A}${B}/x` is `${X}/x`) |
+| More words behind a variable in the command's place, unless a `/` comes right behind the variable (`${B}S"rm -rf /etc"`): any of the six blanks, a `\`, a quote, a second variable or a substitution | Asks: with a `-` in the variable it is a text for `env`. Variables in a row count as one (`${A}${B}/x` is `${X}/x`) |
 | A program named by a substitution (`$(which nohup)`), in quotes or not | Is that program in every place (`program_of`) |
+| What the shell runs in a text (`$(…)`, `` `…` ``, `$((…))`, `${X:-…}`) | Goes into the word as it stands, up to where the shell ends it (`shell_run`). Asks when it isn't clear that the shell runs it, or where it ends. The output is unknown, like the shell's `$X` |
 | An option that no build knows | Asks only with a variable in the line. A blocked command behind it is denied |
 
 In doubt no word is changed: each stays as it stands, and every `-S` is split wherever it is. In `Unset` a variable in the folder of a path stays as written too (`empty_vars`): it doesn't change which program a word names, and `rm -rf ${BUILD}/x` deletes no `/x`.
+
+## Review round 13
+Findings 1, 2 and 4 hold and are fixed. Finding 3 holds in part: its first line was denied all along, but other lines of that kind were Allow.
+
+**Findings 1 and 2: what the shell runs in a text.** `shell_run` finds where it ends with the shell reading's own `scan_paren` and `scan_dollar_brace`, for `$(…)`, `$((…))`, `` `…` `` and `${X:-…}` alike. The whole run goes into the word, so no blank, quote, `\` or `#` in it is `env`'s. `in_run`, `run_end`, `no_end` and the backtick rule in `read_env_argv` are gone. All lines of the review are Deny, and ``env -S "A=`date +%s` node x.js"`` passes again.
+
+**Which quotes the text came from.** A word no longer says it, so the shell reading notes it for each command (`Runs`):
+
+| The command has | `Runs` | A `$(…)` or a backtick in the text is |
+| --- | --- | --- |
+| no `$(` or backtick that the shell leaves as it is | `All` | a run, in any quotes of `env`'s |
+| only such ones (`'…'`, behind a `\`) | `None` | plain for `env`: the blanks inside a backtick pair split, and also those in a `$(…)` in `env`'s own `'…'`. Elsewhere `env` refuses the `$(`, and it is read as one word |
+| both, or a `<(…)`; or `env` is in an inner line or behind `find -exec` | `Unclear` | a run. It asks if there is a blank, a quote, a `\` or a `$` in it, since then the two readings differ |
+
+It also asks, instead of guessing, where `scan_paren` may end elsewhere than the shell: no end is found, a comment, a `<<`, a `case`, a `$'…'`, or a word that goes on in the next line (`misleads`). So does the old `$[…]`, a `'` in a `${…}`, and a `\` right before a run (`"-u \\$(printf N) …"`: the output may start with anything). I ran the harmless form of these with `echo` in bash and zsh. A `case` with `x)` in a `$(…)` is a syntax error in this Mac's bash and works in zsh.
+
+**What the output holds** can't be known, and `env` splits it again when it is in the text. What we answer:
+
+| Line | Verdict | Why |
+| --- | --- | --- |
+| `env -S "$(cat f) sudo id"` | Allow, on `dev` too | It is `$(cat f) sudo id` and `env -S '${A} make sudo id'`: an unknown word as the command passes (D-P003, D-P019) |
+| `env -S "-u $(printf 'N -i') sudo id"` | Deny, Allow on `dev` | The output is the value of `-u` in our reading, whatever is in it, so `sudo` is the command |
+| `env -S "-u $(true) make sudo id"` | Allow, on `dev` too | With no output `make` is the value and `sudo` runs. The same as `env -u $(true) make sudo id` without `-S` |
+
+I added no rule here: it would ask for every substitution in a text, and the shell's own forms pass.
+
+**Finding 3: a blank at the end, for GNU's `env` 8.30 to 8.32.** `env -S '-u⏎' sudo id` is Deny on `dev`, in round 12 and now. So are the forms with `\v`, `\f`, `\n`, `\r`, `-iu` and `-C`. With the command written behind the text, `dev`'s own reading finds it. Really Allow were the lines where that command is hidden once more: `env -S '-u⏎' -S 'sudo id'`, `env -S '-S "-u\r" sudo id'`, `env -S '-u⏎' "$(which sudo)" id` and `env -S 'xargs -I⏎' R -S 'sudo id'`. They ask now: a blank at the end is kept when the last word starts with a `-`. `env -S 'tail -f⏎' x.log` asks too, `env -S 'node x.js⏎'` doesn't.
+
+**Finding 4:** the comment at `unknown_command_asks`, row 13 and the table of rules say it right now, and `env -S '${PREFIX}-tools/${SUB}/gcc x.c'` is among the lines for you, Pedro. The code is as it was.
+
+**A new generated list, with the real shells as the model.** Each line has a substitution of one of these kinds, in many quotes, places and inner lines. bash and zsh ran each one with an empty `PATH` and with functions in the place of `env` and `sudo`, so nothing real ran. The function for `env` writes down the words that it gets, and a script of mine splits them by `env`'s rules and says whether `sudo` would run. So the shell's side is run, and `env`'s side is my reading of it.
+
+| Lines | `dev` | Round 11 | Round 12 | Round 13 |
+| --- | --- | --- | --- | --- |
+| `sudo` runs in 58,457, of them Allow | 39,732 | 23,853 | 13,536 | 114 |
+| `sudo` doesn't run in 42,141, of them Allow | 30,570 | not run | 17,005 | 7,949 |
+
+The 114 that are left, all Allow on `dev` too:
+- **70** are in outer backticks with a `\'` or `\_` inside. `dev` misreads those without any `env` too, see "Not covered".
+- **20** have a substitution that prints nothing, because its own syntax is wrong (``env -S "`printf N '\\' '` sudo id"``). That is `$(true) sudo id`.
+- **24** have the shell's `$X` in the command's place (`env -S "$X sudo id"`), D-P003.
+
+**Weaker than round 12, never than `dev`:** where `sudo` runs, 20 lines go from Ask to Allow (they are among the 114) and 527 from Deny to Ask (`env` in an inner line). Where it doesn't run, 57 go from Deny to Allow, such as `env -S "$(printf N '\') sudo id"`, which is `$(foo) sudo id`. The older lists, round 12's neighbours and the generated list of round 12 (66,889 lines) don't change at all.
+
+**The price** is row 14: a substitution with a blank in a text in an inner line asks. The words of an inner line have lost the outer quotes, and keeping them would mean a mark on every character of every word.
 
 ## Review round 12
 All three findings hold and are fixed: every line of the review is Deny or Ask. Each was a kind, not a line, so I looked for the rest of it.
@@ -162,7 +208,7 @@ Other places that need no change:
 | Apple | the same six | The file is the same as FreeBSD's. I ran all six here, and `0x85`, `0xa0`, `0x1c` and `0x1f` don't split |
 
 **What I found beside the three.** All three were Allow on `dev` and in every round:
-- **A substitution without quotes in a text.** `env -S "-u N $(which sudo) id"` and `env -S "\${A} $(which nohup) \${V}/tmp sudo id"` were cut at the blank in `$(which sudo)`. So was `env -S '${A} --s "$(which sudo)" id'`, where the quotes are gone in the inner text. A `$(…)` outside `'…'` is one word now. That is safe: the shell runs it before `env` reads the text, and `env` refuses one that is left (run here, and the same in GNU's source). A backtick is a plain sign for `env`, so a command that is cut inside one asks (row 14).
+- **A substitution without quotes in a text.** `env -S "-u N $(which sudo) id"` and `env -S "\${A} $(which nohup) \${V}/tmp sudo id"` were cut at the blank in `$(which sudo)`. So was `env -S '${A} --s "$(which sudo)" id'`, where the quotes are gone in the inner text. A `$(…)` outside `'…'` is one word now: the shell runs it before `env` reads the text, and `env` refuses one that is left (run here, and the same in GNU's source). This file said "that is safe", and it wasn't: the end of the `$(…)` was found by counting parentheses, and backticks were cut at the blank. Round 13 mends both.
 - **GNU 8.30 to 8.32.** With a real `\r` between them, `env -S '-u N\rmake sudo id'` runs `sudo` there. Such a text asks now (`older_gnu_differs`, row 15). This is a commit of its own, `98e87c59`, and can be taken out alone.
 - **A quote behind a variable,** as above.
 
@@ -339,7 +385,10 @@ Sources: GNU coreutils `src/env.c` (`parse_split_string`, `build_argv`, `main`),
 | In the text | Read as | macOS | GNU |
 | --- | --- | --- | --- |
 | blank, tab, newline, `\v \f \r` characters | ends a word; but the last four ask between two words | run | same since 9.0; 8.30 to 8.32 split at a blank and a tab only |
-| `$(…)`, not in `'…'` | one word: the shell has run it before | refuses one that is left (run) | same |
+| `$(…)`, `` `…` ``, `$((…))`, `${X:-…}` that the shell runs | part of the word, whole, in any quotes of `env`'s: the shell has run it before | run | source |
+| the same behind a `\` | as above, but asks: the output may start with anything | `\N` refused (run) | source |
+| `$(…)` that the shell leaves | plain in `'…'` and behind a `\`; else one word | refuses it (run) | same |
+| `` ` `` that the shell leaves | a plain sign | run | source |
 | `'…'` | all kept but `\'` and `\\` | source | same |
 | `"…"` | blanks kept, escapes read | run | same |
 | `\_` | ends a word; a blank inside `"…"` | run | same |
@@ -349,7 +398,7 @@ Sources: GNU coreutils `src/env.c` (`parse_split_string`, `build_argv`, `main`),
 | `\` and a blank | the blank, in the word | run | refuses it |
 | other escapes, a last `\`, an open quote | the `\` dropped, or read up to the end | refuses them (run for `\q`, last `\`) | refuses them |
 | `${NAME}` | the value, not split again unless a later `-S` holds it | run | same |
-| `$NAME`, `${NAME:-x}` | as written; an unknown variable | refuses them | refuses them |
+| `$NAME`, `${NAME:-x}` that the shell leaves | as written; an unknown variable | refuses them | refuses them |
 
 After each `-S`, `env` reads its words again, so a text may start with options. The first assignment ends the options in every build. A lone `-` ends them in GNU only. Then come more words with a `=` (whatever stands before it), and the command.
 
@@ -380,6 +429,8 @@ Measured in round 0 against the base commit. "New" means Allow under Full Access
 The issue's forms are all denied in every preset with the right reason. `$(which env) -S '-S "x y"'` keeps its verdict: it now reads the harmless command `x`, not one named `"x`.
 
 ## Comparison
+**Round 13**, in Full Access and Home, at `902475bb` (the last code commit): no line is weaker than on `dev`. None of the 38,323 older lines, of round 12's 13,132 neighbours and of the 15,434 generated ones changes against round 12, so the numbers below still hold. The new lines are in "Review round 13".
+
 **Round 12**, in Full Access and Home, at `98e87c59` (the last code commit): no line is weaker than on `dev`, and none of the 38,323 lines of round 11's table and the lists behind it changes against round 11. So the numbers against `dev` below still hold. The new lines are in "Review round 12".
 
 **Round 11**, in Full Access and Home, at `532e5e53` (the last code commit). The numbers are Full Access. No line is weaker than on `dev`:
@@ -459,7 +510,7 @@ The very long lines were last compared in round 7. Earlier rounds compared about
 | one quoted word of 10,000 bytes | 7,712,282 | 4,707,464 |
 
 ## Tests, and the change that makes each fail
-I made each change, saw the test fail, and put the code back. The number is the round in which I tried it; (P) is D-P019. In this round I tried only those with (12): with switches in the source that are gone again. One change of round 12 fails no test: `pass_wrapper` comparing the word as written (see "Review round 12").
+I made each change, saw the test fail, and put the code back. The number is the round in which I tried it; (P) is D-P019. In this round I tried only those with (13): 35 changes, with switches in a copy of the source outside the branch. All 35 fail a test. One change of round 12 fails no test: `pass_wrapper` comparing the word as written (see "Review round 12").
 
 In `tests/issue109_nested_env.rs` (real gate, every preset, Full Access asked directly):
 
@@ -489,8 +540,9 @@ In `tests/issue109_nested_env.rs` (real gate, every preset, Full Access asked di
 | `a_text_behind_a_variable_is_no_path` | (11) Each alone: no `Taken`; a text behind a variable is a path; or it isn't one behind a `/` either |
 | `every_blank_makes_a_text_behind_a_variable` | (12) Each alone: `\v \f \r` aren't blanks there; a quote doesn't count; a second variable doesn't; a `$(…)` doesn't; or variables in a row are two values |
 | `a_substituted_name_is_the_name_in_every_reading` | (12) The name as written, each alone: in `may_be_taken`, in `carried`, in the loop of `read_env_argv`, or in `env_reads_more`; or a `$(…)` is cut at its blank |
-| `a_substitution_in_a_text_is_one_word` | (12) Each alone: a `$(…)` is cut at its blank; a command cut inside a backtick doesn't ask; or any backtick in it does |
-| `a_blank_that_older_builds_keep_asks` | (12) Each alone: older GNU isn't looked at; or a blank at either end counts |
+| `a_substitution_in_a_text_is_one_word` | (13) Each alone: a backtick is a plain sign always; `'…'` isn't looked at; a `${NAME}` counts as a plain sign; a plain word asks where it isn't clear; or a `$(…)` that `env` refuses is cut. (12) a `$(…)` is cut at its blank |
+| `a_substitution_in_a_text_ends_where_the_shell_ends_it` | (13) Each alone: the first `)` or `}` ends it; an end that isn't found doesn't ask; an unclear one isn't noted; no rule for `case`, `$[`, `<(`, or a `'` in a `${…}`; an inner line, `find -exec` or a `<(…)` is like the line itself; both kinds of quotes count as all or as none; or one of these isn't noted: `${X:-…}`, `$[`, a backtick in backticks, a `$` before a closing quote |
+| `a_blank_that_older_builds_keep_asks` | (13) Each alone: a blank behind a last option is dropped; or one behind any last word counts. (12) older GNU isn't looked at |
 | `a_program_in_a_folder_is_no_option_of_most_wrappers` | (11) Each alone: the options behind `${V}/x` still count; they don't behind `flock`, behind a whole `${V}`, or behind a value of the wrapper's either; or one with a text in it doesn't. (10) Each alone: every wrapper is safe; none is; `env` isn't; a whole `${X}` is taken for the command too; `nice` may take a path; a path counts as a number, or as a signal; `flock` and `script` don't count before a safe wrapper; or a safe wrapper's name is never the value of the one before it |
 | `an_option_behind_a_variable_command_is_its_own` | (10) Each alone: no such rule; it holds for a word with a `/` too; or also without a variable before it |
 | `a_download_into_a_shell_is_found_in_any_reading` | (6) only the first reading of the downloader counts |
@@ -507,7 +559,8 @@ In `dev/tests.rs`:
 
 | Test | Change |
 | --- | --- |
-| `i109_a_text_is_split_as_env_splits_it` | (12) Each alone: only blank, tab and newline split; a `$(…)` is cut; or it is one word inside `'…'` too. (1) a folder is known anywhere in a word; (0) no arm for `\_`, or `\` and a blank ends a word |
+| `i109_what_the_shell_runs_is_no_text_of_env` | (13) Each alone: a backtick is plain; the first `)` ends it; no rule for a comment, a here-doc, `$'…'`, a word that goes on in the next line, `case`, `$[` or `<(`; a `${X:-…}` in `'…'` isn't the shell's; a `'` in one is no doubt; a `\` before it isn't; an open `${` or `$(` isn't; and where it isn't clear: a plain word asks, the first backtick ends it, or a `${X:-a b}` is sure |
+| `i109_a_text_is_split_as_env_splits_it` | (13) a `$(…)` that `env` refuses is cut. (12) Each alone: only blank, tab and newline split; or a `$(…)` is one word inside `'…'` too. (1) a folder is known anywhere in a word; (0) no arm for `\_`, or `\` and a blank ends a word |
 | `i109_the_split_words_take_the_place_of_the_text` | (11) Each alone: no `Taken`; an empty word, an option, a `=`, a variable or a wrapper isn't a word that it may take; every word is; a `${A}` behind the end of the options counts; or `${A}/x` does. (9) The four rows of round 8, each alone: `--unset NAME` is no doubt; `--u` is doubt too; the folder of a path is emptied behind `env`; or a text for a shell counts as one path. (1) the reading goes on past the command. (6) `Kept` splits no text in doubt; or a variable that only a text shows isn't counted beside an unknown option. (5) in doubt a word is cut, written out or dropped |
 | `i109_the_reserve_reads_nested_texts_too` | (11) no `Taken` there. (1) the 7th step of `check_in_steps` reads as before |
 | `i109_the_cost_grows_with_the_line` (two more kinds of line in round 8: many `--unset A`, many `${B}/a;`) | (7) round 6's `shell.rs`: a row of dashes costs four times as much when it is twice as long. (0) `glued_splits` reads nothing. (5) it isn't used in doubt behind the end of the options |
@@ -526,7 +579,9 @@ cargo test --locked -p atrium-core --test adversarial_m1_18
 cargo clippy --locked -p atrium-core --all-targets -- -D warnings
 ```
 
-With round 12's code and tests these passed: 39, 52, 41 and 41 tests, and clippy and `cargo fmt --check` were clean. So did `policy`, `m1_57_follow_ups`, `m1_gate_r3_tools` and the other four `adversarial_*` files that use `env -S` or ordinary lines: 386 tests in all. I didn't run the full suite or Linux.
+With round 13's code and tests these passed: 40, 53, 41 and 41 tests, and clippy and `cargo fmt --check` were clean. So did `policy`, `m1_57_follow_ups`, `m1_gate_r3_tools` and the other four `adversarial_*` files that use `env -S` or ordinary lines: 388 tests in all. I didn't run the full suite or Linux.
+
+**Size of round 13:** `shell.rs` is 170 lines longer (233 new, 63 gone), most of them for `Runs`, `shell_run` and `misleads`. `mod.rs` and `deny.rs` didn't change. The round removes four rules but is no smaller for it: noting the quotes and asking at an unclear end is new.
 
 **Size of round 12:** `shell.rs` is 68 lines longer (99 new, 31 gone), of them 26 for older GNU. `mod.rs` and `deny.rs` didn't change.
 
@@ -535,7 +590,8 @@ With round 12's code and tests these passed: 39, 52, 41 and 41 tests, and clippy
 ## Not covered, and doubts
 - **`env --unset sudo id` and `env --C/ rm -rf tmp`** run the blocked command on macOS and are Allow under Full Access, on `dev` too: issue 134. So does `env --unset sudo env -S 'echo hi'`: the hidden word is the plain one behind `--unset`, and the text belongs to a later `env`. `env --unset NODE_OPTIONS env -S 'node x.js'` passes for the same reason.
 - **`env -S '${A} make sudo id'`** is Allow, on `dev` too, and so is any other plain word for `make`. With `A=-u` it runs `sudo id`. The shell's `env $A make sudo id` is allowed as well. It follows from D-P019: a variable as the command passes, and `sudo` is an argument then.
-- **A substitution whose output Atrium can't tell** is a plain word: `env -S '${A} "$(cmd)" ${V}/tmp sudo id'` is Allow, and so is `$(cmd) sudo id` without any `env`, on `dev` too. If `cmd` prints `nohup`, both can run `sudo`.
+- **A substitution whose output Atrium can't tell** is a plain word: `env -S '${A} "$(cmd)" ${V}/tmp sudo id'` is Allow, and so is `$(cmd) sudo id` without any `env`, on `dev` too. If `cmd` prints `nohup`, both can run `sudo`. In a text `env` splits the output again, see "What the output holds" in "Review round 13".
+- **`dev` misreads a backslash in backticks**, without any `env`: ``x=`echo \'; sudo id \'` `` is Allow under Full Access, on `dev` too, and both shells run what stands for `sudo id` (tried with `echo`). `scan_backtick` drops the `\` before every character, but the shell only before `$`, `` ` `` and `\`. All readings use it, so I left it alone. It deserves an issue.
 - **A value that starts with `-S`** is an option for `env`, so `env -S '${X}'` can run a command that the shell's `$X` can't. Accepted in D-P019.
 - **A user's own Deny rules don't see a nested command.** `env -S '-S "npm publish"'` with a Deny rule for `npm publish` is still not matched: those rules use P1's units (`lex/best_effort.rs`), which I didn't change. I read this from the code and did not test it with a rule. The brief is about the always-blocked rules, but this deserves an issue.
 - **A very large set of user rules** that needs more than half of what is left, and more than the reserve, could still end in an Ask on a long `env -S` line. I haven't built such a case.
