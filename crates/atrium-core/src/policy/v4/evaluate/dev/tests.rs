@@ -2348,6 +2348,12 @@ fn i109_a_text_is_split_as_env_splits_it() {
         (r#""" '' a"" "b c"d"#, &["", "", "a", "b cd"]),
         (r#""a # b" c"#, &["a # b", "c"]),
         ("# a", &[]),
+        // what the shell puts there, but not in `'…'`
+        (
+            r#"$(which "a b") x$(a (b) c)y 'd $(e' f)"#,
+            &["$(which a b)", "x$(a (b) c)y", "d $(e", "f)"],
+        ),
+        ("$(a b $(c d", &["$(a", "b", "$(c", "d"]),
         // a folder Atrium knows stays as `dev` reads it, where a path starts
         (
             r#"${HOME}/x "${PWD}"/y "${PWD}/z""#,

@@ -3606,12 +3606,30 @@ fn folders_are_known(line: &str, argv: &[String], m: &mut ComputeBudget) -> bool
             .all(|w| !w.contains('=') && !matches!(&*base(w, m), "env" | "xargs"))
 }
 
+/// Whether `env` splits a text at `c` outside quotes: C's `isspace`, which
+/// skips the same blanks before a number.
+fn is_env_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t'..='\r')
+}
+
+/// The program that a word names, as written or by its command substitution
+/// (`$(which nohup)`, [`substituted_program_at`]). Every place of the `env`
+/// reading that compares a word with a program or a wrapper asks here.
+fn program_of(w: &str, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> String {
+    let name = if has_command_substitution(w, m) {
+        substituted_program_at(w, depth, cache, m)
+    } else {
+        None
+    };
+    base(name.as_deref().unwrap_or(w), m).into_owned()
+}
+
 /// Splits a text as `env -S` does, reading more than either build where they
 /// differ or refuse it. Sources: `parse_split_string` in GNU coreutils'
 /// `env.c` and `split_spaces` in FreeBSD's (and Apple's) `envopts.c`.
 ///
-/// - Blanks separate words. `'…'` keeps all but `\'` and `\\`; `"…"` keeps
-///   blanks. `""` is a word.
+/// - Blanks ([`is_env_blank`]) separate words. `'…'` keeps all but `\'` and
+///   `\\`; `"…"` keeps blanks. `""` is a word.
 /// - `#` where a word starts, and `\c`, end the text.
 /// - `\_` separates words, and is a blank inside `"…"`. `\f \n \r \t \v`
 ///   are those characters, in the word. A `\` before a blank keeps it
@@ -3622,6 +3640,8 @@ fn folders_are_known(line: &str, argv: &[String], m: &mut ComputeBudget) -> bool
 ///   written when they are known (`folders`), since `dev` reads them itself;
 ///   any other is marked (`VAR`), also `r${HOME}m`: it may be empty, or not
 ///   set at all.
+/// - A `$(…)` is one word: the shell puts its output there before `env` reads
+///   the text (`env` refuses one that is left).
 /// - What both refuse (an open quote, a last `\`) is read up to its end.
 pub(super) fn split_env_text(text: &str, folders: bool, m: &mut ComputeBudget) -> Vec<String> {
     let mut words: Vec<String> = vec![];
@@ -3634,12 +3654,27 @@ pub(super) fn split_env_text(text: &str, folders: bool, m: &mut ComputeBudget) -
     let mut quote: Option<char> = None;
     // no `}` is left: not looked for again
     let mut no_close = false;
+    // how much of the text is left behind the last `$(…)`, and whether one
+    // has no end (then none is looked for again)
+    let mut run_end = text.len();
+    let mut no_end = false;
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
-        let blank = matches!(c, ' ' | '\t'..='\r');
+        let in_run = rest.len() > run_end;
+        if c == '$' && rest.starts_with('(') && quote != Some('\'') && !in_run && !no_end {
+            let mut open = 0usize;
+            let end = rest.find(|c| {
+                open += usize::from(c == '(');
+                open -= usize::from(c == ')');
+                open == 0
+            });
+            let _ = spent(m, end.unwrap_or(rest.len()));
+            no_end = end.is_none();
+            run_end = end.map_or(run_end, |end| rest.len() - end - 1);
+        }
         match c {
-            _ if blank && quote.is_none() => {
+            _ if is_env_blank(c) && quote.is_none() && !in_run => {
                 if let Some(w) = word.take()
                     && push_grown(&mut words, w, m)
                 {
@@ -3782,7 +3817,7 @@ fn empty_vars(w: String, m: &mut ComputeBudget) -> String {
     }
     let mut out = String::with_capacity(w.len());
     // (a text for a shell has more than one word)
-    let ends = |c: char| c.is_whitespace() || ";&|()<>`'\"\\".contains(c);
+    let ends = |c| is_env_blank(c) || ";&|()<>`'\"\\".contains(c);
     for word in w.split_inclusive(ends) {
         let (folder, name) = word.split_at(word.rfind('/').unwrap_or(0));
         out.push_str(&show_vars(folder.to_string(), false, m));
@@ -3803,8 +3838,11 @@ fn var_fills_a_name(w: &str) -> bool {
             }))
 }
 
-/// What a word of more than one word has in it, for `env -S`.
-const TEXT: [char; 4] = [' ', '\t', '\n', '\\'];
+/// Whether `w` is no plain word for `env -S`: it splits it, or takes a quote
+/// out of it.
+fn is_a_text(w: &str) -> bool {
+    w.contains(|c| is_env_blank(c) || matches!(c, '\\' | '\'' | '"'))
+}
 
 /// **The rule for a word with a variable in the command's place**, behind
 /// `env` ([`read_env_options`]) and behind a wrapper ([`read_env_argv`]): a
@@ -3812,13 +3850,19 @@ const TEXT: [char; 4] = [' ', '\t', '\n', '\\'];
 /// start of its path, passes like the shell's `$X` (D-P019). The line is also
 /// read without the variable, so `${NOPE} sudo id` is denied. More words
 /// behind the variable are no path: with a `-` in `B`, `${B}S"rm -rf /etc"` is
-/// a text.
+/// a text. So may be `${B}Srm${C}/etc`: a second value may hold the blanks,
+/// if no `/` stands before it (`${D}/${SUB}/tool`). Values in a row are one
+/// (`${A}${B}/x` is `${X}/x`).
 /// (Once the reading of `env` is in doubt, or behind `flock` and `script`:
 /// [`asks_in_doubt`]. An assignment is no command, whatever its value.)
 fn unknown_command_asks(w: &str) -> bool {
     let (before, name) = w.split_once(VAR).unwrap_or((w, ""));
-    let behind = name.split_once(VAR_END).map_or("", |(_, behind)| behind);
-    let text = !behind.starts_with('/') && behind.contains(TEXT);
+    let mut behind = name.split_once(VAR_END).map_or("", |(_, behind)| behind);
+    while let Some(next) = behind.strip_prefix(VAR) {
+        behind = next.split_once(VAR_END).map_or("", |(_, behind)| behind);
+    }
+    let more = |c| VARS.contains(&c) || matches!(c, '$' | '`');
+    let text = !behind.starts_with('/') && (is_a_text(behind) || behind.contains(more));
     w.contains(VAR_AGAIN)
         || (var_fills_a_name(w) && !before.contains('='))
         || (before.is_empty() && text)
@@ -3850,11 +3894,9 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
         if spent(m, strings_bytes(argv).saturating_mul(2)) {
             return false;
         }
-        let Some(at) = argv.iter().position(|w| {
-            base(w, m) == "env"
-                || (has_command_substitution(w, m)
-                    && substituted_program(w, m).is_some_and(|name| base(&name, m) == "env"))
-        }) else {
+        let mut cache = LexCache::default();
+        let is_env = |w: &String| program_of(w, 0, &mut cache, m) == "env";
+        let Some(at) = argv.iter().position(is_env) else {
             return false;
         };
         argv[at + 1..].iter().any(|w| {
@@ -3979,12 +4021,7 @@ fn read_env_argv(
     // options behind the command too (`script`)
     let mut unsure = false;
     while let Some(w) = todo.pop() {
-        let name = if has_command_substitution(&w, m) {
-            substituted_program_at(&w, depth, cache, m)
-        } else {
-            None
-        };
-        let b = base(name.as_deref().unwrap_or(&w), m).into_owned();
+        let b = program_of(&w, depth, cache, m);
         if grow(&mut out, m) {
             return None;
         }
@@ -3994,14 +4031,14 @@ fn read_env_argv(
         if b == "env" {
             any_env = true;
             maybe_its = 0;
-            opaque |= read_env_options(&mut todo, &mut out, &mut state, cache, m);
+            opaque |= read_env_options(&mut todo, &mut out, &mut state, depth, cache, m);
             // (what it may be to `env` is read there)
             fixed = (!unsure).then_some(out.len());
         } else if unwraps(&b) {
             if any_env && wrapped.is_none() {
                 wrapped = Some(out.len());
             }
-            match pass_wrapper(&b, &mut todo, &mut out, &mut numbers, m) {
+            match pass_wrapper(&b, &mut todo, &mut out, &mut numbers, depth, cache, m) {
                 Some(n) => maybe_its = n,
                 None => break,
             }
@@ -4011,6 +4048,9 @@ fn read_env_argv(
         } else if maybe_its > 0 && b != "find" {
             maybe_its -= 1;
         } else if !gone {
+            // (`` `which sudo` `` in a text, cut at its blank: the shell's, or
+            // a plain sign when the text is in `'…'`)
+            opaque |= state.split && out.last().is_some_and(|w| w.split('`').count() % 2 == 0);
             break;
         }
         if m.is_exhausted() {
@@ -4079,7 +4119,7 @@ fn read_env_argv(
         // and it is read above)
         let carried = out[from - 1..]
             .iter()
-            .any(|w| matches!(&*base(w, m), "flock" | "script"));
+            .any(|w| matches!(&*program_of(w, depth, cache, m), "flock" | "script"));
         opaque |= later.iter().any(|w| match carried {
             true => asks_in_doubt(w),
             false => !is_option(w) && unknown_command_asks(w),
@@ -4089,7 +4129,7 @@ fn read_env_argv(
         let hides_none = !carried && first == command && a_path_from_a_variable(&out[first]);
         let options = later
             .iter()
-            .take_while(|w| hides_none && is_option(w) && !w.contains(TEXT));
+            .take_while(|w| hides_none && is_option(w) && !is_a_text(w));
         let mut entry = vec!["env".to_string()];
         // (the words before it are the wrapper's own: with it gone, only those
         // behind it take another place)
@@ -4214,7 +4254,7 @@ fn a_path_from_a_variable(w: &str) -> bool {
 /// 5 x`), or for an option that comes before it. (C skips any blank before a
 /// number, `isspace`: `timeout $'\n5' x` runs `x`.)
 fn may_be_number(w: &str) -> bool {
-    let w = w.trim_start_matches(|c: char| matches!(c, ' ' | '\t'..='\r' | '+'));
+    let w = w.trim_start_matches(|c| is_env_blank(c) || c == '+');
     let starts = |name: &str| w.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(name));
     w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | VAR | VAR_AGAIN))
         || starts("inf")
@@ -4249,6 +4289,8 @@ fn pass_wrapper(
     todo: &mut Vec<String>,
     out: &mut Vec<String>,
     numbers: &mut Vec<Number>,
+    depth: u8,
+    cache: &mut LexCache,
     m: &mut ComputeBudget,
 ) -> Option<usize> {
     let o = match b {
@@ -4286,7 +4328,7 @@ fn pass_wrapper(
             pass!();
         }
         if ends || !is_option(w_of(todo)) {
-            let runs = base(w_of(todo), m);
+            let runs = program_of(w_of(todo), depth, cache, m);
             let runs = runs == "find" || unwraps(&runs);
             // (`script CMD…`: read from FILE on too, as `dev` does)
             if runs && (maybe > 0 || b == "script") {
@@ -4439,12 +4481,12 @@ fn dash_is_a_flag(w: &str) -> bool {
 /// Whether the words behind `w` are read otherwise when a `-u` before it takes
 /// it for its value. Not a plain word, the command without the `-u`: `${A}
 /// make sudo id` passes like the shell's `$A make sudo id` (D-P019).
-fn may_be_taken(w: &str, m: &mut ComputeBudget) -> bool {
+fn may_be_taken(w: &str, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -> bool {
     w.is_empty()
         || w.starts_with('-')
         || w.contains('=')
         || w.contains(VARS)
-        || unwraps(&base(w, m))
+        || unwraps(&program_of(w, depth, cache, m))
 }
 
 /// The options and assignments of an `env`, for [`read_env_argv`]: takes
@@ -4456,6 +4498,7 @@ fn read_env_options(
     todo: &mut Vec<String>,
     out: &mut Vec<String>,
     state: &mut EnvState,
+    depth: u8,
     cache: &mut LexCache,
     m: &mut ComputeBudget,
 ) -> bool {
@@ -4643,7 +4686,8 @@ fn read_env_options(
                     moves!();
                 }
                 if passed && !doubt {
-                    if !ended && vanishes(&w) && todo.last().is_some_and(|v| may_be_taken(v, m)) {
+                    let next = todo.last().filter(|_| !ended && vanishes(&w));
+                    if next.is_some_and(|v| may_be_taken(v, depth, cache, m)) {
                         cache.env_takes = true;
                         if cache.env == EnvRead::Taken {
                             todo.pop();

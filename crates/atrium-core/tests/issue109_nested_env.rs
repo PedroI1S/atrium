@@ -1474,6 +1474,136 @@ fn a_text_behind_a_variable_is_no_path() {
     ]);
 }
 
+/// Review round 12, finding 2: `env` splits at six characters, and a second
+/// variable may hold them too.
+#[test]
+fn every_blank_makes_a_text_behind_a_variable() {
+    let mut lines = vec![];
+    for text in [
+        "${B}Srm@-rf@/etc",
+        "${B}Ssudo@/x",
+        "${B}=rm@-rf@/etc",
+        "${A} -u ${B}Srm@-rf@/etc",
+        "nohup env ${B}iSsudo@/x",
+        "time ${V}/x -c\"cat@y\"",
+    ] {
+        // (written, and as `env` spells them)
+        for blank in ["\\t", "\\n", "\\v", "\\f", "\\r", "${C}"] {
+            if !(blank == "${C}" && text.starts_with("time")) {
+                lines.push(format!("env -S '{}'", text.replace('@', blank)));
+            }
+        }
+        for blank in [" ", "\t", "\n", "\x0b", "\x0c", "\r"] {
+            let words = text.replace('"', "").replace('@', blank);
+            let (first, last) = words.rsplit_once("${").unwrap();
+            lines.push(match text.starts_with("time") {
+                true => format!("env -S 'time ${{V}}/x \"-ccat{blank}y\"'"),
+                false => format!("env -S '{first}\"${{{last}\"'"),
+            });
+        }
+    }
+    // a quote, or a variable of the inner text
+    lines.push("env -S '${B}S\"/usr/bin/\\\"sudo\\\"\" id'".into());
+    lines.push("env -S '${B}S\"/usr/bin/s\\${U}do\" id'".into());
+    lines.push("env -S \"\\${B}S$(cat f)/x\"".into());
+    check_all(lines.iter().map(|l| (l.as_str(), ASK)));
+    full_access_allows([
+        "env -S '${D}/${SUB}/tool x'",
+        "env -S '\"${D}/a b/${SUB}/tool\" x'",
+        "env -S '${ROOT}${SUFFIX}/bin/tool x'",
+        "env -S '${A}${B} make'",
+        "env -S 'time ${V}/java -cp${P} -jar x.jar'",
+    ]);
+}
+
+/// Review round 12, findings 1 and 3: a program that a command substitution
+/// names is that program in every reading.
+#[test]
+fn a_substituted_name_is_the_name_in_every_reading() {
+    let forms = [
+        "\"$(which @)\"",
+        "\"$(command -v @)\"",
+        "\"$(type -p @)\"",
+        "\"$(echo @)\"",
+        "\"`which @`\"",
+        "\"$(brew --prefix)/bin/@\"",
+        "\"$(which /usr/bin/@)\"",
+        "$(which @)",
+    ];
+    let mut lines = vec![];
+    for form in forms {
+        let name = |n: &str| form.replace('@', n);
+        // the options behind `script` and `flock` may hold a command
+        for wrapper in ["script", "flock"] {
+            for before in ["", "${A} ", "nohup ", "\"$(which env)\" "] {
+                for option in ["-cs${U}do", "-c${U}", "--command=s${U}do"] {
+                    let wrapper = name(wrapper);
+                    let line = format!("env -S '{before}{wrapper} /tmp/f ${{V}}/x {option}'");
+                    lines.push((line, ASK));
+                }
+            }
+        }
+        // each wrapper that `${A}` may take
+        for wrapper in [
+            "nohup", "nice", "setsid", "command", "builtin", "busybox", "toybox", "unbuffer",
+            "arch", "ionice", "time", "xargs", "env",
+        ] {
+            for before in ["", "\"$(which env)\" "] {
+                let wrapper = name(wrapper);
+                lines.push((
+                    format!("env -S '{before}${{A}} {wrapper} ${{V}}/tmp sudo id'"),
+                    PRIV,
+                ));
+                lines.push((
+                    format!("env -S '{before}${{A}} {wrapper} ${{V}}/tmp s${{U}}do id'"),
+                    ASK,
+                ));
+            }
+        }
+        // behind a value that may be there or not, with options of its own
+        let env = name("env");
+        for wrapper in ["time -o ${O}", "xargs -I ${R}"] {
+            let line = format!("env -S '{wrapper} {env} -S \"s${{U}}do id\"'");
+            lines.push((line, ASK));
+        }
+        // the command itself, in each of the three readings
+        let sudo = name("sudo");
+        for before in ["-u N", "${A}", "${A} -u", "-u N nohup"] {
+            lines.push((format!("env -S '{before} {sudo} id'"), PRIV));
+        }
+    }
+    let w = World::new();
+    let mut wrong = vec![];
+    for (line, want) in &lines {
+        let v = w.verdict(Preset::FullAccess, line);
+        if v != *want && (*want != ASK || v != PRIV) {
+            wrong.push(format!("{v}, not {want}: {line}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A substitution without quotes in a text is one word, as the shell runs it
+/// before `env` splits the text. With `` ` `` it may be a plain sign.
+#[test]
+fn a_substitution_in_a_text_is_one_word() {
+    check_all([
+        ("env -S \"-u N $(which sudo) id\"", PRIV),
+        ("env -S \"-u N $(which env) -S 'sudo id'\"", PRIV),
+        ("env -S \"-u $(id -un) sudo id\"", PRIV),
+        ("env -S '-i --s \"$(which sudo)\" id'", PRIV),
+        ("env -S \"-u N `which sudo` id\"", ASK),
+        ("env -S \"\\${A} `which nohup` \\${V}/tmp sudo id\"", ASK),
+    ]);
+    full_access_allows([
+        "env -S \"make -j$(sysctl -n hw.ncpu) all\"",
+        "env -S \"$(git rev-parse --show-toplevel)/bin/x a b\"",
+        "env -S \"PATH=$(pwd)/bin:$(dirname $(which node)) node x.js\"",
+        "env -S \"node `pwd`/x.js\"",
+        "env -S \"make -j`sysctl -n hw.ncpu`\"",
+    ]);
+}
+
 /// Review round 10, finding 2: `${V}/bin/java` behind a wrapper that takes no
 /// option with a path in it is the command (D-P019), whatever follows.
 #[test]
