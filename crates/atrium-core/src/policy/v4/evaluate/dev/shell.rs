@@ -3553,9 +3553,12 @@ const VAR_END: char = '\u{FDD2}';
 const VARS: [char; 2] = [VAR, VAR_AGAIN];
 
 /// Whether `HOME` and `PWD` surely hold the folders they held before the
-/// line, in the first text of the `env` that `argv` runs. The caller knows
-/// that `argv` is the first command of `line`, not in a loop or a function,
-/// and has no assignment. What is left that could change them:
+/// line, in the first text of the `env` that `argv` runs. (With `HOME=A=` the
+/// word `${HOME}/x` is an assignment, and the next one the command. Taken for
+/// any other variable, it would make a tool in the home folder ask whenever
+/// one of its arguments has a variable too.) The caller knows that `argv` is
+/// the first command of `line`, not in a loop or a function, and has no
+/// assignment. What is left that could change them:
 /// - what the shell expands in it, also behind the text: so there is nothing
 ///   but `$NAME` and `${NAME}` in the line (no `${X:=…}`), and no `(` (zsh
 ///   runs code in a glob's `*(e:…:)`). A number may still get in
@@ -3764,32 +3767,16 @@ fn var_fills_a_name(w: &str) -> bool {
             }))
 }
 
-/// **Pedro's choice (issue 109).** Whether a line asks under Full Access when
-/// the command itself is a variable that `env -S` fills in (`env -S
-/// '${EDITOR} x.txt'`). `false` lets it through, as `dev` does with the
-/// shell's own `$EDITOR x.txt` (D-P003). Either way the line is also read
-/// without the variable, so `s${NOPE}udo id` and `${NOPE} sudo id` are
-/// denied, and one with the variable in the middle of the name still asks.
-const UNKNOWN_COMMAND_ASKS: bool = true;
-
 /// **The rule for a word with a variable in the command's place**, behind
-/// `env` ([`read_env_options`]) and behind a wrapper ([`read_env_argv`]).
+/// `env` ([`read_env_options`]) and behind a wrapper ([`read_env_argv`]): a
+/// variable inside the name makes the line ask. A whole word (`${X}`), or the
+/// start of its path, passes like the shell's `$X` (D-P019). The line is also
+/// read without the variable, so `${NOPE} sudo id` is denied.
 /// (Once the reading of `env` is in doubt, or behind `flock` and `script`:
-/// [`asks_in_doubt`].)
-/// - A variable inside the name always makes the line ask.
-/// - A whole word (`${X}`), or the start of its path, does so too
-///   (`UNKNOWN_COMMAND_ASKS`), but not in the `Unset` reading of `env`'s own
-///   words (`unset`), however many variables come before it: there it is
-///   the command only if those have certain values (`-u ${NAME} make ${X}`,
-///   `/a/${V}/b /c/${W}/d ${X}`), and it passes like the shell's `$X`
-///   (D-P003).
-///
-/// (An assignment is no command, whatever its value.)
-fn unknown_command_asks(w: &str, unset: bool) -> bool {
+/// [`asks_in_doubt`]. An assignment is no command, whatever its value.)
+fn unknown_command_asks(w: &str) -> bool {
     w.contains(VAR_AGAIN)
-        || (w.contains(VAR)
-            && !w.split(VAR).next().unwrap_or("").contains('=')
-            && (var_fills_a_name(w) || (UNKNOWN_COMMAND_ASKS && !unset && w.starts_with(VAR))))
+        || (var_fills_a_name(w) && !w.split(VAR).next().unwrap_or("").contains('='))
 }
 
 /// **The rule for a word with a variable in doubt** ([`read_env_argv`]): it
@@ -3860,8 +3847,8 @@ pub(super) fn env_reads_more(units: &[Unit], m: &mut ComputeBudget) -> bool {
 /// there is no cap on the depth to note.
 ///
 /// **Variables.** An unknown one that may change the command is noted in
-/// `left_out`, so the line asks everywhere: in the place of an option or of
-/// the command's name (`UNKNOWN_COMMAND_ASKS`), or split again by a later
+/// `left_out`, so the line asks everywhere: in the place of an option, inside
+/// the command's name ([`unknown_command_asks`]), or split again by a later
 /// `-S`. In the value of an option it may only be there or not, and before a
 /// plain program name (`/opt/${V}/node`) only make the word an assignment:
 /// `EnvRead::Unset` reads those. Two readings tell all of them absent from
@@ -4002,9 +3989,7 @@ fn read_env_argv(
     let own_words = from..out.len().min(command + 1);
     let filled = || own_words.clone().filter(|&k| out[k].contains(VARS));
     let split_again = filled().any(|k| out[k].contains(VAR_AGAIN));
-    let unknown_name = out
-        .get(command)
-        .is_some_and(|w| unknown_command_asks(w, unset));
+    let unknown_name = out.get(command).is_some_and(|w| unknown_command_asks(w));
     if unknown || split_again || unknown_name || !words.ends_with(&eff) {
         opaque = true;
     }
@@ -4025,8 +4010,8 @@ fn read_env_argv(
             .iter()
             .any(|w| matches!(&*base(w, m), "flock" | "script"));
         opaque |= later.iter().any(|w| match carried {
-            true => asks_in_doubt(w) || (UNKNOWN_COMMAND_ASKS && w.contains(VAR)),
-            false => !is_option(w) && unknown_command_asks(w, false),
+            true => asks_in_doubt(w),
+            false => !is_option(w) && unknown_command_asks(w),
         });
         let mut entry = vec!["env".to_string()];
         for (k, w) in words.iter().enumerate().skip(from) {
@@ -4470,7 +4455,7 @@ fn read_env_options(
                 (true, _) => asks_in_doubt(&w),
                 (_, true) => w.contains(VAR_AGAIN) || !value || text,
                 // in the place of the command
-                _ => unknown_command_asks(&w, unset),
+                _ => unknown_command_asks(&w),
             };
             if option && !doubt {
                 // `-u${X}`: the next word is its value when `X` is unset

@@ -292,27 +292,42 @@ fn the_text_is_read_as_env_reads_it() {
 }
 
 /// A variable whose value Atrium doesn't know, where it may change the
-/// command: an Ask under Full Access too, never remembered.
+/// command: an Ask under Full Access too, never remembered. One that is the
+/// command passes there, like the shell's `$X` (D-P019).
 #[test]
-fn an_unknown_variable_that_may_be_the_command_asks() {
+fn an_unknown_variable_that_may_change_the_command_asks() {
     check_all(
         [
-            "env -S '${CMD} id'",
-            r#"env -S "${CMD}""#,
             r#"env -S '-${X} "rm -rf /"'"#,
             "env -S '-S${X} make'",
             r#"env -S '-S "A=${X} make"'"#,
-            "env -S 'nohup ${X} id'",
+            r#"env -S '-S "${X} make"'"#,
             // the variable may be an option that takes `kill`
             "env -S 'timeout ${T} kill 5 sudo id'",
-            "SHELL=sudo env -S '${SHELL} id'",
-            r#"export HO""ME='-Ssudo id '; env -S '${HOME}/x'"#,
-            // (also ordinary lines: named in the handoff)
-            "env -S '${EDITOR} x.txt'",
-            "env -S '${VIRTUAL_ENV}/bin/python x.py'",
+            // a part of the name
+            "env -S 'x${U}do id'",
+            "env -S '${A}${B}do id'",
+            "env -S '/usr/bin/${X} id'",
+            "env -S 'nohup x${U}do id'",
         ]
         .map(|l| (l, ASK)),
     );
+    // (read without it too)
+    check_all(["env -S '${X} sudo id'", "env -S '${X}/x sudo id'"].map(|l| (l, PRIV)));
+    full_access_allows([
+        "env -S '${CMD} id'",
+        r#"env -S "${CMD}""#,
+        "env -S 'nohup ${X} id'",
+        "SHELL=sudo env -S '${SHELL} id'",
+        "env -S '${EDITOR} x.txt'",
+        "env -S '${VIRTUAL_ENV}/bin/python x.py'",
+        "env -S '${A}/${B}/x y'",
+        // behind a wrapper's variable too
+        "env -S 'timeout ${T} 5 ${CMD}'",
+        "env -S 'timeout ${T} 5 make ${X}'",
+        "env -S 'xargs -I ${R} R ${CMD} id'",
+        "env -S 'flock ${L} make ${X}'",
+    ]);
 }
 
 /// The places of the issue's comment where a reading ended early without a
@@ -451,15 +466,16 @@ fn a_known_folder_is_known_only_where_a_path_starts() {
 
 /// Review round 3: they are known only when nothing in the line can have
 /// changed them, whatever the ways are: in the first text of the `env` that
-/// is the line's first command.
+/// is the line's first command. With `HOME=A=` the word `${HOME}/x` is an
+/// assignment, and what is behind it runs.
 #[test]
 fn a_folder_is_known_only_in_the_first_command() {
-    let x = "env -S '${HOME}/x'";
+    let x = "env -S '${HOME}/x sudo id'";
     let mut lines: Vec<String> = [
         // not the first command (each of these can set it, or could)
-        "X=HOxME; export ${X/x/}='-Ssudo id #'; @",
-        "X=HO; print -rv ${X}ME '-Ssudo id #'; @",
-        "X=HO; print -rv${X}ME '-Ssudo id #'; @",
+        "X=HOxME; export ${X/x/}=A=; @",
+        "X=HO; print -rv ${X}ME A=; @",
+        "X=HO; print -rv${X}ME A=; @",
         "printf -v${X}ME %s x; @",
         "</dev/null . /tmp/s; @",
         "2>/dev/null . /tmp/s; @",
@@ -470,18 +486,18 @@ fn a_folder_is_known_only_in_the_first_command() {
         "trap \"$X\" DEBUG; @",
         "declare -n r=${X}ME; r=x; @",
         "read $N; @",
-        "export HO{ME,}=x; @",
-        "HOME=x; @",
+        "export HO{ME,}=A=; @",
+        "HOME=A=; @",
         "echo a; @",
         "env -S '${HOME}/x'; export \"$X\"; @",
         // it may run again, or later
         "while @; do export \"$X\"; done",
         "f() { @; }; export \"$X\"; f",
-        "for HOME in '-Ssudo id #'; @",
+        "for HOME in A=; @",
         "case x in x) @;; esac",
         "{ @; }",
         // the command's own assignment
-        "HOME=x @",
+        "HOME=A= @",
         // what the shell expands in the command, also behind the text
         "@ \"${(P)N::=x}\"",
         "@ \"${(e)Y}\"",
@@ -491,29 +507,47 @@ fn a_folder_is_known_only_in_the_first_command() {
         // the words before the text
         "xargs -I OME @",
         "nohup xargs -I OME @",
-        "arch -e HOME=x @",
-        "env HOME=x @",
-        "env ${X/x/}=x @",
+        "arch -e HOME=A= @",
+        "env HOME=A= @",
+        "env ${X/x/}=A= @",
         "env -i @",
     ]
     .map(|l| l.replace('@', x))
     .to_vec();
     lines.extend(
         [
-            "env -i -S '${HOME}/x'",
-            "env -iS '${HOME}/x'",
-            "env - -S '${HOME}/x'",
-            "env -S 'HOME=x env' -S '${HOME}/x'",
+            "env -i -S '${HOME}/x sudo id'",
+            "env -iS '${HOME}/x sudo id'",
+            "env - -S '${HOME}/x sudo id'",
+            "env -S 'HOME=A= env' -S '${HOME}/x sudo id'",
             // a later text
-            "env -S 'HOME=x env -S \"\\${HOME}/x\"'",
-            "env -S '-i env -S \"\\${HOME}/x\"'",
+            "env -S 'HOME=A= env -S \"\\${HOME}/x sudo id\"'",
+            "env -S '-i env -S \"\\${HOME}/x sudo id\"'",
             // a text of another shell
-            "sh -c 'export \"$1\"; env -S \"\\${HOME}/x\"' sh \"$X\"",
+            "sh -c 'export \"$1\"; env -S \"\\${HOME}/x sudo id\"' sh \"$X\"",
         ]
         .map(str::to_string),
     );
-    check_all(lines.iter().map(|l| (l.as_str(), ASK)));
+    check_all(lines.iter().map(|l| (l.as_str(), PRIV)));
+    // (known or not, a path in it is read)
+    check_all(
+        [
+            "env -S 'cat ${HOME}/.ssh/id_rsa'",
+            "A=1 env -S 'cat ${HOME}/.ssh/id_rsa'",
+            "env -S '-u ${A} make ${B} cat ${HOME}/.ssh/id_rsa'",
+            "echo a; env -S 'timeout ${T} 5 cat ${HOME}/.ssh/id_rsa'",
+            r#"env -S 'env -S "cat ${HOME}/.ssh/id_rsa"'"#,
+        ]
+        .map(|l| (l, CRED)),
+    );
     full_access_allows([
+        // (two arguments of a program)
+        "env -S '${HOME}/x sudo id'",
+        "env -S '${HOME}/bin/tool x${Y}.js -o ${HOME}/o'",
+        "env -S '${PWD}/bin/vite x' | env -S 'nice -n ${N} tee log'",
+        // (D-P019, whatever it holds)
+        "HOME=x; env -S '${HOME}/x'",
+        "git pull && env -S '${PWD}/bin/vite build'",
         "env -S'${HOME}/bin/tool x'",
         "env -vS '${PWD}/bin/tool x'",
         "env --split-string '${HOME}/bin/tool x'",
@@ -541,12 +575,11 @@ fn a_variable_of_a_wrapper_may_move_the_command() {
             "env -S 'timeout ${T} 5 env -S \"-S \\\"sudo id\\\"\"'",
             PRIV,
         ),
-        ("env -S 'timeout ${T} 5 ${CMD}'", ASK),
         // (`-s` in the variable takes the signal's name)
         ("env -S 'timeout ${T} kill 5 g${X}it push -f'", ASK),
-        // (round 4: no word with a variable is taken for harmless)
+        // (round 4: only a whole variable is taken for harmless)
         ("env -S 'flock ${L} make -j${J}'", ASK),
-        ("env -S 'flock ${L} make ${X}'", ASK),
+        // (an option of `script` that isn't known)
         ("env -S 'script -o ${A} 0 f ${X}'", ASK),
         ("env -S '-u${A} -u${B} node --config=${X}'", ASK),
         // (`flock` knows `-v`)
@@ -1221,17 +1254,15 @@ fn an_unknown_option_asks_only_with_a_variable() {
 }
 
 /// Review round 2: a variable inside a word that may be the command's name
-/// asks, and so does a whole word that isn't behind one variable only.
+/// asks, and so does a line with two option values that may be gone.
 #[test]
 fn a_variable_that_may_be_a_part_of_the_name_asks() {
     check_all([
         ("env -S '-u ${NOPE} make r${M} -rf /'", ASK),
         ("env -S '/opt/${V}/bin/node s${U}do id'", ASK),
         ("env -S 'xargs -I ${NOPE} R g${I}t push -f'", ASK),
-        ("env -S 'xargs -I ${NOPE} R ${CMD} id'", ASK),
         ("env -S '-u${A} -u FOO -u${B} X ${Y} id'", ASK),
         ("env -S '-u ${NAME} node x${Y}.js'", ASK),
-        ("env -S 'timeout ${T} 5 make ${X}'", ASK),
         // (in doubt without the variables: `env` would split the text)
         ("env -S '-u ${NAME} git ${X} log -S \"a b\" --stat'", ASK),
     ]);
