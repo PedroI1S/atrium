@@ -2465,7 +2465,17 @@ fn i109_the_split_words_take_the_place_of_the_text() {
             "env -u N -Z -Sc d a b",
         ),
         ("env -S '-u ${X} N -iu ${X} y'", "env -u N -Z -u y"),
-        ("env -S '-u ${X} N --uns ${X} y'", "env -u N -Z --unset y"),
+        ("env -S '-u ${X} N --uns ${X} y'", "env -u N -Z --uns y"),
+        ("env -S '-u ${X} N --u ${X} y'", "env -u N -Z --unset y"),
+        // (the folder of a path stays as written)
+        (
+            "env -S '-u ${X} N -q ${X}/a${X}b/c${X}d'",
+            "env -u N -q ${X}/a${X}b/cd",
+        ),
+        (
+            r#"env -S '-u ${X} N -q "${X}a ${X}/b" "x;${X}a;/b" -${X}S/b'"#,
+            "env -u N -q a ${X}/b x;a;/b -S/b",
+        ),
         ("env -S '-u ${X} N -L ${X} y'", "env -u N -Z -L y"),
         ("env -S '-u N a${X}b ${X}'", "env -u N ab ${X}"),
         ("env -S '-u ${X} N ab ${X}'", "env -u N ab ${X}"),

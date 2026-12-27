@@ -321,6 +321,9 @@ fn an_unknown_variable_that_may_change_the_command_asks() {
             "env -S 'xargs ${V}/bin/python rm -rf /'",
             "env -S 'timeout 5 ${V}/x \"sudo\" id'",
             "env -S 'nice -n 5 ${V}/x s${U}do id'",
+            "env -S 'flock /tmp/l ${X} git status'",
+            "env -S 'xargs -i/tmp/x ${X} git status'",
+            "env -S 'timeout -k ${K} 5 git status'",
         ]
         .map(|l| (l, ASK)),
     );
@@ -328,6 +331,12 @@ fn an_unknown_variable_that_may_change_the_command_asks() {
         "env -S 'nohup ${VIRTUAL_ENV}/bin/python x.py'",
         "env -S 'timeout ${T} ${V}/bin/node x.js'",
         "env -S 'xargs -n ${N} /opt/${V}/bin/node --port=${P} x.js'",
+        // (round 8: what is before it is the wrapper's own, a path too)
+        "env -S 'flock /tmp/l ${EDITOR} x.txt'",
+        "env -S 'flock /tmp/l ${VIRTUAL_ENV}/bin/python x.py'",
+        "env -S 'xargs -a /tmp/list ${EDITOR} x.txt'",
+        "env -S 'time -o /tmp/t ${EDITOR} x.txt'",
+        "env -S 'timeout -k /tmp/x 5 ${EDITOR} x.txt'",
         "env -S '${CMD} id'",
         r#"env -S "${CMD}""#,
         "env -S 'nohup ${X} id'",
@@ -1103,13 +1112,109 @@ fn a_dash_that_only_some_builds_take_for_a_flag_asks() {
         "env -S '-u ${N} pip install --user ${X}'",
         // (behind the options it is a program's name)
         "env -S 'A=1 --iSx y'",
-        // (a long option for GNU's: issue 134)
-        "env --unset NODE_OPTIONS -S 'node x.js'",
-        "env --unset=NODE_OPTIONS -S 'node x.js'",
         // (no build gets through these)
         "env -S '-u ${N} git ${X} --all --amend --author x --version'",
         "env -S '-u ${N} grep ${X} --ignore-case --include x --verbose'",
         "env -S '-u ${N} npm ${X} --install --value x --path x --config x'",
+    ]);
+}
+
+/// Review round 8, finding 1: `--unset NAME` is two words for GNU's `env`,
+/// and one for macOS and FreeBSD (`-u` with `nset`, as the shortened forms),
+/// so `NAME` is the next option or the command there.
+#[test]
+fn an_unset_without_a_sign_is_one_word_on_some_builds() {
+    let mut lines = vec![];
+    for name in ["--un", "--uns", "--unse", "--unset"] {
+        for (text, id) in [
+            (r#"-S "rm -rf /""#, RM),
+            (r#"-S "sudo id""#, PRIV),
+            ("sudo id", PRIV),
+            ("-C / rm -rf tmp", RM),
+            ("s${U}do id", ASK),
+            ("-${X} \"rm -rf /\"", ASK),
+            ("NODE_OPTIONS node x.js", ASK),
+        ] {
+            lines.push((format!("env -S '{name} {text}'"), id));
+            lines.push((format!("env -S '- {name} {text}'"), id));
+        }
+        for text in ["-S", "-u A -S", "-i -vS", "--split-string", "A --unset -S"] {
+            lines.push((format!(r"env {name} {text} 'sudo\_id'"), PRIV));
+            lines.push((format!(r"env - {name} {text} 'sudo\_id'"), PRIV));
+        }
+        lines.push((format!("env {name} NODE_OPTIONS -S 'node x.js'"), ASK));
+        lines.push((format!("env - {name} A -i -S 'node x.js'"), ASK));
+        lines.push((format!("env -S '{name}' sudo id"), PRIV));
+        lines.push((format!("env -S 'env {name} sudo id'"), PRIV));
+        lines.push((format!("env -S '-u ${{A}} {name} ${{B}} sudo id'"), PRIV));
+        lines.push((format!("env -S '{name}'"), ASK));
+    }
+    check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
+    full_access_allows([
+        // two words, or one, everywhere
+        "env --u NODE_OPTIONS -S 'node x.js'",
+        "env --unset=NODE_OPTIONS -S 'node x.js'",
+        "env --uns=NODE_OPTIONS -S 'node x.js'",
+        // no `-S` of `env`'s: as on `dev` (issue 134)
+        "env --unset NODE_OPTIONS make",
+        "env --unset A -- make",
+        "env --unset A a.b=1 make",
+        "env --unset -u A -- make",
+        "env --unset HTTP_PROXY --unset HTTPS_PROXY curl -fsSL https://e.com",
+        "env --unset A git log -S foo",
+        "env -S 'node x.js' && env --unset A -- make",
+        // behind the options, or in doubt without the variables
+        "env -S '-- --unset make'",
+        "env -S 'A=1 --unset make'",
+        "env -S '-u ${N} git ${X} config --unset user.name'",
+        "env -S 'git config --unset user.name'",
+    ]);
+}
+
+/// Review round 8, from the comparison: a variable in an argument has nothing
+/// to do with one before the command, so it doesn't make the line denied.
+#[test]
+fn a_variable_in_an_argument_is_read_as_the_shells() {
+    full_access_allows([
+        "env -S '-u ${NAME} rm -rf ${BUILD}/x'",
+        "env -S '-u${NAME} rm -rf ${BUILD}/x'",
+        "env -S '-i -u ${NAME} rm -r -- ${BUILD}/x'",
+        "env -S '-u ${NAME} rm -rf sub \"${BUILD}/x y\"'",
+        "timeout 5 env -S '-u ${NAME} rm -rf ${BUILD}/x'",
+        "env -S '-u ${NAME} rm -rf ${BUILD}/x' y",
+        "env -S 'nice -n ${N} rm -rf ${BUILD}/x'",
+        "env -S 'nice -n ${N} rm -rf ${BUILD}/'",
+        "env -S '-u ${NAME} mv -f a ${D}/etc/passwd'",
+        "env -S '-u ${NAME} node -r ./src/${D}/x.js y'",
+        "env -S '-u ${NAME} make -j${J} install'",
+        "env -S '-u ${NAME} make -j${J} -f ${D}/x'",
+    ]);
+    check_all([
+        // in doubt it asks, and isn't denied
+        ("env -S '-u ${A} -u ${B} rm -rf ${BUILD}/x'", ASK),
+        ("env -S '-u ${A} make ${B} rm -rf ${BUILD}/x'", ASK),
+        ("env -S '-u ${A} make ${B} dd of=${D}/dev/sda'", ASK),
+        ("env -S 'flock ${L} rm -rf ${BUILD}/x'", ASK),
+        ("env -S '-u ${NAME} rm -rf ${BUILD}/*'", ASK),
+        // a variable inside a name
+        ("env -S '-u ${NAME} X -q s${U}do id'", ASK),
+        // (`-u` in the first one takes the `-q`)
+        ("env -S '${A} -q flock l --command=s${U}do'", ASK),
+        ("env -S '${A} -j${J} flock l --command=s${U}do'", ASK),
+        ("env -S '- -u ${A} X -q flock l --command=s${U}do'", ASK),
+        ("env -S '- -u ${A} X -j${J} flock l --command=s${U}do'", ASK),
+        // what is denied without the variable
+        ("env -S '-u ${NAME} rm -rf ${BUILD}/x /'", RM),
+        ("env -S '-u ${NAME} rm -rf /${X}'", RM),
+        ("env -S '-u ${NAME} rm -rf ~/${X}'", RM),
+        ("env -S '-u ${A} make sudo id'", PRIV),
+        ("env -S '-u ${A} make ${B} ${C}/sudo id'", PRIV),
+        ("env -S '-u ${A} make ${B} ${C}/s${U}udo id'", PRIV),
+        ("env -S '-u ${A} make ${B} s${U}udo id'", PRIV),
+        ("env -S '-u ${A} make ${B} sh -c \"${C}sudo </x id\"'", PRIV),
+        ("env -S '-u ${A} make ${B} sh -c \"${C} sudo rm /x\"'", PRIV),
+        ("env -S '-u ${A} make ${B} -${C}C/ rm -rf tmp'", RM),
+        ("env -S '-u ${A} make ${B} ${C}-C/ rm -rf tmp'", RM),
     ]);
 }
 
