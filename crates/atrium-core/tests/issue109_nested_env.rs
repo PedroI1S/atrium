@@ -1562,6 +1562,7 @@ fn a_substituted_name_is_the_name_in_every_reading() {
         }
         // behind a value that may be there or not, with options of its own
         let env = name("env");
+        lines.push((format!("{env} -S 's${{U}}do id'"), ASK));
         for wrapper in ["time -o ${O}", "xargs -I ${R}"] {
             let line = format!("env -S '{wrapper} {env} -S \"s${{U}}do id\"'");
             lines.push((line, ASK));
@@ -1600,6 +1601,7 @@ fn a_substitution_in_a_text_is_one_word() {
         "env -S \"$(git rev-parse --show-toplevel)/bin/x a b\"",
         "env -S \"PATH=$(pwd)/bin:$(dirname $(which node)) node x.js\"",
         "env -S \"node `pwd`/x.js\"",
+        "env -S \"`pwd`/bin/x a\"",
         "env -S \"make -j`sysctl -n hw.ncpu`\"",
     ]);
 }
