@@ -1566,6 +1566,8 @@ fn a_program_in_a_folder_is_no_option_of_most_wrappers() {
             "${V}/x -Scat\\\\_y",
         ],
     );
+    // (a value of the wrapper's, not the program)
+    ask(&["time -o", "stdbuf -o"], &["${V}/x -pv make"]);
     // (the first wrapper may still read options, or have taken `nohup`)
     ask(
         &["flock /tmp/l nohup", "flock /tmp/l nohup env"],

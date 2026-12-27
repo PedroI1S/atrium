@@ -2755,6 +2755,7 @@ fn i109_the_reserve_reads_nested_texts_too() {
     for (line, id) in [
         (r#"env -S '-S "sudo id"'"#, "privilege-escalation"),
         ("env -S 's${X}udo id'", "privilege-escalation"),
+        ("env -S '${A} -u sudo id'", "privilege-escalation"),
         (r#"env -S '-S "rm -rf /"'"#, "recursive-delete-outside-cwd"),
         (
             r#"env -S '-S "cat ~/.local/share/atri\"um\"/x"'"#,
@@ -2786,7 +2787,7 @@ fn i109_the_reserve_reads_nested_texts_too() {
 #[test]
 fn i109_the_third_reading_waits_for_the_others() {
     let long = format!("env -S '${{A}} -u x' {}", "a ".repeat(300));
-    let hidden = r#"env -S '-S "sudo id"'"#.to_string();
+    let hidden = "env -S 's${X}udo id'".to_string();
     let run = |lines: &[String], m: &mut ComputeBudget| {
         let mut out = vec![];
         let (kind, hooks) = (ToolKind::Execute, Hooks::default());
@@ -2810,11 +2811,38 @@ fn i109_the_third_reading_waits_for_the_others() {
             run(lines, m);
         })
     };
-    let both = [long.clone(), hidden];
-    let (all, first) = (cost(&both), cost(&[long]));
-    // (what is missing is more than the second text needs)
-    let mut m = ComputeBudget::new(first, usize::MAX / 4);
-    assert!(run(&both, &mut m), "{first} of {all}");
+    // (`uu` is a plain word: no third reading)
+    let two = long.replace(" -u ", " uu ");
+    let (both, without) = ([long, hidden.clone()], [two.clone(), hidden]);
+    // the reserve: what suffices without a third reading does with it
+    let (all, less) = (cost(&both), cost(&without));
+    assert!(all > less + less / 10, "{all}, {less}");
+    let mut m = ComputeBudget::new(less + less / 50, usize::MAX / 4);
+    assert!(run(&both, &mut m), "{less} of {all}");
+
+    // the call's own pass: whatever its budget is, the deny is found as soon
+    // as without a third reading
+    let hit = |long: &str, units: u64| {
+        let mut m = ComputeBudget::new(units, usize::MAX / 4);
+        let (mut out, hooks) = (vec![], Hooks::default());
+        let lines = [long.to_string(), both[1].clone()];
+        let kind = ToolKind::Execute;
+        let _ = check_command(
+            &lines,
+            &[],
+            b"/h/u",
+            kind,
+            &protected(),
+            &hooks,
+            &mut m,
+            &mut out,
+        );
+        out.iter()
+            .any(|p| matches!(p.outcome, PartOutcome::HardDenyHit(_)))
+    };
+    let least = |long: &str| (1..400).find(|k| hit(long, k * all / 100));
+    let (three, two) = (least(&both[0]).unwrap(), least(&two).unwrap());
+    assert!(three <= two + 2, "{three}, {two}");
 }
 
 /// Issue 109 (review round 1): any number of plain wrappers is read through,
