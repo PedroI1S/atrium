@@ -1319,6 +1319,14 @@ fn a_variable_may_shift_a_row_of_options() {
         "-S-u -u -q",
         "-S-S-u -u -q",
         "--split=-u -u -q",
+        "-u -S\"-u\" -q",
+        "-u -${B}x -q",
+        // as a `-u` it takes the `B=1` or the `--`, and nothing is over then
+        "B=1 -u -q",
+        "B=1 --chdir -q",
+        "B=1 --",
+        "-- --",
+        "-u -u B=1 -i -u -q",
     ];
     let mut lines = vec![];
     for way in ["${A}", "-i ${A}", "nohup env ${A}"] {
@@ -1331,6 +1339,9 @@ fn a_variable_may_shift_a_row_of_options() {
             "-u -u -u B=1 --split-string=make",
             "-S \"make B=1\"",
             "-S\"make all\"",
+            "-u -S\"-u x\"",
+            "-u --split-string=\"-u x\"",
+            "B=1 -u x",
         ] {
             lines.push((format!("env -S '{way} {row} sudo id'"), PRIV));
         }
@@ -1358,7 +1369,12 @@ fn a_variable_may_shift_a_row_of_options() {
         "env -S '${CC} -L . -lfoo -o ${OUT}/x x.c'",
         "env -S '${CC} -S x.c -o ${OUT}/x.s'",
         "env -S '${SORT} -u -S 2G ${D}/x'",
+        "env -S '${RG} -u -i -n foo ${D}/src'",
         "env -S '${EDITOR} -- ${D}/x.txt'",
+        // no `env` gets past these
+        "env -S '${EDITOR} -- -x ${D}/x.txt'",
+        "env -S '${MAKE} V=1 -j8 ${D}/x'",
+        "env -S '${MAKE} V=1 --jobs=8 ${D}/x'",
         // the start of a path is no `-u`
         "env -S '${T}/rg -u -u -q ${D}/x'",
         "env -S '${PYTHON} -u ${D}/x.py -q y'",
@@ -1482,7 +1498,9 @@ fn an_option_behind_a_variable_command_is_its_own() {
     }
     full_access_allows(allowed);
     check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
-    check_all([(r#"env -S '-S "A=1 \${MAKE} -j\${J}"'"#, ASK)]);
+    // (its value is split again there)
+    check_all([(r#"env -S '-S "A=1 \${MAKE} -j${J}"'"#, ASK)]);
+    full_access_allows([r#"env -S '-S "A=1 \${MAKE} -j\${J}"'"#]);
 }
 
 /// Review round 6, finding 3: the program that downloads is found in any
