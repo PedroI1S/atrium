@@ -2441,8 +2441,30 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         ("env -Z -S 'a ${X}'", true),
         ("sh -c 'env -S \"\\${X}\"'", true),
     ] {
-        let (_, more) = shell::lex_as(line, EnvRead::Kept, &mut budget());
-        assert_eq!(more, vars, "{line}");
+        let (_, next) = shell::lex_as(line, EnvRead::Kept, &mut budget());
+        assert_eq!(next, vars.then_some(EnvRead::Unset), "{line}");
+    }
+    // And the third one when a whole variable may take a word that counts.
+    for (line, takes) in [
+        ("env -S '${X} -u a'", true),
+        ("env -S '- ${X} --'", true),
+        ("env -S '${X} A=1'", true),
+        ("env -S '${X} ${Y}'", true),
+        ("env -S '${X} \"\" a'", true),
+        ("env -S '${X} /bin/nohup a'", true),
+        ("nohup env -S 'env ${X} -q'", true),
+        ("env -S '${X} make -j8'", false),
+        ("env -S '${X}'", false),
+        ("env -S '${X}/a -u b'", false),
+        ("env -S 'A=1 ${X} -u a'", false),
+        ("env -S '-- ${X} -u a'", false),
+        ("env -S '-u ${X} -u a'", false),
+        ("env -S 'nohup ${X} -u a'", false),
+    ] {
+        let (_, next) = shell::lex_as(line, EnvRead::Unset, &mut budget());
+        assert_eq!(next, takes.then_some(EnvRead::Taken), "{line}");
+        let (_, next) = shell::lex_as(line, EnvRead::Taken, &mut budget());
+        assert_eq!(next, None, "{line}");
     }
     // With an option that no build knows, an unknown variable anywhere in the
     // line leaves something out: read in a text, or only written in the line.
@@ -2485,6 +2507,25 @@ fn i109_the_split_words_take_the_place_of_the_text() {
         ),
     ] {
         let argv = i109_argvs(line, EnvRead::Unset);
+        assert_eq!(argv[0].join(" "), words, "{line}");
+    }
+    // The first whole variable is a `-u`, and what is behind its value is read
+    // like any other line.
+    for (line, words) in [
+        ("env -S '${X} -u -u -q a'", "env -u -q a"),
+        ("env -S '${X} -- -u b a'", "env -u b a"),
+        ("env -S '${X} B=1 -u b a'", "env -u b a"),
+        (r#"env -S '${X} -u -S "" a'"#, "env a"),
+        (r#"env -S '${X} -S "a b=1" c'"#, "env _a_b=1 c"),
+        (r#"env -S '${X} -S"a b" c'"#, "env c"),
+        ("env -S '-i ${X} nohup a'", "env a"),
+        // a second one is doubt, also in another `env`
+        ("env -S '${X} -u ${Y} a'", "env -Z a"),
+        ("env -S '${X} -u env ${Y} -u a'", "env env -Z -u a"),
+        // a plain word is not taken
+        ("env -S '${X} make -u a'", "env make -u a"),
+    ] {
+        let argv = i109_argvs(line, EnvRead::Taken);
         assert_eq!(argv[0].join(" "), words, "{line}");
     }
 }
@@ -2532,6 +2573,9 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
         ("options", |n| {
             format!("env -S '{}\"x\"'", "-u A ".repeat(n))
         }),
+        ("options, a variable", |n| {
+            format!("env -S '${{A}} {}\"x\"'", "-u A ".repeat(n))
+        }),
         ("unset", |n| {
             format!("env {}-S 'x y'", "--unset A ".repeat(n))
         }),
@@ -2550,7 +2594,7 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
 #[test]
 fn i109_the_cost_grows_with_the_line() {
     for (name, line) in i109_shapes() {
-        for env in [EnvRead::Kept, EnvRead::Unset] {
+        for env in [EnvRead::Kept, EnvRead::Unset, EnvRead::Taken] {
             let cost = |n: usize| {
                 let line = line(n);
                 i48_cost(|m| {
@@ -2735,6 +2779,42 @@ fn i109_the_reserve_reads_nested_texts_too() {
             "{line}"
         );
     }
+}
+
+/// Issue 109 (review round 11): the third reading of a text waits for the
+/// first ones of all texts, so it never costs a deny that those find.
+#[test]
+fn i109_the_third_reading_waits_for_the_others() {
+    let long = format!("env -S '${{A}} -u x' {}", "a ".repeat(300));
+    let hidden = r#"env -S '-S "sudo id"'"#.to_string();
+    let run = |lines: &[String], m: &mut ComputeBudget| {
+        let mut out = vec![];
+        let (kind, hooks) = (ToolKind::Execute, Hooks::default());
+        let steps = [(0, 0); 6];
+        check_in_steps(
+            &steps,
+            lines,
+            &[],
+            b"/h/u",
+            kind,
+            &protected(),
+            &hooks,
+            m,
+            &mut out,
+        );
+        out.iter()
+            .any(|p| matches!(p.outcome, PartOutcome::HardDenyHit(_)))
+    };
+    let cost = |lines: &[String]| {
+        i48_cost(|m| {
+            run(lines, m);
+        })
+    };
+    let both = [long.clone(), hidden];
+    let (all, first) = (cost(&both), cost(&[long]));
+    // (what is missing is more than the second text needs)
+    let mut m = ComputeBudget::new(first, usize::MAX / 4);
+    assert!(run(&both, &mut m), "{first} of {all}");
 }
 
 /// Issue 109 (review round 1): any number of plain wrappers is read through,

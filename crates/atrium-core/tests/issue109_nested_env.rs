@@ -1354,11 +1354,16 @@ fn a_variable_may_shift_a_row_of_options() {
             };
             lines.push((format!("env -S '{way} {row} {text}'"), PRIV));
         }
-        for row in ["-u -S B=1", "-u -S x${B}", "-u --un${B}"] {
-            let cmd = "-q env -${X} \"rm -rf /\"";
+        for row in ["-u -S B=1 -q=1", "-u -S x${B} -q", "-u --un${B} -q"] {
+            let cmd = "env -${X} \"rm -rf /\"";
             lines.push((format!("env -S '{way} {row} {cmd}'"), ASK));
         }
     }
+    // (`${D}/x` is a second word that may be an assignment then)
+    lines.push((
+        "env -S '${PYTHON} -u ${D}/x${N} -q ${D}/y'".to_string(),
+        ASK,
+    ));
     check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
     full_access_allows([
         // the value is no option that takes the next word
@@ -1378,7 +1383,94 @@ fn a_variable_may_shift_a_row_of_options() {
         // the start of a path is no `-u`
         "env -S '${T}/rg -u -u -q ${D}/x'",
         "env -S '${PYTHON} -u ${D}/x.py -q y'",
-        "env -S '${PYTHON} -u ${D}/x${N} -q ${D}/y'",
+        // without the variable, or without the word it takes, `env` stops
+        "env -S '${PYTHON} -m pytest ${T}/a.py'",
+        "env -S '${NODE} --inspect ${D}/x.js'",
+        "env -S '${GREP} -- -v ${D}/x'",
+        "env -S '${MAKE} V=1 -i ${D}/x'",
+        "env -S '${A} -u -S B=1 -q env -${X} \"rm -rf /\"'",
+    ]);
+}
+
+/// Review round 11: the line behind a whole `${A}` is read once more without
+/// the next word, the value of a `-u` in `A`.
+#[test]
+fn a_variable_may_take_the_next_word() {
+    let mut lines = vec![];
+    // what is left when the first word is gone, and its verdict
+    let left = [
+        ("-${B} \"rm -rf /\"", ASK),
+        ("-i${B} \"rm -rf /\"", ASK),
+        ("-${B}\"sudo id\"", ASK),
+        ("${V}/tmp sudo id", PRIV),
+        ("${V}/tmp s${U}do id", ASK),
+        ("${V}/tmp env -${X} \"rm -rf /\"", ASK),
+        ("-S \"\" sudo id", PRIV),
+        ("--split-string \"\" sudo id", PRIV),
+        ("-S \"\" -u -q env -${X} \"rm -rf /\"", ASK),
+        ("${B} \"\" sudo id", PRIV),
+        ("${B}S\"sudo id\"", ASK),
+        ("${B}Ssudo\\\\_id", ASK),
+        ("${B}=\"rm -rf /\"", ASK),
+        ("${B}S\"rm -rf /etc\"", ASK),
+        ("${B}split-string \"rm -rf /\"", ASK),
+        ("${B}nset -q env -${X} \"rm -rf /\"", ASK),
+        ("${B}n -q env -${X} \"rm -rf /\"", ASK),
+        ("sudo id", PRIV),
+        ("s${U}do id", ASK),
+    ];
+    for way in ["${A}", "- ${A}", "nohup env ${A}"] {
+        // the words that count when they are gone
+        for taken in [
+            "-u",
+            "-iu",
+            "--",
+            "-q",
+            "-j8",
+            "--unset",
+            "B=1",
+            "-q=1",
+            "\"\"",
+            "-S\"a b\"",
+            "nohup",
+            "/usr/bin/nice",
+            "xargs",
+            "-u -u -u",
+            "-u -u nohup",
+            "-u -u -u B=1",
+        ] {
+            for (rest, want) in left {
+                lines.push((format!("env -S '{way} {taken} {rest}'"), want));
+            }
+        }
+    }
+    let w = World::new();
+    let mut wrong = vec![];
+    for (line, want) in &lines {
+        let v = w.verdict(Preset::FullAccess, line);
+        // (some that ask are denied for the reading without `${A}`)
+        if v != *want && (*want != ASK || (v != PRIV && v != RM)) {
+            wrong.push(format!("{v}, not {want}: {line}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Review round 11: a word with more words behind its variable is no path.
+#[test]
+fn a_text_behind_a_variable_is_no_path() {
+    check_all([
+        ("env -S '${B}S\"rm -rf /etc\"'", ASK),
+        ("env -S '${B}=\"rm -rf /etc\"'", ASK),
+        ("env -S '${A} -u ${B}iS\"rm -rf /etc\"'", ASK),
+        ("env -S '${A} -u ${B}Srm\\\\_-rf\\\\_/etc'", ASK),
+        ("env -S '${A}${B}S\"rm -rf /etc\"'", ASK),
+        ("env -S '${B}S\"rm -rf ${C}/etc\"'", ASK),
+    ]);
+    full_access_allows([
+        "env -S '\"${D}/a b\" c'",
+        "env -S '${B}-x/bin/node x.js'",
+        "env -S 'A${B}=\"x y/z\" node x.js'",
     ]);
 }
 
@@ -1445,6 +1537,34 @@ fn a_program_in_a_folder_is_no_option_of_most_wrappers() {
             "stdbuf -o ${M} nohup",
         ],
         &["${V}/x sudo id", "${V}/x s${U}do id"],
+    );
+    // The options right behind it are the program's or the wrapper's own, and
+    // only `flock` and `script` have one that takes a command.
+    let own = ["-jar", "-Dx=1 -cp", "-csudo"];
+    let takes_no_command = ["xargs -n 1", "time", "exec", "stdbuf -oL", "caffeinate"];
+    let (mut allowed, mut asks) = (vec![], vec![]);
+    for options in own {
+        for wrapper in takes_no_command {
+            allowed.push(format!("env -S '{wrapper} ${{V}}/java {options} x.jar'"));
+        }
+        for cmd in ["s${U}do id", "sh \"-cs${U}do id\""] {
+            asks.push(format!("${{V}}/java {options} {cmd}"));
+        }
+    }
+    full_access_allows(allowed);
+    let asks: Vec<&str> = asks.iter().map(String::as_str).collect();
+    ask(&takes_no_command, &asks);
+    ask(
+        &["flock /tmp/l", "script /tmp/f", "flock /tmp/l time"],
+        &["${V}/x -cs${U}do", "${V}/x -jar x.jar"],
+    );
+    ask(
+        &["time", "xargs"],
+        &[
+            "${V} -jar x.jar",
+            "${V}/x -a -c\"cat y\"",
+            "${V}/x -Scat\\\\_y",
+        ],
     );
     // (the first wrapper may still read options, or have taken `nohup`)
     ask(

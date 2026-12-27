@@ -30,6 +30,7 @@ mod words;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use atrium_protocol::agent::ToolKind;
@@ -400,13 +401,17 @@ pub(super) fn check_command_noting_cd(
     let (units_given, alloc_given) = (second.remaining_units(), second.remaining_alloc_bytes());
     // (its words were counted for that, and the look is paid for here)
     let mut read = second.charge(bytes as u64 + (looked_from - look.remaining_units()));
-    for (line, again) in texts.into_iter().zip(again) {
-        if read.is_ok() && again {
-            let cd = changes_dir.as_deref_mut();
-            read = check_env_texts(line, &start, &facts, &s, &mut second, out, cd);
-        }
-        read = read.and_then(|()| finish(&second));
+    let texts = texts.into_iter().zip(again);
+    let texts = texts.filter_map(|(line, again)| again.then_some(line));
+    let mut texts = env_texts(texts, &mut second);
+    while read.is_ok()
+        && let Some((line, env)) = texts.pop_front()
+    {
+        let cd = changes_dir.as_deref_mut();
+        read = check_env_text(line, env, &start, &facts, &s, &mut second, out, cd)
+            .map(|next| texts.extend(next.map(|env| (line, env))));
     }
+    read = read.and_then(|()| finish(&second));
     m.charge(units_given - second.remaining_units())?;
     m.charge_alloc(alloc_given - second.remaining_alloc_bytes())?;
     if read.is_err() {
@@ -450,38 +455,50 @@ fn budget_beside_the_rules(lines: &[&str], bytes: usize, m: &ComputeBudget) -> C
     )
 }
 
+/// The lines to read again for `env -S`, each with its next reading
+/// (`EnvRead`): with the unknown variables as written, then without them where
+/// that may change a command, then with one as an option where that may too. A
+/// later reading waits for every line's earlier ones, so it never takes the
+/// budget that they need.
+fn env_texts<'l>(
+    lines: impl Iterator<Item = &'l str>,
+    m: &mut ComputeBudget,
+) -> VecDeque<(&'l str, EnvRead)> {
+    lines
+        .take_while(|_| !spent_alloc(m, std::mem::size_of::<(&str, EnvRead)>()))
+        .map(|line| (line, EnvRead::Kept))
+        .collect()
+}
+
 /// Issue 109: a line whose `env -S` texts `env` may split otherwise than
-/// `dev` does, read again as `env` reads them: with each unknown variable as
-/// written, then without them where that may change a command. Every line was
-/// read `dev`'s way first and its hits recorded, so this only adds hits and
-/// asks, and spends only what that left of the budget.
-fn check_env_texts(
+/// `dev` does, read again as `env` reads them, and the reading that must
+/// follow (`env_texts`). Every line was read `dev`'s way first and its hits
+/// recorded, so this only adds hits and asks, and spends only what that left
+/// of the budget.
+#[allow(clippy::too_many_arguments)]
+fn check_env_text(
     line: &str,
+    env: EnvRead,
     start: &std::path::Path,
     facts: &deny::CallFacts<'_>,
     s: &deny::Sensitive,
     m: &mut ComputeBudget,
     out: &mut Vec<PartResult>,
-    mut changes_dir: Option<&mut bool>,
-) -> Result<(), Exhausted> {
+    changes_dir: Option<&mut bool>,
+) -> Result<Option<EnvRead>, Exhausted> {
     let literal = !facts.hooks.read_in_full;
-    for env in [EnvRead::Kept, EnvRead::Unset] {
-        let a = deny::analyze_line(line, start, facts.home, s, literal, env, m);
-        note_unread(&a, out, m)?;
-        if !a.overflow {
-            record(deny::hard_deny(facts, &a, s, m), out, m)?;
-        }
-        if let Some(c) = changes_dir.as_deref_mut()
-            && !*c
-        {
-            *c = shell::changes_dir(&a.units, m);
-        }
-        finish(m)?;
-        if !a.env_vars {
-            break;
-        }
+    let a = deny::analyze_line(line, start, facts.home, s, literal, env, m);
+    note_unread(&a, out, m)?;
+    if !a.overflow {
+        record(deny::hard_deny(facts, &a, s, m), out, m)?;
     }
-    Ok(())
+    if let Some(c) = changes_dir
+        && !*c
+    {
+        *c = shell::changes_dir(&a.units, m);
+    }
+    finish(m)?;
+    Ok(a.env_next)
 }
 
 /// Records what `dev` left unread in a text, if anything.
@@ -530,7 +547,7 @@ fn note_unread(
 }
 
 /// The pass as it was before issue 109. `checked`: the raw texts' analyses
-/// that ran to the end, for the P1 pass and [`check_env_texts`]; `texts`: the
+/// that ran to the end, for the P1 pass and [`check_env_text`]; `texts`: the
 /// text of each.
 #[allow(clippy::too_many_arguments)]
 fn check_as_before<'l>(
@@ -784,21 +801,18 @@ fn check_in_steps<S: AsRef<str>>(
     });
     // (its share is what the others leave)
     steps.run(|m| {
-        for line in lines {
-            for env in [EnvRead::Kept, EnvRead::Unset] {
-                let mut a = deny::lex_line_as(line.as_ref(), &start, None, literal, env, m);
-                if a.overflow {
-                    break;
-                }
-                for r in [Reading::Commands, Reading::Words] {
-                    finish(m)?;
-                    a = deny::read_again(a, &home, literal, r, m);
-                    record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
-                }
-                if !a.env_vars {
-                    break;
-                }
+        let mut texts = env_texts(lines.iter().map(AsRef::as_ref), m);
+        while let Some((line, env)) = texts.pop_front() {
+            let mut a = deny::lex_line_as(line, &start, None, literal, env, m);
+            if a.overflow {
+                continue;
             }
+            for r in [Reading::Commands, Reading::Words] {
+                finish(m)?;
+                a = deny::read_again(a, &home, literal, r, m);
+                record(deny::hard_deny(&facts, &a, &s, m), out, m)?;
+            }
+            texts.extend(a.env_next.map(|env| (line, env)));
         }
         finish(m)
     });
