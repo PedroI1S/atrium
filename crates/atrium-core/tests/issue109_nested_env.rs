@@ -1021,7 +1021,9 @@ fn a_dash_that_only_some_builds_take_for_a_flag_asks() {
         r"env ---S'sudo\_id'",
         r"env --vS 'sudo\_id'",
         r"env -S-i-S'node\_x.js'",
+        "env -S-i-Snode x.js",
         r"env - --S='=x\_sudo' id",
+        "env - --unset=A -S 'node x.js'",
         "env --iS 'node x.js'",
         "env --- -S 'node x.js'",
         // (before the command and, in doubt, anywhere)
@@ -1053,6 +1055,11 @@ fn a_dash_that_only_some_builds_take_for_a_flag_asks() {
         "env -S '-u ${N} git ${X} push --upstream'",
         "env -S '-u ${N} curl ${X} --url x'",
         "env -S '-u ${N} pip install --user ${X}'",
+        // (behind the options it is a program's name)
+        "env -S 'A=1 --iSx y'",
+        // (a long option for GNU's: issue 134)
+        "env --unset NODE_OPTIONS -S 'node x.js'",
+        "env --unset=NODE_OPTIONS -S 'node x.js'",
         // (no build gets through these)
         "env -S '-u ${N} git ${X} --all --amend --author x --version'",
         "env -S '-u ${N} grep ${X} --ignore-case --include x --verbose'",
