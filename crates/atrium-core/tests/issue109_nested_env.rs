@@ -1281,6 +1281,8 @@ fn an_option_behind_a_possible_assignment_may_be_one_too() {
         "env -S '${CC} -S x.c -o ${OUT}/x.s'",
         "env -S '${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar'",
         "env -S '${JAVA_HOME}/bin/java -Dx=1 -jar x.jar'",
+        // surely an assignment
+        "env -S '-- ${A}/x --s=make node ${D}/x.js'",
         // no assignment came before it
         "env -S '-u ${NAME} make -j=1 -f ${D}/x'",
         "env -S '-u ${NAME} make --jobs=4 -f ${D}/x'",

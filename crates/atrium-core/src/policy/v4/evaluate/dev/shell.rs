@@ -4390,7 +4390,7 @@ fn read_env_options(
     // word for its value.
     let mut reads_on = false;
     let mut may_take = false;
-    // an `--unset NAME` was read as GNU's reads it
+    // an `--unset NAME` of this `env` was read as GNU's reads it
     let mut two_words = false;
     // the next word is a text that was split into itself
     let mut as_split = false;
@@ -4572,8 +4572,9 @@ fn read_env_options(
                 None => true,
                 // `--unset NAME` is one word for macOS (`-u` with `nset`), so
                 // `NAME` is the next option or the command there. Told apart
-                // only in or before a text: without one the line is read as
-                // on `dev` (issue 134).
+                // only in a text, or before one of the same `env`. Any other
+                // line is read as on `dev` (issue 134), so `sudo` is missed in
+                // `env --unset sudo id` and `env --unset sudo env -S 'x y'`.
                 Some("--unset") if w != "--u" => {
                     two_words = true;
                     state.split || (state.texts && w_of(todo).starts_with('-'))
