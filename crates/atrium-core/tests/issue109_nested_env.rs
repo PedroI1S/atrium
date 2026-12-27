@@ -1378,6 +1378,7 @@ fn a_variable_may_shift_a_row_of_options() {
         // the start of a path is no `-u`
         "env -S '${T}/rg -u -u -q ${D}/x'",
         "env -S '${PYTHON} -u ${D}/x.py -q y'",
+        "env -S '${PYTHON} -u ${D}/x${N} -q ${D}/y'",
     ]);
 }
 

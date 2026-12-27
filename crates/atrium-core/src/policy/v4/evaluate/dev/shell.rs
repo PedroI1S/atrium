@@ -4425,6 +4425,7 @@ fn takes_the_next(w: &str) -> bool {
             let last = last.trim_start_matches(FLAGS);
             (before.is_empty() || before.starts_with('-'))
                 && first.is_empty()
+                && !w.contains('/')
                 && (last.is_empty() || letter(last))
         }
     }
