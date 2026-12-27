@@ -1269,6 +1269,10 @@ fn an_option_behind_a_possible_assignment_may_be_one_too() {
         ] {
             lines.push((format!("env -S '{way} {option} sudo id'"), PRIV));
         }
+        // and still one if the variable is empty
+        for text in ["sudo\\\\_id", "sudo id", "B=1 sudo id"] {
+            lines.push((format!("env -S '{way} --s=\"{text}\"'"), PRIV));
+        }
     }
     check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
     full_access_allows([

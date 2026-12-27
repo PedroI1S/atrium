@@ -4390,6 +4390,7 @@ fn read_env_options(
     // word for its value.
     let mut reads_on = false;
     let mut may_take = false;
+    let mut equals = false;
     // an `--unset NAME` of this `env` was read as GNU's reads it
     let mut two_words = false;
     // the next word is a text that was split into itself
@@ -4486,7 +4487,9 @@ fn read_env_options(
         ($text:expr) => {{
             let text: String = $text;
             state.split = true;
-            if two_words {
+            // (`--split-string=make sudo id`: `sudo` runs if the option is
+            // an assignment)
+            if two_words || (reads_on && equals) {
                 doubt!();
             }
             let words = split_env_text(&text, std::mem::take(&mut state.folders), m);
@@ -4499,7 +4502,7 @@ fn read_env_options(
             return opaque;
         }
         // (a variable may hold the `=`)
-        let equals = w.contains('=') || w.contains(VARS);
+        equals = w.contains('=') || w.contains(VARS);
         reads_on &= std::mem::take(&mut may_take) || equals;
         if std::mem::take(&mut as_split) && (doubt || !ended) {
             let (at, unknown) = glued_splits(&w, doubt);
@@ -4630,10 +4633,8 @@ fn read_env_options(
             continue;
         }
         let assigns = dashed && !ended && w.starts_with('-') && w.contains('=');
-        // (`--split-string=make sudo id`: as an assignment it is no text)
-        let no_text = reads_on && equals && !ended && may_be_split(&w);
         // (an assignment for GNU's, an option on macOS)
-        if differs || no_text || (assigns && (!w.starts_with("--") || dash_is_a_flag(&w))) {
+        if differs || (assigns && (!w.starts_with("--") || dash_is_a_flag(&w))) {
             doubt!();
             todo.push(w);
             continue;
