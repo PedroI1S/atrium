@@ -1,16 +1,83 @@
-# issue122-unknown-option handoff (rework round 4)
+# issue122-unknown-option handoff (rework round 5)
 
 Verdicts are written as four letters: Home, Home with a prefix rule on the tool, Home with an Any rule, Full Access. `D` = credential hard deny, `!` = another hard deny (Atrium's own data, disk wipe), `A` = Allow, `U` = Ask because the call is Unread, `X` = Ask because a budget ran out. "Before" is `dev` as merged in `5bb616f1`.
+
+## Rework round 5
+Review: `docs/agents/reviews/issue122-unknown-option-round5.md`. Both findings are right, and fixed.
+
+| # | What it was | Done | Test |
+|---|---|---|---|
+| 1 | Right: known letters counted towards the 64, and what the other readers no longer reach behind the 64th was not added. The `--` in `git_grep_tails` too, and that one lost short lines as well: `git grep --no-index --zz -- -kfsub/klink empty`. | `attached_tails` counts only unlisted letters, and adds every value behind the 64th letter. `git_grep_tails` goes on after a `--`. | `a_value_attached_behind_many_letters` |
+| 2 | Right: the folder was joined and folded again for every word. | `Ways` keeps, for the last folder asked about, the names on the way to a protected one. A word costs its lookup and the folding of its first name. The second step (each first name looked up once) was not needed. | `a_long_line_loses_nothing`, with 2,000 back and the long names behind a `cd` |
+
+**One step beyond the review in finding 1.** With its rule, 64 different or equal unknown letters still hid the next one: `git grep --no-index -<64 × k>fsub/klink empty` stayed an Allow. Now a letter is always looked at where it first comes, and only repeated ones (and letters outside ASCII) count to 64. What is left: the value behind the 65th or later unknown letter outside ASCII, when no listed or ASCII letter comes after it (`git grep '-<70 Greek letters>sub/klink'` is `UUUA`).
+
+**A name the system refuses.** "File name too long" was taken for "may be there", and its whole path was resolved for nothing. Now it isn't there. With that, `longer_than_a_name` of round 4 only saved a copy, but it stood behind it. The check is in `tail_word` now, in front of the copy, and the function and its unit test are gone.
+
+**The same two faults elsewhere:**
+- After an unknown option of `git grep`, the whole line was read again under `git`'s table. It isn't any more (`git_option_unknown` is gone).
+- A very long word was charged in full for each value it may hold. Now only for the ends short enough to be a path.
+
+### The 93 lines of round 4
+All are hard denies again. I ran round 4's 2,304 lines once more on four trees, and a second time with the names in quotes:
+
+| Set | `D` now | Against `ced05b18` | Against round 3 | Against `dev` |
+|---|---|---|---|---|
+| as in round 4, no quotes | 1,800 (504 `X`) | 99 `X` → `D` | the same | 1,410 newly denied; the 504 are `X` there too |
+| the same names in quotes | 2,304, all | 249 `X` → `D` | the same | 1,820 newly denied |
+
+(99, not 93: I had to write the scan again, and it isn't the same to the byte.)
+
+**Still lost: some of the 504.** All have 80 or more long names **without quotes**. The call's own budget is gone before the search is read, so there is nothing to read in doubt; 16 times the extra budget changes nothing. I measured 168 of these pairs with and without `--zz`: 72 ask with it, and 24 of those are a hard deny without it, all with `-e <name>`. `dev` asks for them as well. None is an Allow.
+
+### Verdicts compared
+Scratch, not in the branch, 31,454 lines. **Nothing is weaker** than `ced05b18`, round 3 or `dev`, and no line that ran newly asks.
+
+| Set | Lines | Against `ced05b18` | Against `dev` |
+|---|---|---|---|
+| clusters of 0 to 130 known letters, `k` in front, in the middle, at the end or not at all, three forms of `--` | 22,008 | 6,416 `U` → `D` | 17,740 `U` → `D` |
+| long names (the two sets above, and one more of 2,304) | 6,912 | 581 `X` → `D` | 5,056 → `D` |
+| 200 to 2,000 words of 8 kinds, 4 tools | 1,536 | 84 `X` → `D` | 357 → `D`, 1 `U` → `X` |
+| 10 to 320 commands before the search | 432 | the same | 196 → `D` |
+| words read once (many filters, existing files, words up to 120 KB) | 504 | 48 gain a deny, 7 `X` → `U` | 198 gain a deny |
+| single lines, in four settings | 62 | 14 gain a deny | 27 gain a deny |
+
+- Where the cluster without `k` is denied (9,270 lines with `k`), none with it is lost. `ced05b18` lost 75.
+- Of the 208 long lines of `rg` that are denied without `--zz`, one is not with it; `ced05b18` lost 25. It is the first row here:
+
+| Still lost, behind `cd proj && git --zz-unknown log;` | Without `--zz` |
+|---|---|
+| `rg --zz` + 800 × `-e w` + `sub/klink`: `X` | `D` |
+| `rg --zz foo` + 400, 800 or 1,200 × `-g x` + `sub/klink`: `X` | `D` |
+
+  The first reading spends the call's own budget, so the second one never gets to the search. This is the limit of §8, and `ced05b18` had it too.
+- The `U` → `X` is `rg --zz` + 800 × `/x` + `-L .` behind the same `cd`. It asks either way, and did at `ced05b18`.
+
+### Each new rule taken out once
+| Change | Fails |
+|---|---|
+| Every letter counts to the limit | `a_value_attached_behind_many_letters` |
+| Every unlisted letter counts (the review's rule) | the same |
+| Nothing added behind the 64th | the same |
+| `git grep`: words after `--` taken as read by the others | the same |
+| `git grep`: stops at `--` | the same |
+| The folder folded for every word | `a_long_line_loses_nothing` |
+| A refused name resolved | the same |
+| No names on the way to a protected one | `a_protected_folder_that_is_not_there_yet`, `an_attached_path_that_is_not_there` |
+| The name not folded | `an_attached_path_that_is_not_there` |
+| A long end copied first | `long_words_leave_the_tree_its_share` |
+| Each end of a long word charged the whole word | the same |
+| `git grep` read again under `git`'s table | the same |
 
 ## Rework round 4
 Review: `docs/agents/reviews/issue122-unknown-option-round4.md`. Both findings are right, and fixed.
 
 | # | What it was | Done | Test |
 |---|---|---|---|
-| 1 | Right: `may_name` skipped every name over 255 bytes, and macOS allows more. | `longer_than_a_name` skips a name over 765 bytes, and an ASCII one over 255. Any other is looked up. | `a_name_only_macos_allows` (macOS only), `p2_tests::issue122_the_longest_name`, `a_long_name_that_is_not_there` |
+| 1 | Right: `may_name` skipped every name over 255 bytes, and macOS allows more. | Every name is looked up, and the system says whether it is too long. (Round 4 had a rule for it, `longer_than_a_name`; round 5 took it out again, with its unit test.) | `a_name_only_macos_allows` (macOS only), `a_long_name_that_is_not_there` |
 | 2 | Right: a D-P011 hit of the second reading was recorded under Full Access, where it denies nothing. | `hard_deny_in` says whether a hit denies in a preset, for `decide_clear` and `read_behind_cd` alike. In `decide_clear` only the condition moved. | `p2_tests::issue122_a_second_reading_records_only_denies` |
 
-**Finding 1 is not quite the rule that was asked for.** The coordinator's rule also skipped a UTF-8 name of 256 to 765 bytes with more than 255 UTF-16 units. Measured on this Mac (APFS, macOS 27.0.1), such a name can find a file:
+**Why the length as written doesn't tell.** The coordinator's rule for finding 1 also skipped a UTF-8 name of 256 to 765 bytes with more than 255 UTF-16 units. Measured on this Mac (APFS, macOS 27.0.1), such a name can find a file:
 
 | File on disk | Looked up as | Units as written | Found |
 |---|---|---|---|
@@ -19,13 +86,11 @@ Review: `docs/agents/reviews/issue122-unknown-option-round4.md`. Both findings a
 | `が` × 128 | `か` and U+3099, × 128 (768 bytes) | 256 | no, "File name too long" |
 | `ß` × 128 | `ss` × 128 (256 bytes, ASCII) | 256 | no, "File name too long" |
 
-macOS counts the units after composing the name, and refuses any spelling over 765 bytes. So the units as written don't tell, and with that rule `rg --zz -g klink foo '<e and U+0301, 255 times>'` was still an Allow. An ASCII name can't get shorter by composing, so it is safe to skip. A name the system refuses is looked up in vain, which costs a little and changes nothing.
+macOS counts the units after composing the name, and refuses any spelling over 765 bytes. So the units as written don't tell, and with that rule `rg --zz -g klink foo '<e and U+0301, 255 times>'` was still an Allow. A name the system refuses is looked up in vain, and that ends it.
 
-**Cost.** Long words of such names, up to the longest line (2,304 lines: 12 kinds of name, as operand, `-.f<name>` and `-e <name>`, with 4 filters, with and without a `cd`):
-- None is weaker than on `dev`. 929 that ask there and 387 that `dev` allows are a hard deny.
-- Against round 3, 93 lines go from `D` to `X`. All have 80 or more such names (40 still deny), and `dev` says `X` for each. None is an Allow.
+**Cost.** In round 4, 93 lines with 80 or more such names went from `D` to `X`. That was finding 2 of round 5; see there.
 
-**Other length limits in the new code:** `SEARCH_MAX_PATH` (4,096 bytes for a whole path) is Linux's; macOS stops at 1,024, so it skips nothing that can be opened. `TAIL_MAX_LETTERS` counts letters, not bytes, and isn't about names. `SEARCH_MAX_NAME` is now only used by D-P011's `search_word_hits`, as on `dev`, and goes to the new issue.
+**Other length limits in the new code:** `SEARCH_MAX_PATH` (4,096 bytes for a whole path) is Linux's; macOS stops at 1,024, so it skips nothing that can be opened. `TAIL_MAX_LETTERS` was wrong in another way: see round 5, finding 1. `SEARCH_MAX_NAME` is now only used by D-P011's `search_word_hits`, as on `dev`, and is for the follow-up issue.
 
 **Verdicts with D-P011 words** (655 lines in four settings: 5 first commands × 17 searches × 3 kinds of `cd` in 2 folders, plus long lines): the same as round 3, line by line. Against `dev`: denies, and the known new ask of `git --zz x grep` in the home folder. I found no line whose notice finding 2 had changed; the test compares the records.
 
@@ -33,11 +98,8 @@ macOS counts the units after composing the name, and refuses any spelling over 7
 
 | Change | Fails |
 |---|---|
-| Every name over 255 bytes skipped (round 3) | `a_name_only_macos_allows`, `issue122_the_longest_name` |
-| The units of the name as written counted | the same two |
-| Long ASCII names looked up | `issue122_the_longest_name` |
-| Names over 765 bytes looked up | the same, `long_words_leave_the_tree_its_share` |
-| Reading a name not charged | `issue122_the_longest_name` |
+| Every name over 255 bytes skipped (round 3) | `a_name_only_macos_allows` |
+| The units of the name as written counted | the same |
 | Every hit of the second reading handed on | `issue122_a_second_reading_records_only_denies` |
 | A D-P011 word denies under Full Access too | the same, and five of `the_lines_of_the_issue` and its like |
 
@@ -54,7 +116,7 @@ Review: `docs/agents/reviews/issue122-unknown-option-round3.md`. All three findi
 
 **Finding 1, the two other places.** With 25 words of `-`, 64 dots and 4,000 `a`, stage 1 ran out while the search was still being read, so stages 3 and 4 had no tree at all to look at. On `d133b502`, `-g klink .` asked (`X`) from 6 such words on, or from 3 behind a followed `cd`. `-L .` was `D` there and on `dev` for these words, because the call's own pass finds the link; for one of the 5 kinds of long words it was `X` on both, and is `D` now.
 - `search_in_doubt` and `attached_tails` looked at every row of the option table for each letter of a word, about 180 units a letter. The table is now set up by letter once per search (`by_letter`), and a letter costs one step.
-- `may_name` joined and folded names of 4,000 bytes. A first name that is too long to be one is now skipped (the limit is round 4's).
+- `may_name` joined and folded names of 4,000 bytes. Now a value attached to an option isn't even copied when it is too long for a name (`tail_word`), and a name the system refuses isn't folded.
 
 `dev` asks (`X`) for all these lines with `-g`, so this was no deny `dev` has. The hard deny now holds for 5 kinds of such words up to the longest line there is.
 
@@ -101,7 +163,6 @@ Scratch, not in the branch, 13,181 lines. The sets are those of the last step pl
 | The hooks of every unit handed on | the same |
 | The words stage may spend all that is left | `long_words_leave_the_tree_its_share` |
 | A look at every row for each letter | the same |
-| Long names looked up | the same |
 | The second reading on the call's budget | `a_second_reading_that_runs_out_says_nothing` |
 | The second reading on the call's caps | the same |
 | All it finds is kept, not only hard denies | the same |
@@ -284,7 +345,7 @@ Debug build, Full Access, 9,000 files, busy machine:
 | `rg --zz` + 1,000 × `-e w` | 105 ms | 120 to 205 ms |
 | `rg --zz` + 2,000 × `-e w` | 150 ms | 210 to 257 ms |
 
-## Point 8: the same gap in other tools, for a new issue
+## Point 8: the same gap in other tools (issue #136)
 Measured in `~/proj` with `sub/klink` in place, unless the line says "clean home" (no `sub/klink`). Neon found the `cp` lines on `dev` too; I measured them on the branch. Not touched here:
 
 | Line | Verdict | Without the option |
@@ -303,10 +364,12 @@ By reading, the `install`, `ln` and `cp` lines come from `derived_names`, which 
 
 The `grep` line is a search, but `--inc` is an option `grep` knows and Atrium reads as unknown: a shortened long option, which the brief doesn't name. `--glo=klink` is `UUUA` too, but `rg` takes no shortened options, so real `rg` refuses that line.
 
+**Also there on `dev`, with no unknown option** (found in round 5, not in the table of #136): a value behind more than 64 known letters. `rg -<70 × n>fsub/klink empty` is `UUUA` and `rg -<70 × n>esub/klink empty` is `AAAA`, on `dev` and here. With an unknown letter in the cluster it is denied here.
+
 **Now right through `evaluate.rs`:** the lines after a `cd` with `sed`, `find`, `git diff`, `log`, `add` and `archive` that were a gap in round 0 (`a_second_command_after_the_cd`).
 
 ## Tests and the change that makes each fail
-`tests/issue122_unknown_option.rs` has 30 tests on the real gate (one for macOS only), Full Access asked directly. The changes of rounds 3 and 4 and of the step before them are in the tables at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
+`tests/issue122_unknown_option.rs` has 31 tests on the real gate (one for macOS only), Full Access asked directly. The changes of rounds 3 to 5 and of the step before them are in the tables at the top. With `dev`'s `src`, 17 of the 19 from round 1 fail. The two that pass guard what must not change: `a_cd_that_may_not_run` and `where_the_line_started`.
 
 **Round 2**, each change made alone, on that round's `src` (the rows about the second look are gone with it):
 
@@ -316,7 +379,6 @@ The `grep` line is a search, but `--inc` is an option `grep` knows and Atrium re
 | Other attached values not read | the same |
 | Only paths kept behind a `.`, `%` or `é` | the same |
 | `git grep`: an unlisted letter takes no path | the same |
-| The limit of 64 letters for known options too | the same |
 
 **Round 1**, on that round's `src` (not repeated since; four rows about `cd_stops` and `second_looks` are gone with them):
 
@@ -357,7 +419,7 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo test --locked -j 3 -p atrium-core
 env CARGO_TARGET_DIR=/Users/pedro/.t-122 cargo clippy --locked -j 3 -p atrium-core --all-targets -- -D warnings
 cargo fmt --all --check
 ```
-I ran the first (30 pass, about 7 s), the unit tests of `policy::v4::paths` (137), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
+I ran the first (31 pass, 14 to 17 s, also with a build folder of 68 bytes), the unit tests of `policy::v4::paths` (136), `::tools` (19) and `::evaluate` (64), clippy and fmt: all clean.
 
 ## Not checked, and doubts
 - **Not run:** the full suite, any other integration test, anything on Linux, a release build. The times under "Cost" are from round 1.
