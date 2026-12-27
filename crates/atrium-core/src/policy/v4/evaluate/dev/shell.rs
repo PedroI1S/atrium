@@ -4383,8 +4383,12 @@ fn read_env_options(
     // (`-u ${NAME} rm -rf …`), so nothing behind it runs, and with `NAME` set
     // it is all another command's words: only a variable inside a name asks.
     let mut stopped = false;
-    // a whole `${X}` was in the command's place: as a `-u` it takes that
-    // option for its value, and `env` reads on
+    // A word with an unknown variable in front was in the command's place, and
+    // `env` may read past the next word whatever option that looks like. As an
+    // assignment (`${A}/x` with `X=`) it ends the options, so one with a `=`
+    // is an assignment too, and so on. As a `-u` a whole `${X}` takes the next
+    // word for its value.
+    let mut reads_on = false;
     let mut may_take = false;
     // an `--unset NAME` was read as GNU's reads it
     let mut two_words = false;
@@ -4417,7 +4421,7 @@ fn read_env_options(
                 doubt!();
             } else if !std::mem::replace(&mut doubt, true) {
                 cache.env_unknown = true;
-                stopped = unset && !may_take;
+                stopped = unset && !reads_on;
                 emit!($word);
             }
         };
@@ -4494,6 +4498,9 @@ fn read_env_options(
         if spent(m, w.len().saturating_mul(3)) {
             return opaque;
         }
+        // (a variable may hold the `=`)
+        let equals = w.contains('=') || w.contains(VARS);
+        reads_on &= std::mem::take(&mut may_take) || equals;
         if std::mem::take(&mut as_split) && (doubt || !ended) {
             let (at, unknown) = glued_splits(&w, doubt);
             w.drain(..at);
@@ -4515,7 +4522,8 @@ fn read_env_options(
             // (`-S${X}`, `--split=${X}`: a text)
             let text = before.starts_with("--s") || (!long && before.contains('S'));
             // (`make -j${J}` with `make` taken for a value: `-j` stops it,
-            // whatever `J` is. As a value itself it hides nothing either.)
+            // whatever `J` is. As a value itself, or as an assignment, it
+            // hides nothing either: `reads_on`.)
             let stops = unset
                 && !long
                 && before
@@ -4542,6 +4550,7 @@ fn read_env_options(
                     moves!();
                 }
                 if passed && !doubt {
+                    reads_on = true;
                     may_take = vanishes(&w);
                     continue;
                 }
@@ -4620,8 +4629,10 @@ fn read_env_options(
             continue;
         }
         let assigns = dashed && !ended && w.starts_with('-') && w.contains('=');
+        // (`--split-string=make sudo id`: as an assignment it is no text)
+        let no_text = reads_on && equals && !ended && may_be_split(&w);
         // (an assignment for GNU's, an option on macOS)
-        if differs || (assigns && (!w.starts_with("--") || dash_is_a_flag(&w))) {
+        if differs || no_text || (assigns && (!w.starts_with("--") || dash_is_a_flag(&w))) {
             doubt!();
             todo.push(w);
             continue;

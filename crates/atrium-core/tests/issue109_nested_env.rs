@@ -1220,6 +1220,74 @@ fn a_variable_in_an_argument_is_read_as_the_shells() {
     ]);
 }
 
+/// Review round 9, finding 2: a word in the command's place with a variable
+/// in front (`${A}/x`) may be an assignment. It ends the options, so an option
+/// with a `=` behind it is one too, and `env` reads on.
+#[test]
+fn an_option_behind_a_possible_assignment_may_be_one_too() {
+    let passed = [
+        "${A}/x",
+        "/opt/${A}/x",
+        "${A}",
+        "-i ${A}/x",
+        "-u B ${A}/x",
+        "env ${A}/x",
+        "nohup env ${A}/x",
+        "timeout 5 env ${A}/x",
+    ];
+    let hidden = [
+        "env -${X} \"rm -rf /\"",
+        "flock l --command=s${U}do",
+        "sh \"-cs${U}do id\"",
+    ];
+    let mut lines = vec![];
+    for way in passed {
+        for option in [
+            "-q=1",
+            "--q=1",
+            "-i=1",
+            "-qS=1",
+            "-j${J}",
+            "--q=${J}",
+            // more than one, and ones that `env` knows between them
+            "-q=1 -r=1",
+            "-uB=1 -q=1",
+            "--unset=B -j${J}",
+            "-j${J} -k${K}",
+        ] {
+            for cmd in hidden {
+                lines.push((format!("env -S '{way} {option} {cmd}'"), ASK));
+            }
+        }
+        // the text of a `-S` is no text then
+        for option in [
+            "--split-string=make",
+            "--s=\"-i make\"",
+            "-S\"make B=1\"",
+            "-S\"B=1 make\"",
+            "-S-q=1",
+        ] {
+            lines.push((format!("env -S '{way} {option} sudo id'"), PRIV));
+        }
+    }
+    check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
+    full_access_allows([
+        // an option without a `=` is the command then, or stops `env`
+        "env -S '${VENV}/bin/python -f ${BUILD}/x'",
+        "env -S '${VENV}/bin/python -f${BUILD}/x'",
+        "env -S '${VENV}/bin/python -v --q -r ${D}/x=1'",
+        "env -S '${A}/x -q -r=1 node ${D}/x.js'",
+        "env -S '${CC} -v -O2 -o ${OUT}/x x.c'",
+        "env -S '${CC} -S x.c -o ${OUT}/x.s'",
+        "env -S '${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar'",
+        "env -S '${JAVA_HOME}/bin/java -Dx=1 -jar x.jar'",
+        // no assignment came before it
+        "env -S '-u ${NAME} make -j=1 -f ${D}/x'",
+        "env -S '-u ${NAME} make --jobs=4 -f ${D}/x'",
+        "env -S '${A}/x env -q=1 node ${D}/x.js'",
+    ]);
+}
+
 /// Review round 6, finding 3: the program that downloads is found in any
 /// reading of its command, as the shell behind the pipe is.
 #[test]
