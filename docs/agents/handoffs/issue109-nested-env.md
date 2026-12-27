@@ -1,32 +1,41 @@
 # issue109-nested-env handoff
 
-Branch `agent/opus/issue109-nested-env`, issue 109. No contract change. Updated after review round 10. This version says what holds now; how each round got there is in git (`git log -- docs/agents/handoffs/issue109-nested-env.md`) and in the reviews.
+Branch `agent/opus/issue109-nested-env`, issue 109. No contract change. Updated after review round 11. This version says what holds now; how each round got there is in git (`git log -- docs/agents/handoffs/issue109-nested-env.md`) and in the reviews.
 
 ## For Pedro: ordinary lines that newly ask (D-013)
 Under Full Access these go from Allow to an Ask that can't be remembered. In the other presets they asked before too. A command that is itself a variable is no longer among them: it passes, as you decided in D-P019.
 
-**How many:** 465 of 2,312 ordinary `env -S` lines that I made up, 569 before round 10. The lines are chosen for their variables, so this says nothing about how often a real line asks.
+**How many:** 461 of 2,312 ordinary `env -S` lines that I made up, 465 after round 10 and 569 before it. The lines are chosen for their variables, so this says nothing about how often a real line asks.
 
-| List | Lines | Ask, round 9 | Ask, round 10 |
-| --- | --- | --- | --- |
-| 1. 29 beginnings by 43 commands | 1,247 | 150 | 150 |
-| 2. A variable in the folder of a path (`rm -rf ${BUILD}/x`), behind 12 beginnings | 552 | 196 | 196 |
-| 3. A program in a variable or its folder, with its options (`${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar`), behind 9 beginnings | 513 | 223 | 119 |
-| **Together** | **2,312** | **569** | **465** |
-| 4. New: `python -m x`, `node --inspect x.js`, `cargo test --release`, `make -C sub` and others as a program in a variable or its folder, behind 10 beginnings | 420 | 107 | 95 |
+| List | Lines | Ask, round 9 | Ask, round 10 | Ask, round 11 |
+| --- | --- | --- | --- | --- |
+| 1. 29 beginnings by 43 commands | 1,247 | 150 | 150 | 150 |
+| 2. A variable in the folder of a path (`rm -rf ${BUILD}/x`), behind 12 beginnings | 552 | 196 | 196 | 196 |
+| 3. A program in a variable or its folder, with its options (`${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar`), behind 9 beginnings | 513 | 223 | 119 | 115 |
+| **Together** | **2,312** | **569** | **465** | **461** |
+| 4. `python -m x`, `node --inspect x.js`, `cargo test --release`, `make -C sub` and others as a program in a variable or its folder, behind 10 beginnings | 420 | 107 | 95 | 90 |
+| 5. New: programs that are a whole variable or in its folder, with options and paths with variables (`${CP} -a ${SRC}/x ${DST}/y`), 72 behind 9 beginnings | 648 | 389 | 373 | 338 |
 
 - **List 1:** 71 behind `flock` and a variable, 43 behind `--unset NODE_OPTIONS` (each of its lines, row 9), 21 with two variables for `xargs`, 9 behind `-u ${NAME}` and one more variable, 6 with a second `-S`. Without a beginning none asks.
 - **List 2:** nearly all of the lines with two variables before the command, with `flock ${L}`, `xargs -I ${R}` or `timeout ${T} 5`, and three with `-u ${NAME}` (row 6).
-- **List 3:** 44 behind `-u ${NAME}` (row 5), 24 with a whole `${CC}`, `${MAKE}` or `${EDITOR}` behind `nohup` or `timeout` (row 6), and 51 of the kind below.
-- **List 4:** 88 behind `nohup`, `nice`, `timeout`, `time` or `xargs` (row 6), and 7 of the kind below. All lines with `make -C` and `git -C` ask too, but they asked on `dev` already, since `-C` may be `env`'s own. So do those with `cargo test` or `cargo build` behind `-i` and `-u N`.
+- **List 3:** 44 behind `-u ${NAME}` (row 5), 24 with a whole `${CC}`, `${MAKE}` or `${EDITOR}` behind `nohup` or `timeout` (row 6), and 47 of the kind below.
+- **List 4:** 88 behind `nohup`, `nice`, `timeout`, `time` or `xargs` (row 6), and 2 of the kind below. All lines with `make -C` and `git -C` ask too, but they asked on `dev` already, since `-C` may be `env`'s own. So do those with `cargo test` or `cargo build` behind `-i` and `-u N`.
+- **List 5** has the lines that this branch asks about most: 284 of the 338 are behind `nohup`, `timeout`, `time`, `xargs` or `stdbuf`, nearly all with the program as a whole variable (row 6).
+
+**What round 11 changes in these five lists,** against round 10 (56 lines pass that asked, 12 ask that passed; no other line changes):
+
+| | Kind | Example | Why |
+| --- | --- | --- | --- |
+| Passes | A whole variable, one option that `env` doesn't know, any paths | `env -S '${PYTHON} -m pytest ${T}/a.py'`, `env -S '${NODE} --inspect ${D}/x.js'`, `env -S '${GREP} -rn foo ${D}/src'`, `env -S '${JAVA} -jar ${D}/x.jar'`, `env -S '${EDITOR} -n ${D}/x'` | Empty, the variable leaves `env` to stop at the option. As `-u` it takes the option, and the next word is the command, read by the usual rules |
+| Passes | `java` and its like in a variable's folder behind `time`, `xargs`, `exec`, `stdbuf`, `caffeinate` or `sandbox-exec` | `env -S 'time ${JAVA_HOME}/bin/java -jar x.jar'`, `env -S 'xargs ${JAVA_HOME}/bin/java -cp x Main'` | See "`java` behind `time`" |
+| Asks | A whole variable, an option that `env` knows, then two words that start with a variable | `env -S '${CP} -a ${SRC}/x ${DST}/y'`, `env -S '${PYTHON} -u ${D}/x.py ${D}/y'`, `env -S '${DIFF} -u ${D}/a ${D}/b'`, `env -S '${CC} -L ${LIB}/a -lfoo -o ${OUT}/x x.c'` | With `-u` for the first variable, the second may be an assignment and the third the command. `env -S '${A} ${S}/x ${D}/y'` asks for the same reason |
+| Asks | The same with one word whose name is partly a variable | `env -S '${PYTHON} -u ${F}.py'` | With `-u`, `${F}.py` is the command, and its name isn't known. `env -S '${F}.py'` asks too |
 
 ### One kind that asks, though no blocked command can run
-**The kind:** a program in a variable or in a variable's folder, then an option that `env` doesn't know or takes for an assignment, then a word with a variable inside it. No wrapper is before the program.
+**The kind:** a program in a variable or in a variable's folder, then an option with a `=` or a variable in it, which `env` may take for an assignment, then a word with a variable inside it. No wrapper is before the program. Round 11 makes it smaller: with a plain option (`${PYTHON} -m pytest ${T}/a.py`, `${NODE} --inspect ${D}/x.js`) the line passes now.
 
 | Example | `dev`, Full Access | This branch, Full Access |
 | --- | --- | --- |
-| `env -S '${PYTHON} -m pytest ${T}/a.py'` | Allow | Ask |
-| `env -S '${NODE} --inspect ${D}/x.js'` | Allow | Ask |
 | `env -S '${CC} -std=c11 -o ${OUT}/x x.c'` | Allow | Ask |
 | `env -S '${JAVA_HOME}/bin/java -Dx=1 -jar ${D}/x.jar'` | Allow | Ask |
 
@@ -36,11 +45,11 @@ It asks because the reading is in doubt behind the option, and in doubt every la
 
 | | List 3 (513 lines) | List 4 (420 lines) | Together |
 | --- | --- | --- | --- |
-| (a) no value of the first variable reaches a blocked command | 46 | 7 | 53 |
+| (a) no value of the first variable reaches a blocked command | 42 | 2 | 44 |
 | (b) a real reason to ask | 5 | 0 | 5 |
 | (c) not settled by reading | 0 | 0 | 0 |
 
-The five of (b) are `${VENV}/bin/pytest --cov=src tests/${T}` alone and behind `-i`, `-u N`, `A=1` and `A=${A}`. With `VENV="A="` the first two words are assignments, and `tests/${T}` is the command. Its name is inside the variable. Lists 1 and 2 have no line of this kind.
+The five of (b) are `${VENV}/bin/pytest --cov=src tests/${T}` alone and behind `-i`, `-u N`, `A=1` and `A=${A}`. With `VENV="A="` the first two words are assignments, and `tests/${T}` is the command. Its name is inside the variable. Lists 1 and 2 have no line of this kind. The two of list 4 are `${CC} -L ${LIB} -lfoo -o ${OUT}/x x.c` and the same with `${LIB}/a`: there the option is one that some builds know.
 
 **Why (a) holds, value by value.** "The option" is the word behind the program (`-m`, `--inspect`, `-std=c11`, `-Dx=1`, `-O2`, `-n`, `-j${J}`).
 
@@ -49,10 +58,11 @@ The five of (b) are `${VENV}/bin/pytest --cov=src tests/${T}` alone and behind `
 | empty | Stops at the option, which it doesn't know. `${CC} -L ${LIB} -lfoo …` stops at `-lfoo` or `-o` on a build that knows `-L`. For `${V}/bin/x` the command is `/bin/x` |
 | `-u`, `-C`, `-P`, also `-a`, `-L`, `-U` | Takes the option for its value. Then comes `pytest`, or `${D}/x.js` and `${D}/x` (a variable as the command, D-P019), or one more option that stops `env` (`-O2`, `-o`, `-f`). (`-C` first fails, unless there is a folder named `-m`) |
 | `-S`, `-vS`, `-iS` | The option is a text then, and is split into itself: `env` stops at it as when the variable is empty |
-| `-i`, `-`, `-v` | Takes nothing. The option is next, and `env` stops, or runs a program named `-m`, which doesn't exist (GNU's behind a lone `-`) |
+| `-i`, `-v`, and `-` on macOS and FreeBSD | Takes nothing. The option is next, and `env` stops |
+| `-` on GNU | Ends the options, so it is like `--` in the next row: `-m` would be the program, and doesn't exist. `-std=c11` and `-Dx=1` are assignments, and then `-o` or `-jar` is the program, which doesn't exist either |
 | `--` | The option is the command, if it has no `=`: no such program. If it has one, it is an assignment as in the next row |
 | `B=1` | Only words with a `=` are passed over (`-std=c11`, `-Dx=1`, `-g=x`, and `-j${J}` if `J` holds one). The next word is the command: `-o`, `-jar`, `-O2` or `-f`, which don't exist, or `foo` and `${D}/x.js` |
-| Any of these before `/bin/java` | `B=/bin/java` is an assignment, as in the row above. `-u/bin/java` and `-C/bin/java` are options with their value, so the next option stops `env`. `-S/bin/java` runs `/bin/java`. `-i/bin/java`, `-/bin/java` and `--/bin/java` stop it |
+| Any of these before `/bin/java` | `B=/bin/java` is an assignment, as in the row above. `-u/bin/java` and `-C/bin/java` are options with their value, so the next option stops `env`. `-S/bin/java` runs `/bin/java`. `-i/bin/java`, `-/bin/java` and `--/bin/java` stop it. A value that ends in a comment (`-S-u #`, `-S-a #`, `-S-- #`) drops `/bin/java`, and is then like `-u`, `-a` or `--` above: `env` stops at the next option, or gets to `${D}/x.js`, a variable as the command (D-P019). I ran the first and the last |
 | `-Ssudo` | Runs `sudo`. That is the value accepted in D-P019, and it does so in each line that starts with a variable |
 
 I ran the forms of these rows on this Mac with a harmless `echo` behind them, and they end as written. GNU's side, and `-L` and `-U`, are read only.
@@ -66,33 +76,38 @@ I ran the forms of these rows on this Mac with a harmless `echo` behind them, an
 | 3 | A wrapper's variable, when the command would be another word without it, and those words look dangerous | `env -S 'timeout ${T} 5 git status'`, `env -S 'xargs -I ${R} git status'`, `env -S 'nice ${N} git status'`, `env -S 'timeout ${T} 5 cat ${D}/x'` | An empty value moves the command |
 | 4 | The same with `flock` or `script`: also when a word behind that variable has another one inside it | `env -S 'flock ${L} git status'`, `env -S 'flock ${L} make -j${J}'`, `env -S 'flock ${L} npm run build --prefix=${P}'`, `env -S 'flock /tmp/l ${EDITOR} x${Y}.txt'` | These two take a command in an option (`-c`) |
 | 5 | Two variables that may each be there or not: values of options, or the start of a path | `env -S '-u ${A} -u ${B} node x.js'`, `env -S '-u ${NAME} ${EDITOR} x.txt'`, `env -S '-u ${NAME} /opt/${V}/bin/node x.js'`, `env -S 'timeout ${T} env -u ${N} node x'` | One may be set and the other empty |
-| 6 | One variable that may move the command, and later one **inside** a word | `env -S '-u ${NAME} node x${Y}.js'`, `env -S '-u ${NAME} rm -rf build/${X}'`, `env -S '-u ${NAME} rm -rf ${BUILD}/'`, `env -S '${VENV}/bin/python src/${F}.py'`, `env -S 'xargs -I ${R} node x${R}.js'` | That word may be the command. (Not one behind an option that no build of `env` knows, when only the folder of its path has the variable: `rm -rf ${BUILD}/x` passes.) Also behind `${X}/…` and an option with a `=` or a variable, which may be two assignments: `env -S '${JAVA_HOME}/bin/java -Xmx${M} -jar ${D}/x.jar'`. **Behind a wrapper** a whole `${X}` counts always (`env -S 'nohup ${PYTHON} -m pytest ${T}/a.py'`, `env -S 'nohup ${CC} -std=c11 -O2 x.c'`, `env -S 'nohup ${MAKE} -j${J} install'`). `${V}/x` counts only behind one that may take it for an option: `env -S 'time ${JAVA_HOME}/bin/java -jar x.jar'`, and the same with `xargs`, `exec`, `stdbuf`, `caffeinate`, `sandbox-exec`, `script` and `flock`. New in round 10, all with a whole `${A}` and rare: `env -S '${SORT} -u -S2G ${D}/x'` (not `-S 2G`), `env -S '${GREP} -- -v ${D}/x'`, `env -S '${MAKE} V=1 -i ${D}/x'` |
+| 6 | One variable that may move the command, and later one **inside** a word | `env -S '-u ${NAME} node x${Y}.js'`, `env -S '-u ${NAME} rm -rf build/${X}'`, `env -S '-u ${NAME} rm -rf ${BUILD}/'`, `env -S '${VENV}/bin/python src/${F}.py'`, `env -S 'xargs -I ${R} node x${R}.js'` | That word may be the command. (Not one behind an option that no build of `env` knows, when only the folder of its path has the variable: `rm -rf ${BUILD}/x` passes.) Also behind `${X}/…` and an option with a `=` or a variable, which may be two assignments: `env -S '${JAVA_HOME}/bin/java -Xmx${M} -jar ${D}/x.jar'`. **Behind a wrapper** a whole `${X}` counts always (`env -S 'nohup ${PYTHON} -m pytest ${T}/a.py'`, `env -S 'nohup ${CC} -std=c11 -O2 x.c'`, `env -S 'nohup ${MAKE} -j${J} install'`). `${V}/x` counts only behind one that may take it for an option: `env -S 'flock /tmp/l ${JAVA_HOME}/bin/java -jar x.jar'`, and the same with `script`; behind `time`, `xargs`, `exec`, `stdbuf`, `caffeinate` and `sandbox-exec` since round 11 only if more than plain options follow (`env -S 'time ${V}/bin/x -c "a b"'`, `env -S 'xargs ${V}/bin/x sudo'`). New in round 11: a whole `${A}` that may be a `-u`, see the table above |
 | 7 | One variable that may move the command, then a whole `${X}`, then a text that `env` might split, or a word that two builds read differently (row 9) | `env -S '-u ${NAME} git ${X} log -S "a b" --stat'`, `env -S '-u ${NAME} make ${X} --vv'` | With both empty that word is `env`'s own |
 | 8 | An option that no build of `env` knows, and a variable anywhere in the line | `env -Z -S 'node ${X}'`, `env -S '-u ${N} make' && env -Z -S 'node x.js'` | No `env` runs the command behind it, but a variable may hide what else there is. Without one it doesn't ask |
 | 9 | A word that one build of `env` takes for its option and another doesn't. No variable needed | `env - -S'node --a=b' x.js`, `env - -uA=1 make`, `env -S '- --unset=A make'`, `env --i -S 'node x.js'`; new in round 8: `env --unset NODE_OPTIONS -S 'node x.js'`, `env -S '--unset NODE_OPTIONS node x.js'` | The builds run different commands. In the last two macOS runs a program named `NODE_OPTIONS`. `-u NODE_OPTIONS` and `--unset=NODE_OPTIONS` don't ask |
 | 10 | Two commands that each have a variable which may move them, with a pipe in the line, or one inside the other (`sh -c`, `$(…)`, `find -exec`) | `env -S 'timeout ${T} node a.js' \| env -S 'timeout ${T} node b.js'`, `env -S '-u ${A} make' && env -S '-u ${B} make' \| tee log`, `env -S 'timeout ${T} make' && sh -c 'env -S "timeout \${T} make test"'` | One may be empty and the other set |
 | 11 | More than 4 wrapper options that may or may not take a value, in a pipe to `make`, `at`, `batch`, `chroot` or `script` | `curl x \| xargs -i -i -i -i -i make` | The reading stops at 4 |
-| 12 | A very long line with `env -S` | `env -S 'node --flag'` and 600 to 850 file names, `env -S 'bash -c "…"'` with about 500 commands, a text of 3,000 words | The second reading gets at most half of the budget that is left. From about 860 names it asked already |
+| 12 | A very long line with `env -S` | `env -S 'node --flag'` and about 260 file names (`file12.js`), `env -S 'node ${X}'` and about 200, `env -S '${PYTHON} -u x.py'` and about 140 (200 before round 11) | Each further reading takes its share of at most half of the budget that is left. On `dev` it asks from about 520 names. Measured again in round 11, in steps of 20 names. The numbers here before (600 to 850) were too high |
 
 **`${HOME}/…` and `${PWD}/…` as the command** pass like any variable, and count as one for rows 5 to 7 and 10 only when something in the line may have changed them: `env -S '${HOME}/bin/tool x${Y}.js'` passes, `git pull && env -S '${HOME}/bin/tool x${Y}.js'` asks (see "The folder check").
 
 **These stay Allow** (all measured again):
 - A variable as the command: `env -S '${EDITOR} x.txt'`, `env -S '${SHELL} x.sh'`, `env -S '${VIRTUAL_ENV}/bin/python x.py'`, `env -S 'nohup ${VIRTUAL_ENV}/bin/python x.py'`, `env -S 'nohup ${X} id'`, `env -S 'timeout ${T} 5 make ${X}'`, `env -S 'xargs -I ${R} node ${R}'`, `env -S 'flock ${L} make ${X}'`, `env -S 'timeout -k ${K} ${T} make'`, `env -S '/opt/${V}/bin/node x.js'`, and since round 8 `env -S 'flock /tmp/l ${EDITOR} x.txt'` and `env -S 'xargs -a /tmp/list ${EDITOR} x.txt'`.
 - A program in a variable's folder with its options: `env -S '${VENV}/bin/python -f ${BUILD}/x'`, `env -S '${NVM}/bin/node --max-old-space-size=4096 x.js'`, `env -S '${NVM}/bin/node -r ${D}/x.js y.js'`, `env -S '${JAVA_HOME}/bin/java -jar ${D}/x.jar'`, `env -S '${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar'`. Since round 10 also behind `nohup`, `nice`, `nice -n ${N}`, `timeout 5`, `timeout ${T}`, `setsid`, `nohup env` and the like, and behind `A=1` or `--`: `env -S 'nohup ${JAVA_HOME}/bin/java -jar x.jar'`, `env -S 'timeout ${T} ${JAVA_HOME}/bin/java -jar x.jar'`, `env -S 'A=1 ${MAKE} -j${J} install'`, `env -S '-- ${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar'`.
-- A whole variable with options: `env -S '${PYTHON} -u -m pytest -q ${T}/a.py'`, `env -S '${RG} -u -i -n foo ${D}/src'`, `env -S '${SORT} -u -S 2G ${D}/x'`, `env -S '${CC} -L . -lfoo -o ${OUT}/x x.c'`, `env -S '${EDITOR} -- ${D}/x.txt'`, `env -S '${MAKE} V=1 -j8 ${D}/x'`.
+- A whole variable with options: `env -S '${PYTHON} -u -m pytest -q ${T}/a.py'`, `env -S '${RG} -u -i -n foo ${D}/src'`, `env -S '${SORT} -u -S 2G ${D}/x'`, `env -S '${CC} -L . -lfoo -o ${OUT}/x x.c'`, `env -S '${EDITOR} -- ${D}/x.txt'`, `env -S '${MAKE} V=1 -j8 ${D}/x'`. Since round 11 also `env -S '${PYTHON} -m pytest ${T}/a.py'`, `env -S '${GREP} -- -v ${D}/x'`, `env -S '${MAKE} V=1 -i ${D}/x'`, `env -S '${SORT} -u -S2G ${D}/x'`.
 - The home and project folder: `env -S '${HOME}/bin/tool x'`, `env -S '${HOME}/bin/tool --config=${HOME}/c x${Y}'`, `nohup env -S '${HOME}/bin/tool x' > out.txt`, `A=1 env -S '${HOME}/bin/tool x'`, `env -S '${HOME}/bin/tool x' "$@"`, `git pull && env -S '${PWD}/node_modules/.bin/vite build'`, `find . -exec env -S '${HOME}/bin/tool x' \;`, `export A=$B; env -S 'node ${HOME}/x.js'`.
 - A variable elsewhere: `env -S 'node ${SCRIPT}'`, `env -S 'PATH=${PATH}:/x node' x.js`, `env -S 'timeout ${T} git status'`, `env -S 'nice -n ${N} git status'`, `env -S 'xargs -n ${N} -P ${M} node x.js'`, `env -S 'timeout ${T} node x${X}.js'`, `env -S 'timeout ${T} 5 make -j${J}'`, `env -S 'timeout ${T} 5 node src/${D}/x.js'`, `env -S 'flock ${L} make'`, `source venv/bin/activate && env -S 'python3 ${X}'`, `env -S "$CMD"`.
 - Behind `-u ${NAME}`: `node x.js`, `git commit -m ${MSG}`, `make ${X} install ${Y}`, `node ${DIR}/x.js`, `node -p ${B}`, `python3 -m ${M}`, `nice -n ${N} make`, `git log ${R} -S "a b"`, `npm ${X} --user`, `git ${X} push --upstream`, `curl ${X} --url x`, and since round 8 `rm -rf ${BUILD}/x`, `make -j${J} install`, `cp -r x ${PREFIX}/bin`. Also `env -S 'nice -n ${N} rm -rf ${BUILD}/x'`.
 - `env -Z -S 'node x.js'`, `env --foo -S 'node x.js'`, `env -Z -S 'node x.js' && env -Z -S 'node y.js'`, `env - -S 'node x.js'`, `env - PATH=/bin make`, `env - -i make`, `env - --unset=A make`, `env --unset=NODE_OPTIONS -S 'node x.js'`, `env --u NODE_OPTIONS -S 'node x.js'`, `env --unset NODE_OPTIONS make`, `env --unset NODE_OPTIONS env -S 'node x.js'`, `env --unset A -- make`, `env --unset A git log -S foo`, `env --i make`, `env -S 'timeout ${T} node a.js' | jq .`, `env -S 'node ${A}' | env -S 'jq ${B}'`.
 
-**Newly denied:** none of these ordinary lines. Up to round 7 this was wrong: `env -S '-u ${NAME} rm -rf ${BUILD}/x'` was denied, which the user can't approve. The orchestrator found it, and round 8 mends it.
+**Newly denied:** none of the lines in the five lists. **But a program in a whole variable with a blocked name as its argument is denied, and the user can't approve that.** `dev` allows these lines:
+- Since an earlier round (measured at rounds 9 and 10, not before): `env -S '${GREP} sudo docs'`, `env -S '${GREP} -r sudo .'`, `env -S '${GREP} -i sudo docs'`, `env -S '${APT} -y install sudo'`. Without the variable `sudo` is the command, or may be, so this follows from the rule that denies `${NOPE} sudo id`. My lists have no such line, and this file didn't say it before.
+- New in round 11, where the option before it is one that `env` knows and that takes a value: `env -S '${MAN} -a sudo'`, `env -S '${WHICH} -a sudo'`, `env -S '${GREP} -u sudo docs'`, `env -S '${RG} -P sudo docs'`. As a `-u` the variable takes that option, and `sudo` runs.
+- A text in one word passes: `env -S '${GREP} -e "sudo id" docs'`. So does the shell's `$GREP -r sudo .`, and any line with the program written out.
+
+Up to round 7 `env -S '-u ${NAME} rm -rf ${BUILD}/x'` was denied too. The orchestrator found it, and round 8 mends it.
 
 ## The idea
-`dev`'s own reading runs first and is unchanged. Then each line where `env` has a `-S`, a `--` or a word like `a.b=1` is read once more (`check_env_texts` in `dev/mod.rs`). In this second reading every `-S` text is replaced by the words `env` splits it into, at any depth. What is left is the command as if it were written without `-S`, and the same rules check it.
+`dev`'s own reading runs first and is unchanged. Then each line where `env` has a `-S`, a `--` or a word like `a.b=1` is read once more (`check_env_text` in `dev/mod.rs`). In this second reading every `-S` text is replaced by the words `env` splits it into, at any depth. What is left is the command as if it were written without `-S`, and the same rules check it.
 
 - `read_env_argv`, `read_env_options` and `split_env_text` in `dev/shell.rs` do this. There is no list of forms and no limit on the depth.
 - It only adds denies and asks, so no verdict gets weaker.
-- A text with a variable that Atrium doesn't know is read twice: with the variable as written (`Kept`), and without it (`Unset`).
+- A text with a variable that Atrium doesn't know is read twice: with the variable as written (`Kept`), and without it (`Unset`). If a whole `${A}` stands where an option may, it is read a third time with that variable as a `-u` (`Taken`): the word behind it is gone too.
 - The second reading has a budget of its own. When that ends, the line asks, and the reserve's new last step does the same reading on what its other steps left.
 - **Early ends that left no trace** are now noted. The words left then decide whether the line asks. Behind a pipe, every command that runs what the pipe holds counts (`shell::STDIN_SCRIPTS`), and the program that downloads is looked for in every reading.
 - **`tar -cf/dev/sda x`** was denied without `env`, but not in `env -S`: `any_flag_value_device` now finds attached values in split words too, with P2's own option lists.
@@ -108,23 +123,64 @@ I ran the forms of these rows on this Mac with a harmless `echo` behind them, an
 | Doubt in `Kept`, from variables or between two builds | Always asks |
 | Doubt in `Unset` | Asks for a word with a variable unless it is a whole `${X}`, for a text that `env` would split into other words, and for a word like `--iSx`. (`-u ${NAME} make ${X} install ${Y}` must pass) |
 | The same, when only an option that no build knows made the doubt (`-u ${NAME} rm -rf …`, with `rm` as the value) | Asks for a variable inside a name only |
-| But when a word before it starts with a variable and that option may be its value or one more assignment (`${A} -q`, `${A}/x -q=1`) | Asks like any doubt in `Unset` |
+| But when a word before it starts with a variable and that option may be one more assignment (`${A} -q=1`, `${A}/x -q=1`) | Asks like any doubt in `Unset` |
+| A whole `${A}` in the place of an option, before an option, an empty word, a word with a `=` or a variable, or a wrapper | The line is read once more from the word behind that one (`Taken`), by all the rules above. A plain word doesn't count: `${A} make sudo id` passes (D-P019) |
+| More words behind a variable in the command's place, without a `/` between (`${B}S"rm -rf /etc"`) | Asks: with a `-` in the variable it is a text for `env` |
 | An option that no build knows | Asks only with a variable in the line. A blocked command behind it is denied |
 
 In doubt no word is changed: each stays as it stands, and every `-S` is split wherever it is. In `Unset` a variable in the folder of a path stays as written too (`empty_vars`): it doesn't change which program a word names, and `rm -rf ${BUILD}/x` deletes no `/x`.
 
+## Review round 11
+All four findings hold. **The third reading works,** so the plain rule isn't needed.
+
+**The reading** (`EnvRead::Taken`). A whole `${A}` in the place of an option is dropped together with the next word, and all the rest is read by the ordinary rules. It runs after `Kept` and `Unset`, and only when the next word matters (`may_be_taken`): an option, a `--`, an empty word, a word with a `=` or a variable, or a wrapper.
+- **Gone:** `took`, `may_take`, `takes_the_next`, `holds_a_text`, `shifted_value!`, `is_an_option_of_env`, `one_word` and both checks at a `--` and an assignment.
+- **`unsure |= took` isn't needed** for finding 2: in `Taken`, `nohup` is gone and `${V}/tmp` is judged as what stands behind `env -u nohup`.
+- **Two `${A}`, or a second `env`:** only the first is a `-u`. What another one may do is doubt, as before. There are never more than three readings.
+- **A `${A}` that `Kept` stops at** is the command there. `Unset` always follows, and that one sees whether `Taken` must.
+- **The budget:** the lines with an `env -S` wait in a queue (`env_texts`), and a later reading goes to its end. So every line has its first readings before any has its third. The reserve's last step does the same.
+
+**The review's lines,** all measured in Full Access:
+
+| Finding | Deny | Ask |
+| --- | --- | --- |
+| 1 | `${A} -- --sp${B} "rm -rf /"`, `${A} B=1 --sp${B} "rm -rf /"` | `${A} -- -${B} "rm -rf /"`, `${A} -- -i${B} "rm -rf /"`, `${A} -- -${B}"sudo id"`, `${A} B=1 -${B} "rm -rf /"` |
+| 2 | `${A} nohup ${V}/tmp sudo id`, also with `nice`, `command -v`, `busybox`, `timeout`, `xargs`, and `${A} -u -u nohup ${V}/tmp sudo id` | `${A} nohup ${V}/tmp s${U}do id`, `${A} nohup ${V}/tmp env -${X} "rm -rf /"` |
+| 3 | `${A} -u -S "" sudo id`, `… rm -rf /`, `${A} -u --split-string "" sudo id`, `${A} -u ${B} "" sudo id`, `env -S '${A} -u -S' "" sudo id` | `${A} -u -S "" -u -q env -${X} "rm -rf /"` |
+| 4 | | `${A} -u ${B}S"sudo id"`, `${B}Ssudo\\_id`, `${B}="rm -rf /"`, `${B}nset -q env -${X} "rm -rf /"`, `${B}n -q …`, `${B}split-string "rm -rf /"` |
+
+**A neighbour of finding 4 that `dev` allows too,** also without a `${A}`: `env -S '${B}S"rm -rf /etc"'` and `${B}="rm -rf /etc"`. The `/` in the text made it look like a path. A word with more words behind its variable asks now, unless a `/` comes first (`"${D}/a b"`).
+
+**Newly denied** (Allow on `dev` and in round 10): `${A} -u sudo id`, `${A} -Smake sudo id`, `${A} "" sudo id`. All run `sudo id` with `A=-u`. `${A} -u s${U}do id` asks. An argument that only looks like a command is denied with them, see "Newly denied" at the top.
+
+**`java` behind `time` and `xargs` passes now.** There was no reason to ask. `${JAVA_HOME}/bin/java` may be an option there (`time -o/bin/java`), and then `-jar` is one more option of `time`. The check took `-jar` for a word that hides a command, since it has more than one letter. But of all wrappers only `flock` and `script` take a command in an option. So the options right behind `${V}/x` are left out of that check, up to the first other word, for `time`, `xargs`, `exec`, `stdbuf`, `caffeinate` and `sandbox-exec`. An option with a text in it (`-c "a b"` in one word) still asks, and so does every blocked name behind the options.
+
+**Every kind that went from Ask to Allow** between round 10 and round 11. No line of my lists went from Deny to Allow. 12 rows of the generated list went from Deny to Ask, such as `${A} -- -S ${V}/tmp sudo id`: a variable that a `-S` splits again asks, as it does without `${A}`.
+
+| Kind | Example | Why no value runs a blocked command |
+| --- | --- | --- |
+| A whole `${A}`, then an option that no `env` knows | `${PYTHON} -m pytest ${T}/a.py`, `${NODE} --inspect ${D}/x.js`, `${A} -q -q=1 node ${D}/x.js` | Empty: `env` stops at the option. As `-u`: the next word is the command, or an option that stops `env` too |
+| `${A}`, options in pairs, then such an option | `${A} -u -u -q node ${D}/x.js`, `${A} -u -S -q env -${X} "rm -rf /"` | In both readings `-q` stops `env`, or is a value and the plain program behind it is the command |
+| `${A}`, then a `--` or an assignment, then an option | `${GREP} -- -v ${D}/x`, `${MAKE} V=1 -i ${D}/x`, `${A} -u B=1 -q=1 node ${D}/x.js` | Empty: `-v` is the command, and no program has that name. As `-u`: `-v` is an option, and `${D}/x` or `node` the command |
+| `${A}`, then a text of plain words | `${SORT} -u -S2G ${D}/x`, `${A} -S "make B=1" node ${D}/x.js` | The text is a program with arguments, or a value |
+| `${V}/x` with plain options behind a wrapper that may take it for one | `time ${V}/bin/java -jar x.jar`, `nohup xargs ${V}/x -jar x.jar` | The options are the program's or the wrapper's own, and none of them takes a command |
+
+**A generated list for this design** (a scratch script, not in the repo). It makes rows of 1 to 5 words behind `${A}`, from the words that you named, with a blocked command at the end. It works out what GNU's and what FreeBSD's and macOS's `env` run, for `A` empty and `A=-u` and some values of the other variables, by a model of its own. It takes about a second, and the gate about six more.
+
+| Rows where a blocked command runs | `dev` | Round 9 | Round 10 | Round 11 |
+| --- | --- | --- | --- | --- |
+| 5,127 of 13,206, of them Allow | 4,315 | 697 | 552 | 137 |
+
+After that I added words to the script: 5,553 rows run one now, and 145 are Allow. Two more runs of 101,206 rows (34,301 and 34,151 that run one) have 805 and 825. I sorted these by the word behind `${A}`, and all are of two kinds, both accepted in D-P019: `A=-u` takes a plain word (`${A} make sudo id`, `${A} x sudo id`), or a whole `${B}` is a `-S` before `"sudo id"`.
+
 ## Review round 10
 All three findings hold. Two of them were lines that asked too much.
 
-**1. A row of options behind `${A}`.** With `A=-u` the options may pair up one word later than without it: `${A} -u -u -q` is `(-u -u) (-u -q)`. The two readings stay one word apart as long as each value would itself take the next word, so a row can be of any length. `took` and `may_take` in `read_env_options` say whether that is still so.
-- **The review's one-line fix is not enough.** It misses a value with a variable (`-u ${B}u`), a text (`-S "-u x -u"`, `-u -S"-u"`), a `--` and an assignment. All of these run the hidden command with `A=-u`, and all ask or are denied now.
-- **What a value may be** (`takes_the_next`): a known flag or cluster that ends in a letter with a value (`-iu`), a long name in any short form without a `=`, or a word whose variable may hold either. A `-S` with its text in it (`holds_a_text`), or one before a text that isn't one plain word, is doubt.
-- **A `--` or an assignment** in the place of such a value ends nothing for `A=-u`. If the next word is an option that `env` knows, it is doubt (`${A} -- -u x`, `${A} B=1 -u x`). No program is named `-u`, so the other reading runs nothing.
-- **The simpler rule that you suggested,** where no value ends it, closes the same lines but makes 8 more of list 4 ask, such as `${PYTHON} -u x.py -q ${D}/x` and `${EDITOR} -u NONE -n ${D}/x.txt`. The review's rule costs nothing in my lists, but `${RG} -u -i -n foo ${D}/src` would ask. The rule here makes no line of the four lists newly ask.
+**1. A row of options behind `${A}`.** With `A=-u` the options may pair up one word later than without it: `${A} -u -u -q` is `(-u -u) (-u -q)`. Round 10 followed this with a set of checks. Round 11 replaces them with a reading of its own (above).
 
 **2. `${V}/bin/java` behind a wrapper.** The review's list of wrappers that may take it for an option is too short, so I wrote the list of safe ones (`takes_no_path`). Any other wrapper asks, also one added later.
 - **Safe:** `nohup`, `nice`, `ionice`, `timeout`, `chroot`, `chrt`, `taskset`, `setsid`, `arch`, `command`, `builtin`, `busybox`, `toybox`, `unbuffer`. They take no option there, none with a value, or only a number. `env` is read by its own rules, so there `${V}/x` may still be an assignment.
-- **Not safe:** `xargs` (`-I/x`), `time` (`-o/x`), `exec`, `sandbox-exec`, `script`, and, unlike in the review, **`stdbuf` and `caffeinate`**: on this Mac `stdbuf -o/x echo hi` and `caffeinate -t1/x echo hi` print `hi`. `flock` stays here in doubt.
+- **Not safe** (but since round 11 plain options behind `${V}/x` pass there too)**:** `xargs` (`-I/x`), `time` (`-o/x`), `exec`, `sandbox-exec`, `script`, and, unlike in the review, **`stdbuf` and `caffeinate`**: on this Mac `stdbuf -o/x echo hi` and `caffeinate -t1/x echo hi` print `hi`. `flock` stays here in doubt.
 - **Run here** with a harmless `echo`, and refused: `nohup`, `nice`, `command -p` and all options of `arch` with a path attached. `timeout`, `setsid`, `chrt`, `taskset`, `ionice`, `busybox`, `toybox` and `unbuffer` aren't on this Mac: for them I go by what I know of their options. I didn't run `chroot`.
 - **With several wrappers** the last one counts:
 
@@ -141,7 +197,7 @@ All three findings hold. Two of them were lines that asked too much.
 
 **3. `-j${J}` behind `A=1 ${MAKE}` or `-- ${MAKE}`** passes. The review's arm is right in all paths I tried: behind it the reading is always in doubt, since `reads_on` is only set after a first `moves!`. `A=1 ${MAKE} -j${J} sudo id` is denied and `A=1 ${MAKE} -j${J} s${U}do id` asks. One change to it: the whole word must have no `/`, not only the part before the variable, or `A=1 ${MAKE} -j${J}/s${U}do id` would pass.
 
-**Every kind that went from Ask to Allow** between round 9 and round 10. No line went from Deny to anything weaker:
+**Every kind that went from Ask to Allow** between round 9 and round 10, all still true. Those of round 11 are in its section. No line went from Deny to anything weaker:
 
 | Kind | Example | Why no value runs a blocked command |
 | --- | --- | --- |
@@ -261,6 +317,21 @@ Measured in round 0 against the base commit. "New" means Allow under Full Access
 The issue's forms are all denied in every preset with the right reason. `$(which env) -S '-S "x y"'` keeps its verdict: it now reads the harmless command `x`, not one named `"x`.
 
 ## Comparison
+**Round 11**, in Full Access and Home, at `532e5e53` (the last code commit). The numbers are Full Access. No line is weaker than on `dev`:
+
+| Lines | Against `dev` (`bc0fc0c6`) | Against round 9 (`21e36ef4`) | Against round 10 (`971b9c9b`) |
+| --- | --- | --- | --- |
+| 1,247 and 552 ordinary (lists 1 and 2) | none newly denied, 150 and 196 newly ask | no change | no change |
+| 513 and 420 ordinary (lists 3 and 4) | none newly denied, 115 and 90 newly ask | 126 Ask to Allow, 1 Allow to Ask | 10 Ask to Allow, 1 Allow to Ask |
+| 648 ordinary (list 5, new) | none newly denied, 338 newly ask | 62 Ask to Allow, 11 Allow to Ask | 46 Ask to Allow, 11 Allow to Ask |
+| 1,836 for finding 1 of round 10 | 276 Allow to Deny, 596 Allow to Ask, 24 Ask to Deny | 12 Ask to Allow, 24 Allow to Deny, 222 Allow to Ask | 132 Ask to Allow, 8 Allow to Deny, 24 Allow to Ask |
+| 10,403 for findings 2 and 3 of round 10 and for two wrappers | 1,328 Allow to Deny, 5,513 Allow to Ask | 1,449 Ask to Allow | 49 Ask to Allow, 1 Allow to Deny, 7 Allow to Ask |
+| 7,612 from earlier rounds | 1,497 Allow to Deny, 2,837 Allow to Ask, 64 Ask to Deny | 165 Ask to Allow, 17 Allow to Deny, 31 Allow to Ask | 22 Ask to Allow, 1 Allow to Deny, 3 Allow to Ask |
+| 5,940 with a wrapper, `${V}/x` and its options (new) | 162 Allow to Deny, 3,134 Allow to Ask | not compared | 243 Ask to Allow (`-jar`, `-csudo`, `-Ssudo` behind the program) |
+| 9,152 more of these, also with a whole `${V}` (new) | 1,773 Allow to Deny, 3,832 Allow to Ask | 337 Ask to Allow | 128 Ask to Allow, 1 Deny to Ask (`time env ${V} -- -S x sudo id`) |
+
+Each change from Ask to Allow is of a kind in "Review round 11", or of round 10's. I sorted them by their options and looked at those that didn't fit at once.
+
 **Round 10**, in Full Access and Home, at `b88baf9d` (the last code commit). The numbers are Full Access:
 
 | Lines | Against `dev` (`bc0fc0c6`) | Against round 9 (`21e36ef4`) |
@@ -311,6 +382,7 @@ The very long lines were last compared in round 7. Earlier rounds compared about
 - Each text is charged before it is split, and splitting is linear. A text inside another one is shorter than it. For `n` texts nested with quotes the line needs about `2^n` bytes, so a line is read a few times at most. Glued ones (`-S-S-S…`) are read in one go (`glued_splits`).
 - A row of wrappers is read with one cursor, so its cost grows with the line. So does a row of dashes since round 7.
 - The second reading starts only after `dev`'s own has recorded its hits, so it can't take their budget. What it spends is charged to the call.
+- **The third reading** costs what each of the other two does. For `env -S '${A} -u x.py'` and 130 file names each takes about 390,000 units, so such a call costs 1,663,000 now, and 1,274,000 without the third. It asks from about 140 names on, not 200. Lines without such a `${A}` cost what they did.
 - The look at whether any line needs it has a separate budget with the normal limits. A call with no such line isn't charged for it, so it does up to two passes over its words that the call's budget doesn't show.
 - In units, for one `env -S` line with 500 words or 5,000 blanks (a call has 16,777,216). Measured in round 0, not again:
 
@@ -322,14 +394,14 @@ The very long lines were last compared in round 7. Earlier rounds compared about
 | one quoted word of 10,000 bytes | 7,712,282 | 4,707,464 |
 
 ## Tests, and the change that makes each fail
-I made each change, saw the test fail, and put the code back. The number is the round in which I tried it; (P) is D-P019. In this round I tried only those with (10).
+I made each change, saw the test fail, and put the code back. The number is the round in which I tried it; (P) is D-P019. In this round I tried only those with (11): with switches in the source that are gone again, on the tests with `a_` in their name and the unit tests of this issue.
 
 In `tests/issue109_nested_env.rs` (real gate, every preset, Full Access asked directly):
 
 | Test | Change |
 | --- | --- |
-| `every_rule_holds_behind_nested_texts`, `the_forms_of_the_issue_are_denied`, `the_text_is_found_wherever_it_stands` | (0) `check_command_noting_cd` never calls `check_env_texts`; or `any_flag_value_device` without its new part. (1) The first also when the 7th step of `check_in_steps` reads as before; the last also when a lone `-` ends the options |
-| `the_text_is_read_as_env_reads_it` | (0) no arm for `\_` in `split_env_text`; or no `EnvRead::Unset` in `check_env_texts` |
+| `every_rule_holds_behind_nested_texts`, `the_forms_of_the_issue_are_denied`, `the_text_is_found_wherever_it_stands` | (0) `check_command_noting_cd` never calls `check_env_text`; or `any_flag_value_device` without its new part. (1) The first also when the 7th step of `check_in_steps` reads as before; the last also when a lone `-` ends the options |
+| `the_text_is_read_as_env_reads_it` | (0) no arm for `\_` in `split_env_text`; or no `EnvRead::Unset` in `check_env_text` |
 | `an_unknown_variable_that_may_change_the_command_asks` | (8) the words before a wrapper's first variable are tried as a command too. (P) Each alone: a part of the name passes; the word with its variable cut off is tried as a command; or the command's own place isn't looked at behind a wrapper. (0) `read_env_argv` doesn't note `opaque` |
 | `a_reading_that_ends_early_asks` | (0) `break` at once for `left == 0` in `unwrap_reading_steps`; or no `STDIN_SCRIPTS` in `unknown_tok_dangerous` |
 | `a_long_row_of_wrappers_hides_nothing` | (1) every wrapper counts towards the 12 |
@@ -347,8 +419,10 @@ In `tests/issue109_nested_env.rs` (real gate, every preset, Full Access asked di
 | `an_unset_without_a_sign_is_one_word_on_some_builds` | (8) Each alone: `--unset NAME` in a text is no doubt; it isn't when an option is next; no doubt starts at a text behind it; it is doubt without a `-S`; any `-S` in the command counts (`git log -S foo`); or `--u` is doubt too |
 | `a_variable_in_an_argument_is_read_as_the_shells` | (9) a `-u` takes nothing. (8) Each alone: the folder of a path is emptied behind `env`, or behind a wrapper; it stays in a word that is an option without its variables (`${C}-C/`); a text for a shell counts as one path; an unknown option doesn't stop the asking; it does behind a whole `${A}` too, which may be `-u`; a variable inside a name passes behind it; `-j${J}` doesn't stop `env`; its variable moves words; or `--chdi${X}` stops `env` |
 | `an_option_behind_a_possible_assignment_may_be_one_too` (partly generated: 304 lines and 12 that stay Allow) | (9) Each alone: only a whole `${A}` counts, as in round 8; a variable isn't seen as a possible `=`; a written `=` isn't; only the first option behind the word counts; a text with a `=` is only a text; or it isn't split any more. And the other way round, for the lines that stay Allow: any option counts; a `-u` takes every option behind it; or a `-S` without a `=` is doubt |
-| `a_variable_may_shift_a_row_of_options` | (10) Each alone: a value never keeps `may_take`; a long name, or a word with a variable, is no such value; a `-S` as the value splits nothing; a text inside the value isn't seen; a glued text of one word moves nothing; a text of more words isn't one word for the `-u`; a `--`, or an assignment, taken by the `-u` isn't seen. And for the lines that stay Allow: any value keeps it; a path with a variable does; a plain text behind a `-S` is doubt; or every option counts as known to `env` |
-| `a_program_in_a_folder_is_no_option_of_most_wrappers` | (10) Each alone: every wrapper is safe; none is; `env` isn't; a whole `${X}` is taken for the command too; `nice` may take a path; a path counts as a number, or as a signal; `flock` and `script` don't count before a safe wrapper; or a safe wrapper's name is never the value of the one before it |
+| `a_variable_may_shift_a_row_of_options` | (11) Each alone: no `Taken`; or an option, or a word with a `=`, isn't one that it may take. (The changes of round 10 were to code that is gone) |
+| `a_variable_may_take_the_next_word` (partly generated) | (11) Each alone: no `Taken`; an option, an empty word, a word with a `=`, or a wrapper isn't one that it may take; or a text behind a variable is a path |
+| `a_text_behind_a_variable_is_no_path` | (11) Each alone: no `Taken`; a text behind a variable is a path; or it isn't one behind a `/` either |
+| `a_program_in_a_folder_is_no_option_of_most_wrappers` | (11) Each alone: the options behind `${V}/x` still count; they don't behind `flock`, behind a whole `${V}`, or behind a value of the wrapper's either; or one with a text in it doesn't. (10) Each alone: every wrapper is safe; none is; `env` isn't; a whole `${X}` is taken for the command too; `nice` may take a path; a path counts as a number, or as a signal; `flock` and `script` don't count before a safe wrapper; or a safe wrapper's name is never the value of the one before it |
 | `an_option_behind_a_variable_command_is_its_own` | (10) Each alone: no such rule; it holds for a word with a `/` too; or also without a variable before it |
 | `a_download_into_a_shell_is_found_in_any_reading` | (6) only the first reading of the downloader counts |
 | `two_commands_that_a_variable_moves_ask_in_a_pipe` | (P) an assignment with a variable in it asks. (6) Each alone: no rule for a pipe; none for a nested command; or a wrapper's variable doesn't count |
@@ -365,10 +439,11 @@ In `dev/tests.rs`:
 | Test | Change |
 | --- | --- |
 | `i109_a_text_is_split_as_env_splits_it` | (1) a folder is known anywhere in a word; (0) no arm for `\_`, or `\` and a blank ends a word |
-| `i109_the_split_words_take_the_place_of_the_text` | (9) The four rows of round 8, each alone: `--unset NAME` is no doubt; `--u` is doubt too; the folder of a path is emptied behind `env`; or a text for a shell counts as one path. (1) the reading goes on past the command. (6) `Kept` splits no text in doubt; or a variable that only a text shows isn't counted beside an unknown option. (5) in doubt a word is cut, written out or dropped |
-| `i109_the_reserve_reads_nested_texts_too` | (1) the 7th step of `check_in_steps` reads as before |
+| `i109_the_split_words_take_the_place_of_the_text` | (11) Each alone: no `Taken`; an empty word, an option, a `=`, a variable or a wrapper isn't a word that it may take; every word is; a `${A}` behind the end of the options counts; or `${A}/x` does. (9) The four rows of round 8, each alone: `--unset NAME` is no doubt; `--u` is doubt too; the folder of a path is emptied behind `env`; or a text for a shell counts as one path. (1) the reading goes on past the command. (6) `Kept` splits no text in doubt; or a variable that only a text shows isn't counted beside an unknown option. (5) in doubt a word is cut, written out or dropped |
+| `i109_the_reserve_reads_nested_texts_too` | (11) no `Taken` there. (1) the 7th step of `check_in_steps` reads as before |
 | `i109_the_cost_grows_with_the_line` (two more kinds of line in round 8: many `--unset A`, many `${B}/a;`) | (7) round 6's `shell.rs`: a row of dashes costs four times as much when it is twice as long. (0) `glued_splits` reads nothing. (5) it isn't used in doubt behind the end of the options |
-| `i109_the_new_reading_never_takes_the_budget_of_a_hit` | (0) `check_env_texts` runs before `check_as_before` |
+| `i109_the_new_reading_never_takes_the_budget_of_a_hit` | (0) `check_env_text` runs before `check_as_before` |
+| `i109_the_third_reading_waits_for_the_others` | (11) Each alone: the next reading of a line goes to the front of the queue, in the call's own pass or in the reserve; or the reserve has no `Taken` |
 | `i109_a_line_without_env_costs_what_it_did` | (2) the look is charged to the call; or any `$(…)` counts as an `env` |
 | `i109_a_long_row_of_wrappers_is_read_through`, `i109_a_reading_that_ends_early_is_noted` | (1) every wrapper counts towards the 12 |
 
@@ -382,13 +457,13 @@ cargo test --locked -p atrium-core --test adversarial_m1_18
 cargo clippy --locked -p atrium-core --all-targets -- -D warnings
 ```
 
-At `b88baf9d` these passed: 33, 51, 41 and 41 tests, and clippy and `cargo fmt --check` were clean. So did `policy`, `m1_57_follow_ups`, `m1_gate_r3_tools` and the other four `adversarial_*` files that use `env -S` or ordinary lines: 379 tests in all. I didn't run the full suite or Linux.
+With round 11's code and tests these passed: 35, 52, 41 and 41 tests, and clippy and `cargo fmt --check` were clean. So did `policy`, `m1_57_follow_ups`, `m1_gate_r3_tools` and the other four `adversarial_*` files that use `env -S` or ordinary lines: 382 tests in all. I didn't run the full suite or Linux.
 
-Round 10 makes `shell.rs` 145 lines longer (161 new, 16 gone).
+**Size:** round 10 made `shell.rs` 145 lines longer. Round 11 makes it 49 shorter (75 new, 124 gone) and `mod.rs` 14 longer (58 new, 44 gone), so 35 lines less in all without the tests. About 20 of the new lines are not for the third reading: they are for `java` behind `time` and for the text behind a variable.
 
 ## Not covered, and doubts
 - **`env --unset sudo id` and `env --C/ rm -rf tmp`** run the blocked command on macOS and are Allow under Full Access, on `dev` too: issue 134. So does `env --unset sudo env -S 'echo hi'`: the hidden word is the plain one behind `--unset`, and the text belongs to a later `env`. `env --unset NODE_OPTIONS env -S 'node x.js'` passes for the same reason.
-- **`env -S '${A} make sudo id'`**, also with `-Smake` for `make`, and `env -S '${A} -u sudo id'` are Allow, on `dev` too. With `A=-u` they run `sudo id`. The shell's `env $A make sudo id` is allowed as well. It follows from D-P019: a variable as the command passes, and `sudo` is an argument then.
+- **`env -S '${A} make sudo id'`** is Allow, on `dev` too, and so is any other plain word for `make`. With `A=-u` it runs `sudo id`. The shell's `env $A make sudo id` is allowed as well. It follows from D-P019: a variable as the command passes, and `sudo` is an argument then.
 - **A value that starts with `-S`** is an option for `env`, so `env -S '${X}'` can run a command that the shell's `$X` can't. Accepted in D-P019.
 - **A user's own Deny rules don't see a nested command.** `env -S '-S "npm publish"'` with a Deny rule for `npm publish` is still not matched: those rules use P1's units (`lex/best_effort.rs`), which I didn't change. I read this from the code and did not test it with a rule. The brief is about the always-blocked rules, but this deserves an issue.
 - **A very large set of user rules** that needs more than half of what is left, and more than the reserve, could still end in an Ask on a long `env -S` line. I haven't built such a case.
