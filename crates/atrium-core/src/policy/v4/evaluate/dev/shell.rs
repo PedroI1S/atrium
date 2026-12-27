@@ -4430,6 +4430,28 @@ fn takes_the_next(w: &str) -> bool {
     }
 }
 
+/// Whether `w`, which doesn't take the next word ([`takes_the_next`]), may be
+/// a `-S` with its text in it (`-Ssudo`, `--split-string=x`, `-${X}sudo`).
+fn holds_a_text(w: &str) -> bool {
+    let before = w.split(VARS).next().unwrap_or("");
+    let first = before.trim_start_matches(FLAGS);
+    before.starts_with("--s")
+        || (before.starts_with('-')
+            && (first.starts_with('S') || (first.is_empty() && w.contains(VARS))))
+}
+
+/// Whether `env` gets past `w` as an option: not one that no build knows
+/// (`-j8`, `--jobs`).
+fn is_an_option_of_env(w: &str, m: &mut ComputeBudget) -> bool {
+    let unknown = |c| !"SuCPaLU".contains(c);
+    w.starts_with('-')
+        && (dash_is_a_flag(w)
+            || match w.starts_with("--") && w != "--" {
+                true => env_long(w, m).is_some(),
+                false => !w.trim_start_matches(FLAGS).starts_with(unknown),
+            })
+}
+
 /// The options and assignments of an `env`, for [`read_env_argv`]: takes
 /// them off `todo` (its next word last), and leaves the command there. What
 /// `dev` needs of them goes to `out` as it reads them: the options but its
@@ -4550,12 +4572,17 @@ fn read_env_options(
         () => {{
             let v = w_of(todo);
             may_take = took && takes_the_next(v);
-            // As a `-S` it splits the next word: it stays to be read in doubt,
-            // if that is no plain word.
-            let splits = v.ends_with(['S', VAR_END]) || v.starts_with("--s");
-            let text = todo.len().checked_sub(2).map_or("", |k| &todo[k]);
-            let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:".contains(c);
-            if may_take && splits && (text.starts_with('-') || !text.chars().all(plain)) {
+            // A `-S` that splits its own text, or the next word if that is no
+            // plain one, stays to be read in doubt.
+            let splits = if may_take {
+                let text = todo.len().checked_sub(2).map_or("", |k| &todo[k]);
+                let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:".contains(c);
+                (v.ends_with(['S', VAR_END]) || v.starts_with("--s"))
+                    && (text.starts_with('-') || !text.chars().all(plain))
+            } else {
+                took && holds_a_text(v)
+            };
+            if splits {
                 doubt!();
                 None
             } else {
@@ -4747,7 +4774,7 @@ fn read_env_options(
         ended |= assigns;
         if !ended && w == "--" {
             // (as a value it ends nothing, and no command is named `-u`)
-            if took && w_of(todo).starts_with('-') {
+            if took && is_an_option_of_env(w_of(todo), m) {
                 doubt!();
             }
             ended = true;
@@ -4832,6 +4859,10 @@ fn read_env_options(
             continue;
         }
         if let Some((name, val)) = w.split_once('=') {
+            // (the same for `${A} B=1 -u x`)
+            if took && !ended && is_an_option_of_env(w_of(todo), m) {
+                doubt!();
+            }
             ended = true;
             assigned = true;
             if is_name(name) {
