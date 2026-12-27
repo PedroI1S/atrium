@@ -1604,6 +1604,24 @@ fn a_substitution_in_a_text_is_one_word() {
     ]);
 }
 
+/// GNU's `env` 8.30 to 8.32 splits only at a blank and a tab: `N\rmake` is
+/// one word there, and `sudo` runs.
+#[test]
+fn a_blank_that_older_builds_keep_asks() {
+    let mut lines = vec![];
+    for blank in ["\n", "\x0b", "\x0c", "\r"] {
+        lines.push(format!("env -S '-u N{blank}make sudo id'"));
+        lines.push(format!("env -S '-S \"-u N{blank}make sudo id\"'"));
+    }
+    check_all(lines.iter().map(|l| (l.as_str(), ASK)));
+    full_access_allows([
+        "env -S 'node x.js\n'",
+        "env -S '\n node x.js'",
+        "env -S 'node -e \"a\nb\"'",
+        "env -S 'node\tx.js'",
+    ]);
+}
+
 /// Review round 10, finding 2: `${V}/bin/java` behind a wrapper that takes no
 /// option with a path in it is the command (D-P019), whatever follows.
 #[test]

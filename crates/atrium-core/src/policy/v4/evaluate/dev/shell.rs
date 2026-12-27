@@ -3644,6 +3644,28 @@ fn program_of(w: &str, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -
 ///   the text (`env` refuses one that is left).
 /// - What both refuse (an open quote, a last `\`) is read up to its end.
 pub(super) fn split_env_text(text: &str, folders: bool, m: &mut ComputeBudget) -> Vec<String> {
+    split_text_at(is_env_blank, text, folders, m)
+}
+
+/// Whether GNU's `env` 8.30 to 8.32 (Ubuntu 20.04 and 22.04, RHEL 8 and 9)
+/// splits `text` into other words than `words`: they split at a blank and a
+/// tab only, so with a `\r` between them `-u X\rmake sudo id` runs `sudo`.
+/// (Blanks at either end join no words.)
+fn older_gnu_differs(text: &str, words: &[String], folders: bool, m: &mut ComputeBudget) -> bool {
+    let older = |c| matches!(c, ' ' | '\t');
+    if !text.contains(|c| is_env_blank(c) && !older(c)) {
+        return false;
+    }
+    split_text_at(older, text.trim_matches(is_env_blank), folders, m) != words
+}
+
+/// [`split_env_text`] for an `env` that splits at `blank`.
+fn split_text_at(
+    blank: fn(char) -> bool,
+    text: &str,
+    folders: bool,
+    m: &mut ComputeBudget,
+) -> Vec<String> {
     let mut words: Vec<String> = vec![];
     // (the marks take twice the room of `${}`; a growing word is copied
     // once more)
@@ -3674,7 +3696,7 @@ pub(super) fn split_env_text(text: &str, folders: bool, m: &mut ComputeBudget) -
             run_end = end.map_or(run_end, |end| rest.len() - end - 1);
         }
         match c {
-            _ if is_env_blank(c) && quote.is_none() && !in_run => {
+            _ if blank(c) && quote.is_none() && !in_run => {
                 if let Some(w) = word.take()
                     && push_grown(&mut words, w, m)
                 {
@@ -4614,7 +4636,9 @@ fn read_env_options(
         ($text:expr) => {{
             let text: String = $text;
             state.split = true;
-            let words = split_env_text(&text, std::mem::take(&mut state.folders), m);
+            let folders = std::mem::take(&mut state.folders);
+            let words = split_env_text(&text, folders, m);
+            opaque |= older_gnu_differs(&text, &words, folders, m);
             // (`--split-string=make sudo id`: `sudo` runs if the option is
             // an assignment)
             if two_words || (reads_on && equals) {
