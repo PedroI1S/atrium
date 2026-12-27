@@ -4390,7 +4390,7 @@ fn read_env_options(
     // word for its value.
     let mut reads_on = false;
     let mut may_take = false;
-    let mut equals = false;
+    let mut equals;
     // an `--unset NAME` of this `env` was read as GNU's reads it
     let mut two_words = false;
     // the next word is a text that was split into itself
