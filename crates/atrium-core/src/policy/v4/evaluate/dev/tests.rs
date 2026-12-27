@@ -5,6 +5,7 @@
 use atrium_protocol::agent::ToolKind;
 use atrium_protocol::policy::Preset;
 
+use super::shell::Runs;
 use super::*;
 use crate::PolicyVerdict;
 use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet, UnitOrigin};
@@ -2348,12 +2349,12 @@ fn i109_a_text_is_split_as_env_splits_it() {
         (r#""" '' a"" "b c"d"#, &["", "", "a", "b cd"]),
         (r#""a # b" c"#, &["a # b", "c"]),
         ("# a", &[]),
-        // what the shell puts there, but not in `'…'`
+        // plain signs, when the shell runs nothing in the text (but for what
+        // both refuse)
         (
-            r#"$(which "a b") x$(a (b) c)y 'd $(e' f)"#,
-            &["$(which a b)", "x$(a (b) c)y", "d $(e", "f)"],
+            r"`a b` 'c $(d' \$(e f) $(g h)",
+            &["`a", "b`", "c $(d", "$(e", "f)", "$(g h)"],
         ),
-        ("$(a b $(c d", &["$(a", "b", "$(c", "d"]),
         // a folder Atrium knows stays as `dev` reads it, where a path starts
         (
             r#"${HOME}/x "${PWD}"/y "${PWD}/z""#,
@@ -2366,8 +2367,9 @@ fn i109_a_text_is_split_as_env_splits_it() {
         ("$X ${X", &["$X", "${X"]),
     ] {
         let mut m = budget();
-        assert_eq!(shell::split_env_text(text, true, &mut m), words, "{text}");
-        assert!(!m.is_exhausted());
+        let (got, unclear) = shell::split_env_text(text, true, Runs::None, &mut m);
+        assert_eq!(got, words, "{text}");
+        assert!(!unclear && !m.is_exhausted(), "{text}");
     }
     // Any other is marked: also `HOME` when it may have been set, and inside
     // a word or as a whole one, where an empty value changes the word.
@@ -2379,9 +2381,77 @@ fn i109_a_text_is_split_as_env_splits_it() {
         ("${HOME}", true),
         ("${SHELL}", true),
     ] {
-        let words = shell::split_env_text(text, known, &mut budget());
+        let (words, _) = shell::split_env_text(text, known, Runs::None, &mut budget());
         assert_eq!(words.len(), 1);
         assert!(!words[0].contains('$'), "{words:?}");
+    }
+}
+
+/// Issue 109, review round 13: what the shell runs goes into the word as it
+/// stands, up to where the shell ends it.
+#[test]
+fn i109_what_the_shell_runs_is_no_text_of_env() {
+    for (text, words, unclear) in [
+        (
+            r#"$(which "a b") x$(a (b) c)y '$(d "'" e)' "$(f \" g)" h"#,
+            &[
+                r#"$(which "a b")"#,
+                "x$(a (b) c)y",
+                r#"$(d "'" e)"#,
+                r#"$(f \" g)"#,
+                "h",
+            ][..],
+            false,
+        ),
+        ("`a \" # b` c`d e`", &["`a \" # b`", "c`d e`"], false),
+        (
+            "$((1 + (2))) $( (a) ) b",
+            &["$((1 + (2)))", "$( (a) )", "b"],
+            false,
+        ),
+        (
+            "$(a ')' b) $(a '(') c",
+            &["$(a ')' b)", "$(a '(')", "c"],
+            false,
+        ),
+        ("$(a `b )`) c", &["$(a `b )`)", "c"], false),
+        // the shell's own `${…}`, in `'…'` too
+        (r#"'${X:-a \" b}' c"#, &[r#"${X:-a \" b}"#, "c"], false),
+        ("'${X:-a ' b}' c", &["${X:-a ' b}", "c"], true),
+        // an end that isn't found, or that may be another one
+        ("a $(b c", &["a", "$(b c"], true),
+        ("a `b c", &["a", "`b c"], true),
+        ("$[ 1 + 1 ]", &["$[", "1", "+", "1", "]"], true),
+        ("$(a # b) c", &["$(a # b)", "c"], true),
+        ("$(a <<b) c", &["$(a <<b)", "c"], true),
+        ("$(case a in b) c", &["$(case a in b)", "c"], true),
+        (r"$(ca\⏎se a in b) c", &["$(ca\\\nse a in b)", "c"], true),
+        (r"$(a $'\'') c", &[r"$(a $'\'') c"], true),
+        // the output may start with anything
+        (r"\$(a b) c", &["$(a b)", "c"], true),
+    ] {
+        let text = text.replace('⏎', "\n");
+        let got = shell::split_env_text(&text, true, Runs::All, &mut budget());
+        assert_eq!(got.0, words, "{text}");
+        assert_eq!(got.1, unclear, "{text}");
+    }
+    // Where it isn't clear what the shell runs, a plain word is the same.
+    for (text, unclear) in [
+        ("`pwd`/a `pwd`/b", true),
+        ("$(pwd)/a b", false),
+        ("${X:-a b} c", true),
+        ("`pwd`/a b", false),
+        ("$(a b)", true),
+        ("`a b`", true),
+        ("`a`b c``", true),
+        (r"\$(pwd)", false),
+        (r"\$(a b)", true),
+        ("'${X:-a b}'", true),
+        ("<(a b)", true),
+        ("${X} '${X}' a", false),
+    ] {
+        let got = shell::split_env_text(text, true, Runs::Unclear, &mut budget());
+        assert_eq!(got.1, unclear, "{text}");
     }
 }
 

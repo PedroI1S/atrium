@@ -289,6 +289,12 @@ struct Builder {
     redirects: Vec<Redirect>,
     subs: Vec<String>,
     proc_sub: bool,
+    /// For [`Runs`]: a word has a `$` or a backtick that the shell leaves as
+    /// it is (`'$('`), or a backtick inside a `` `…` ``, whose `\` is gone.
+    plain: bool,
+    /// For [`Runs`]: a word has a `$[…]`, or a `${…}` that is more than a name
+    /// (`subs` has the rest of what the shell runs).
+    ran: bool,
     piped: bool,
     grouped: bool,
     pipe: u32,
@@ -316,6 +322,8 @@ impl Builder {
             redirects: vec![],
             subs: vec![],
             proc_sub: false,
+            plain: false,
+            ran: false,
             piped,
             grouped,
             join: Join::Seq,
@@ -503,6 +511,23 @@ fn scan_backtick(chars: &[char], start: usize, m: &mut ComputeBudget) -> (String
         i += 1;
     }
     (body, chars.len(), false)
+}
+
+/// For [`Builder::plain`]: whether `chars[i]`, which the shell leaves as it
+/// is, looks like the start of a run once the quotes are gone (`'$('`,
+/// `"$""("`). A `$[…]` outside `'…'` is one: the old `$((…))`. A `${NAME}` is
+/// none, whoever reads it.
+fn starts_no_run(chars: &[char], i: usize) -> bool {
+    match (chars[i], chars.get(i + 1)) {
+        ('`', _) | ('$', None) => true,
+        ('$', Some('{')) => {
+            let behind = chars[i + 2..].iter();
+            let mut behind = behind.skip_while(|c| c.is_ascii_alphanumeric() || **c == '_');
+            behind.next() != Some(&'}')
+        }
+        ('$', Some(c)) => "(['\"\\".contains(*c),
+        _ => false,
+    }
 }
 
 /// Substitution bodies in text that is expanded but not word-split (here-doc
@@ -1186,6 +1211,7 @@ fn lex_depth_uncached(
                             word.push(*n);
                             tilde_quoted |= tilde_open;
                             has_quote = true;
+                            cur.plain |= starts_no_run(&chars, i + 1);
                         }
                         i += 2;
                     } else {
@@ -1209,6 +1235,7 @@ fn lex_depth_uncached(
                             break;
                         }
                         word.push(chars[i]);
+                        cur.plain |= starts_no_run(&chars, i);
                         i += 1;
                     }
                     if !closed {
@@ -1238,6 +1265,7 @@ fn lex_depth_uncached(
                             {
                                 if chars[i + 1] != '\n' {
                                     word.push(chars[i + 1]);
+                                    cur.plain |= starts_no_run(&chars, i + 1);
                                 }
                                 i += 2;
                             }
@@ -1267,6 +1295,7 @@ fn lex_depth_uncached(
                                 word.push('`');
                                 word.push_str(&body);
                                 word.push('`');
+                                cur.plain |= body.contains('`');
                                 cur.subs.push(body);
                                 expansion = true;
                                 i = end;
@@ -1284,6 +1313,7 @@ fn lex_depth_uncached(
                                 word.push_str("${");
                                 word.push_str(&body);
                                 word.push('}');
+                                cur.ran |= !is_name(&body);
                                 for sub in find_substitutions(&body, m) {
                                     cur.subs.push(sub);
                                 }
@@ -1293,6 +1323,10 @@ fn lex_depth_uncached(
                             '$' => {
                                 expansion = true;
                                 word.push('$');
+                                match chars.get(i + 1) {
+                                    Some('[') => cur.ran = true,
+                                    _ => cur.plain |= starts_no_run(&chars, i),
+                                }
                                 i += 1;
                             }
                             ch => {
@@ -1331,6 +1365,7 @@ fn lex_depth_uncached(
                         // (`dev` reads the word as written; no `$'…'`
                         // decoding, so nothing here for §12's M1-28 drop.)
                         word.push('$');
+                        cur.plain = true;
                         i += 1;
                     } else if chars.get(i + 1) == Some(&'{') {
                         let (body, j, closed) = scan_dollar_brace(&chars, i + 2, false, m);
@@ -1343,12 +1378,17 @@ fn lex_depth_uncached(
                         word.push_str("${");
                         word.push_str(&body);
                         word.push('}');
+                        cur.ran |= !is_name(&body);
                         i = (j + 1).min(chars.len());
                         for s in find_substitutions(&body, m) {
                             cur.subs.push(s);
                         }
                     } else {
                         word.push('$');
+                        match chars.get(i + 1) {
+                            Some('[') => cur.ran = true,
+                            _ => cur.plain |= starts_no_run(&chars, i),
+                        }
                         i += 1;
                     }
                 }
@@ -1363,6 +1403,7 @@ fn lex_depth_uncached(
                     word.push('`');
                     word.push_str(&body);
                     word.push('`');
+                    cur.plain |= body.contains('`');
                     cur.subs.push(body);
                     expansion = true;
                     i = end;
@@ -1666,6 +1707,8 @@ fn lex_depth_uncached(
             redirects,
             subs,
             proc_sub,
+            plain,
+            ran,
             piped,
             grouped,
             pipe,
@@ -1679,7 +1722,13 @@ fn lex_depth_uncached(
         // the words `env -S` splits take the place of its text (issue 109):
         // what the exact model and the marks say is about other words
         let left_out = &mut out.unbounded_unknown_words;
-        let (argv, moved) = match read_env_argv(&argv, depth, cache, piped, left_out, m) {
+        let runs = match plain {
+            _ if derived || proc_sub => Runs::Unclear,
+            false => Runs::All,
+            true if subs.is_empty() && !ran => Runs::None,
+            true => Runs::Unclear,
+        };
+        let (argv, moved) = match read_env_argv(&argv, runs, depth, cache, piped, left_out, m) {
             Some(read) => {
                 (start, tilde) = (None, vec![]);
                 read
@@ -3640,23 +3689,132 @@ fn program_of(w: &str, depth: u8, cache: &mut LexCache, m: &mut ComputeBudget) -
 ///   written when they are known (`folders`), since `dev` reads them itself;
 ///   any other is marked (`VAR`), also `r${HOME}m`: it may be empty, or not
 ///   set at all.
-/// - A `$(…)` is one word: the shell puts its output there before `env` reads
-///   the text (`env` refuses one that is left).
+/// - What the shell runs in it goes into the word as it stands
+///   ([`shell_run`]): the shell puts the output there before `env` reads the
+///   text, so nothing in it is `env`'s. It is unknown, like the shell's `$X`.
 /// - What both refuse (an open quote, a last `\`) is read up to its end.
-pub(super) fn split_env_text(text: &str, folders: bool, m: &mut ComputeBudget) -> Vec<String> {
-    split_text_at(is_env_blank, text, folders, m)
+///
+/// The second value: whether the words may be others, because it isn't clear
+/// what the shell runs, or where that ends.
+pub(super) fn split_env_text(
+    text: &str,
+    folders: bool,
+    runs: Runs,
+    m: &mut ComputeBudget,
+) -> (Vec<String>, bool) {
+    split_text_at(is_env_blank, text, folders, runs, m)
+}
+
+/// Whether the shell runs the `$(…)` and `` `…` `` in the words of a command.
+/// The words don't say it: their quotes are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Runs {
+    /// All of them.
+    All,
+    /// None: each stands in `'…'` or behind a `\`. They are plain signs for
+    /// `env`, which refuses a `$(` outside its own `'…'`.
+    None,
+    /// The command has both, or it is in an inner line: the quotes there
+    /// don't say what the shell around it put in.
+    Unclear,
+}
+
+/// What the shell runs at `chars[i]`, in a text of `env -S`: the index behind
+/// it, and whether that is sure. In `env`'s `'…'` (`quoted`) a `${…}` that is
+/// more than a name is the shell's too; outside, the caller reads it.
+fn shell_run(
+    chars: &[char],
+    i: usize,
+    quoted: bool,
+    runs: Runs,
+    m: &mut ComputeBudget,
+) -> Option<(usize, bool)> {
+    if runs == Runs::None {
+        // (what `env` refuses is read as if the shell ran it)
+        if quoted || chars[i] != '$' || chars.get(i + 1) != Some(&'(') {
+            return None;
+        }
+        let (_, end, closed) = scan_paren(chars, i + 2, m);
+        return closed.then_some((end, true));
+    }
+    let (end, closed) = match (chars[i], chars.get(i + 1)) {
+        // (no other backtick is inside: [`Builder::plain`]. When that isn't
+        // clear, all up to the last one may be one run)
+        ('`', _) => {
+            let mut behind = chars[i + 1..].iter();
+            let last = match runs {
+                Runs::All => behind.position(|c| *c == '`'),
+                _ => behind.rposition(|c| *c == '`'),
+            };
+            last.map_or((chars.len(), false), |at| (i + at + 2, true))
+        }
+        // (a `<(…)` only when the command has one: in `"…"` it is plain)
+        (c, Some('(')) if c == '$' || (runs == Runs::Unclear && matches!(c, '<' | '>')) => {
+            let (_, end, closed) = scan_paren(chars, i + 2, m);
+            (end, closed)
+        }
+        ('$', Some('{')) if quoted => {
+            let (_, end, closed) = scan_dollar_brace(chars, i + 2, true, m);
+            ((end + 1).min(chars.len()), closed)
+        }
+        // the old `$((…))`, which the scanners don't know
+        ('$', Some('[')) => (i + 2, false),
+        _ => return None,
+    };
+    let run = &chars[i..end];
+    let _ = spent(m, run.len());
+    let more = |c: &char| !(c.is_ascii_alphanumeric() || *c == '_');
+    if closed && run[1] == '{' && !run[2..run.len() - 1].iter().any(more) {
+        return None;
+    }
+    let sure = match runs {
+        Runs::All if run[0] == '`' => true,
+        // (outside `"…"` a `'` in a `${…}` is a quote)
+        Runs::All => !misleads(run) && !(run[1] == '{' && run.contains(&'\'')),
+        // a plain word is one word in both readings
+        _ => !run[1..].iter().any(|c| splits_or_quotes(*c) || *c == '$'),
+    };
+    Some((end, closed && sure))
+}
+
+/// Whether [`scan_paren`] may end `run` elsewhere than the shell does. It
+/// knows no comment, no here-doc, no pattern of a `case` (`a)`), and no `\'`
+/// in a `$'…'`.
+fn misleads(run: &[char]) -> bool {
+    let next = |i: usize| run.get(i + 1).copied();
+    let starts = |i: usize| i > 0 && " \t\n;&|()`".contains(run[i - 1]);
+    (0..run.len()).any(|i| match run[i] {
+        '#' => starts(i),
+        '<' => next(i) == Some('<'),
+        '$' => next(i) == Some('\''),
+        // (a word may go on in the next line)
+        '\\' => next(i) == Some('\n'),
+        'c' => starts(i) && run[i..].starts_with(&['c', 'a', 's', 'e']),
+        _ => false,
+    })
 }
 
 /// Whether GNU's `env` 8.30 to 8.32 (Ubuntu 20.04 and 22.04, RHEL 8 and 9)
 /// splits `text` into other words than `words`: they split at a blank and a
 /// tab only, so with a `\r` between them `-u X\rmake sudo id` runs `sudo`.
-/// (Blanks at either end join no words.)
-fn older_gnu_differs(text: &str, words: &[String], folders: bool, m: &mut ComputeBudget) -> bool {
+/// They skip blanks at the start. One at the end stays, which matters to an
+/// option only: it is its value (`-u\r` or `-u \n`, and then `sudo id`).
+fn older_gnu_differs(
+    text: &str,
+    words: &[String],
+    folders: bool,
+    runs: Runs,
+    m: &mut ComputeBudget,
+) -> bool {
     let older = |c| matches!(c, ' ' | '\t');
     if !text.contains(|c| is_env_blank(c) && !older(c)) {
         return false;
     }
-    split_text_at(older, text.trim_matches(is_env_blank), folders, m) != words
+    let text = match words.last() {
+        Some(w) if w.starts_with('-') => text.trim_start_matches(is_env_blank),
+        _ => text.trim_matches(is_env_blank),
+    };
+    split_text_at(older, text, folders, runs, m).0 != words
 }
 
 /// [`split_env_text`] for an `env` that splits at `blank`.
@@ -3664,43 +3822,36 @@ fn split_text_at(
     blank: fn(char) -> bool,
     text: &str,
     folders: bool,
+    runs: Runs,
     m: &mut ComputeBudget,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut words: Vec<String> = vec![];
-    // (the marks take twice the room of `${}`; a growing word is copied
-    // once more)
-    if spent(m, text.len().saturating_mul(2)) || spent_alloc(m, text.len().saturating_mul(4)) {
-        return words;
+    // (the chars; the marks take twice the room of `${}`; a growing word is
+    // copied once more)
+    if spent(m, text.len().saturating_mul(2)) || spent_alloc(m, text.len().saturating_mul(8)) {
+        return (words, true);
     }
+    let chars: Vec<char> = text.chars().collect();
+    let mut unclear = false;
     let mut word: Option<String> = None;
     let mut quote: Option<char> = None;
-    // no `}` is left: not looked for again
+    // a `${` has no end: none is looked for again
     let mut no_close = false;
-    // how much of the text is left behind the last `$(…)`, and whether one
-    // has no end (then none is looked for again)
-    let mut run_end = text.len();
-    let mut no_end = false;
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        rest = &rest[c.len_utf8()..];
-        let in_run = rest.len() > run_end;
-        if c == '$' && rest.starts_with('(') && quote != Some('\'') && !in_run && !no_end {
-            let mut open = 0usize;
-            let end = rest.find(|c| {
-                open += usize::from(c == '(');
-                open -= usize::from(c == ')');
-                open == 0
-            });
-            let _ = spent(m, end.unwrap_or(rest.len()));
-            no_end = end.is_none();
-            run_end = end.map_or(run_end, |end| rest.len() - end - 1);
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        if let Some((end, sure)) = shell_run(&chars, i, quote == Some('\''), runs, m) {
+            unclear |= !sure;
+            word.get_or_insert_default().extend(&chars[i..end]);
+            i = end;
+            continue;
         }
+        i += 1;
         match c {
-            _ if blank(c) && quote.is_none() && !in_run => {
+            _ if blank(c) && quote.is_none() => {
                 if let Some(w) = word.take()
                     && push_grown(&mut words, w, m)
                 {
-                    return words;
+                    return (words, true);
                 }
             }
             '#' if quote.is_none() && word.is_none() => break,
@@ -3710,16 +3861,19 @@ fn split_text_at(
             }
             _ if quote == Some(c) => quote = None,
             '\\' => {
-                let Some(e) = rest.chars().next() else { break };
-                if VARS.contains(&e) {
+                let Some(&e) = chars.get(i) else { break };
+                let run = shell_run(&chars, i, true, runs, m);
+                if VARS.contains(&e) || run.is_some() {
                     // the value goes on with what the `\` starts: the arm
-                    // for the variable below marks it as split again
+                    // for the variable below marks it as split again, and
+                    // the shell's output may start with anything
+                    unclear |= run.is_some_and(|(_, sure)| runs == Runs::All || !sure);
                     if quote == Some('\'') {
                         word.get_or_insert_default().push('\\');
                     }
                     continue;
                 }
-                rest = &rest[e.len_utf8()..];
+                i += 1;
                 let w = match (quote, e) {
                     (Some('\''), '\'' | '\\') => e,
                     (Some('\''), _) => {
@@ -3731,7 +3885,7 @@ fn split_text_at(
                         if let Some(w) = word.take()
                             && push_grown(&mut words, w, m)
                         {
-                            return words;
+                            return (words, true);
                         }
                         continue;
                     }
@@ -3745,22 +3899,29 @@ fn split_text_at(
                 };
                 word.get_or_insert_default().push(w);
             }
-            '$' if quote != Some('\'') && rest.starts_with('{') && !no_close => {
+            '$' if quote != Some('\'') && chars.get(i) == Some(&'{') && !no_close => {
                 let w = word.get_or_insert_default();
-                let Some((name, after)) = rest[1..].split_once('}') else {
+                // (more than a name is the shell's, and ends where it says)
+                let (name, end, closed) = scan_dollar_brace(&chars, i + 1, true, m);
+                if !closed {
                     no_close = true;
+                    unclear |= runs != Runs::None;
                     w.push('$');
                     continue;
+                }
+                i = end + 1;
+                // (outside `"…"` a `'` in it is a quote)
+                unclear |= match runs {
+                    Runs::All => name.contains('\''),
+                    Runs::None => false,
+                    Runs::Unclear => is_a_text(&name),
                 };
-                rest = after;
-                let path = match quote {
-                    Some(_) => after.strip_prefix('"').unwrap_or(after),
-                    None => after,
-                };
-                let folder = folders && matches!(name, "HOME" | "PWD");
-                if folder && w.is_empty() && path.starts_with('/') {
+                let quoted = quote.is_some() && chars.get(i) == Some(&'"');
+                let path = chars.get(i + usize::from(quoted)) == Some(&'/');
+                let folder = folders && matches!(&*name, "HOME" | "PWD");
+                if folder && w.is_empty() && path {
                     w.push_str("${");
-                    w.push_str(name);
+                    w.push_str(&name);
                     w.push('}');
                 } else if name.contains(VARS) {
                     // the name is made of another one's value
@@ -3769,7 +3930,7 @@ fn split_text_at(
                     w.push(VAR_END);
                 } else {
                     w.push(VAR);
-                    w.push_str(name);
+                    w.push_str(&name);
                     w.push(VAR_END);
                 }
             }
@@ -3777,10 +3938,11 @@ fn split_text_at(
             VAR | VAR_AGAIN => {
                 let w = word.get_or_insert_default();
                 w.push(VAR_AGAIN);
-                let (name, after) = rest.split_once(VAR_END).unwrap_or((rest, ""));
-                w.push_str(name);
+                let name = chars[i..].iter().take_while(|c| **c != VAR_END);
+                let before = w.len();
+                w.extend(name);
+                i += w[before..].chars().count() + 1;
                 w.push(VAR_END);
-                rest = after;
             }
             _ => word.get_or_insert_default().push(c),
         }
@@ -3788,7 +3950,7 @@ fn split_text_at(
     if let Some(w) = word {
         let _ = push_grown(&mut words, w, m);
     }
-    words
+    (words, unclear)
 }
 
 /// `w` with its unknown variables written `${NAME}` again, or without them.
@@ -3863,7 +4025,11 @@ fn var_fills_a_name(w: &str) -> bool {
 /// Whether `w` is no plain word for `env -S`: it splits it, or takes a quote
 /// out of it.
 fn is_a_text(w: &str) -> bool {
-    w.contains(|c| is_env_blank(c) || matches!(c, '\\' | '\'' | '"'))
+    w.contains(splits_or_quotes)
+}
+
+fn splits_or_quotes(c: char) -> bool {
+    is_env_blank(c) || matches!(c, '\\' | '\'' | '"')
 }
 
 /// **The rule for a word with a variable in the command's place**, behind
@@ -3873,7 +4039,8 @@ fn is_a_text(w: &str) -> bool {
 /// read without the variable, so `${NOPE} sudo id` is denied. More words
 /// behind the variable are no path: with a `-` in `B`, `${B}S"rm -rf /etc"` is
 /// a text. So may be `${B}Srm${C}/etc`: a second value may hold the blanks,
-/// if no `/` stands before it (`${D}/${SUB}/tool`). Values in a row are one
+/// also behind a `/` (`${PREFIX}-tools/${SUB}/gcc`), unless a `/` comes right
+/// behind the first (`${D}/${SUB}/tool`). Values in a row are one
 /// (`${A}${B}/x` is `${X}/x`).
 /// (Once the reading of `env` is in doubt, or behind `flock` and `script`:
 /// [`asks_in_doubt`]. An assignment is no command, whatever its value.)
@@ -3994,6 +4161,7 @@ fn may_be_split(w: &str) -> bool {
 /// (`Unit::moved`).
 fn read_env_argv(
     argv: &[String],
+    runs: Runs,
     depth: u8,
     cache: &mut LexCache,
     piped: bool,
@@ -4029,6 +4197,7 @@ fn read_env_argv(
     let mut numbers: Vec<Number> = vec![];
     let mut state = EnvState {
         folders,
+        runs,
         moved: false,
         texts: argv.iter().any(|w| may_be_split(w)),
         split: false,
@@ -4070,9 +4239,6 @@ fn read_env_argv(
         } else if maybe_its > 0 && b != "find" {
             maybe_its -= 1;
         } else if !gone {
-            // (`` `which sudo` `` in a text, cut at its blank: the shell's, or
-            // a plain sign when the text is in `'…'`)
-            opaque |= state.split && out.last().is_some_and(|w| w.split('`').count() % 2 == 0);
             break;
         }
         if m.is_exhausted() {
@@ -4203,6 +4369,8 @@ struct EnvState {
     /// As in [`split_env_text`], for the first text only: behind it they may
     /// have changed.
     folders: bool,
+    /// As in [`split_env_text`].
+    runs: Runs,
     /// A word that may be there or not, or be the command or an assignment,
     /// was read as this reading takes it (`EnvRead`).
     moved: bool,
@@ -4637,8 +4805,8 @@ fn read_env_options(
             let text: String = $text;
             state.split = true;
             let folders = std::mem::take(&mut state.folders);
-            let words = split_env_text(&text, folders, m);
-            opaque |= older_gnu_differs(&text, &words, folders, m);
+            let (words, unclear) = split_env_text(&text, folders, state.runs, m);
+            opaque |= unclear || older_gnu_differs(&text, &words, folders, state.runs, m);
             // (`--split-string=make sudo id`: `sudo` runs if the option is
             // an assignment)
             if two_words || (reads_on && equals) {
@@ -4774,7 +4942,9 @@ fn read_env_options(
                 true => w_of(todo),
                 false => &w[at..],
             };
-            let words = split_env_text(text, std::mem::take(&mut state.folders), m);
+            // (where the shell's part isn't clear, the `Kept` reading asks)
+            let folders = std::mem::take(&mut state.folders);
+            let (words, _) = split_env_text(text, folders, state.runs, m);
             let same = matches!(&words[..], [one] if one == text);
             // Split or not, a plain word is the same. (`-Sx`: `dev` tries
             // the `x` too, with all that follows. Not `-S-S 'a b'`: the
@@ -6774,7 +6944,7 @@ fn find_exec_units(
             }
             // (split only now: a `;` in an `env -S` text ends nothing here)
             let left_out = &mut out.unbounded_unknown_words;
-            let split = read_env_argv(&argv, level, cache, false, left_out, m);
+            let split = read_env_argv(&argv, Runs::Unclear, level, cache, false, left_out, m);
             let as_written = split.is_none();
             let (argv, moved) = split.unwrap_or((argv, false));
             // the command's words' marks, by index in its argv (each mark

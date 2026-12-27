@@ -1585,7 +1585,7 @@ fn a_substituted_name_is_the_name_in_every_reading() {
 }
 
 /// A substitution without quotes in a text is one word, as the shell runs it
-/// before `env` splits the text. With `` ` `` it may be a plain sign.
+/// before `env` splits the text.
 #[test]
 fn a_substitution_in_a_text_is_one_word() {
     check_all([
@@ -1593,8 +1593,8 @@ fn a_substitution_in_a_text_is_one_word() {
         ("env -S \"-u N $(which env) -S 'sudo id'\"", PRIV),
         ("env -S \"-u $(id -un) sudo id\"", PRIV),
         ("env -S '-i --s \"$(which sudo)\" id'", PRIV),
-        ("env -S \"-u N `which sudo` id\"", ASK),
-        ("env -S \"\\${A} `which nohup` \\${V}/tmp sudo id\"", ASK),
+        ("env -S \"-u N `which sudo` id\"", PRIV),
+        ("env -S \"\\${A} `which nohup` \\${V}/tmp sudo id\"", PRIV),
     ]);
     full_access_allows([
         "env -S \"make -j$(sysctl -n hw.ncpu) all\"",
@@ -1603,7 +1603,66 @@ fn a_substitution_in_a_text_is_one_word() {
         "env -S \"node `pwd`/x.js\"",
         "env -S \"`pwd`/bin/x a\"",
         "env -S \"make -j`sysctl -n hw.ncpu`\"",
+        "env -S \"A=`date +%s` node x.js\"",
+        "env -S \"PATH=$(dirname $(which node)):\\${PATH} node x.js\"",
+        "env -S \"A=$(date +%s) awk\" '{print $1}' f",
+        "env -S 'bash -c \"echo \\$(date +%s)\"'",
+        "env -S 'echo `a b` c'",
+        "bash -c 'env -S \"node $(pwd)/x.js\"'",
     ]);
+}
+
+/// Review round 13, findings 1 and 2: a substitution ends where the shell
+/// ends it, and no blank, quote, `\` or `#` in it is `env`'s.
+#[test]
+fn a_substitution_in_a_text_ends_where_the_shell_ends_it() {
+    let mut lines = vec![];
+    for run in [
+        "$(printf N ')' x)",
+        "$(printf N '\\')",
+        "$(printf N \\))",
+        "$(printf N \"'\")",
+        "$(printf N \"$(printf ')' x)\")",
+        "$(printf N `printf ')'`)",
+        "`printf %s N`",
+        "`printf N \"'\"`",
+        "`printf N '#'`",
+        "$((1 + (2)))",
+        "${X:-$(printf N '}')}",
+        "${X:-a b}",
+    ] {
+        for text in [
+            "-u @ sudo id",
+            "-iu a@b sudo id #)",
+            "-u '@' sudo id",
+            "-S '-u @ sudo id'",
+        ] {
+            let text = text.replace('@', run);
+            lines.push((format!("env -S \"{text}\""), PRIV));
+        }
+    }
+    let opened = "$(printf N '(')";
+    lines.push((format!("env -S \"-u {opened} sudo id #)\""), PRIV));
+    // where the end, or what the shell runs, isn't clear
+    for line in [
+        "env -S \"-u $(case x in x) printf N;; esac) make x\"",
+        "env -S \"-u $(printf N # )\n) make x\"",
+        "env -S \"-u $(cat <<E\n)\nE\n) make x\"",
+        "env -S \"-u $(printf N $'\\'') make x\"",
+        "env -S \"-u $[ 1 + 1 ] make sudo id\"",
+        // both kinds of quotes in one command
+        "env -S '-u `x y`' \"`x y`\"",
+        "env -S '-u '\\''$('\\'' make x '\\'')'\\'')' $(x)",
+        "env -S \"-u ${X:-'} '} make x\"",
+        "env -S \"-u \"<(echo a b)\" make x\"",
+        // the outer shell runs it, whatever the inner quotes are
+        "sh -c \"env -S '-u $(printf ')' x) sudo id'\"",
+        "sh -c \"env -S '-u `printf %s N` make x'\"",
+        "find . -exec env -S \"A=$(date +%s) node\" {} ;",
+    ] {
+        lines.push((line.to_string(), ASK));
+    }
+    check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
 }
 
 /// GNU's `env` 8.30 to 8.32 splits only at a blank and a tab: `N\rmake` is
@@ -1614,6 +1673,14 @@ fn a_blank_that_older_builds_keep_asks() {
     for blank in ["\n", "\x0b", "\x0c", "\r"] {
         lines.push(format!("env -S '-u N{blank}make sudo id'"));
         lines.push(format!("env -S '-S \"-u N{blank}make sudo id\"'"));
+        // review round 13: at the end it is the option's value, so `sudo`
+        // is no value (`env -S '-u\n' sudo id` is denied on `dev`)
+        lines.push(format!("env -S '-u{blank}' -S 'sudo id'"));
+        lines.push(format!("env -S '-iu {blank}' \"$(which sudo)\" id"));
+        lines.push(format!("env -S 'xargs -I{blank}' R -S 'sudo id'"));
+    }
+    for blank in ["n", "v", "f", "r"] {
+        lines.push(format!("env -S '-S \"-u\\{blank}\" sudo id'"));
     }
     check_all(lines.iter().map(|l| (l.as_str(), ASK)));
     full_access_allows([
