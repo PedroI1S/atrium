@@ -1446,6 +1446,12 @@ fn a_program_in_a_folder_is_no_option_of_most_wrappers() {
         ],
         &["${V}/x sudo id", "${V}/x s${U}do id"],
     );
+    // (the first wrapper may still read options, or have taken `nohup`)
+    ask(
+        &["flock /tmp/l nohup", "flock /tmp/l nohup env"],
+        &["${V}/x sh -c \"s${U}do id\""],
+    );
+    ask(&["xargs -n ${N} nohup"], &["${V}/x ${W} sudo id"]);
     // a whole variable may be nothing at all
     ask(
         &["nohup", "timeout 5", "nice -n 5", "xargs nohup"],
