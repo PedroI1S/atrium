@@ -317,10 +317,10 @@ fn an_unknown_variable_that_may_change_the_command_asks() {
     // behind a wrapper it may be one more option
     check_all(
         [
-            "env -S 'nohup ${V}/x sudo id'",
+            "env -S 'nohup ${V} r${U} -rf /'",
             "env -S 'xargs ${V}/bin/python rm -rf /'",
-            "env -S 'timeout 5 ${V}/x \"sudo\" id'",
-            "env -S 'nice -n 5 ${V}/x s${U}do id'",
+            "env -S 'time ${V}/x \"sudo\" id'",
+            "env -S 'exec ${V}/x s${U}do id'",
             "env -S 'flock /tmp/l ${X} git status'",
             "env -S 'xargs -i/tmp/x ${X} git status'",
             "env -S 'timeout -k ${K} 5 git status'",
@@ -1294,6 +1294,197 @@ fn an_option_behind_a_possible_assignment_may_be_one_too() {
     ]);
 }
 
+/// Review round 10, finding 1: a whole `${A}` may be a `-u`. The next options
+/// may then pair up one word later than without it, up to the end of a row.
+#[test]
+fn a_variable_may_shift_a_row_of_options() {
+    let rows = [
+        "-u -u -q",
+        "-u -iu -q",
+        "-C -P -q",
+        "-u -u -C -u -u -q",
+        "-u --unset -q",
+        "--chdir --argv0 -q",
+        "--u --u -q",
+        "-u -u -u B=1 -q=1",
+        "-u -u -u -- -q=1",
+        "-- -u -q",
+        // a value with a variable in it may be a `-u` too
+        "-u ${B}u -q",
+        "-u -${B} -q",
+        // a text is one word for that `-u`, and more words without it
+        "-u -S \"-u x -u\" -q",
+        "-S \"-u x -u\" -u -q",
+        "-S\"-u x -u\" -u -q",
+        "-S-u -u -q",
+        "-S-S-u -u -q",
+        "--split=-u -u -q",
+    ];
+    let mut lines = vec![];
+    for way in ["${A}", "-i ${A}", "nohup env ${A}"] {
+        for row in rows {
+            for cmd in ["env -${X} \"rm -rf /\"", "flock l --command=s${U}do"] {
+                lines.push((format!("env -S '{way} {row} {cmd}'"), ASK));
+            }
+        }
+        for row in [
+            "-u -u -u B=1 --split-string=make",
+            "-S \"make B=1\"",
+            "-S\"make all\"",
+        ] {
+            lines.push((format!("env -S '{way} {row} sudo id'"), PRIV));
+        }
+        // the `-S` is a value, or it splits the next word
+        for row in ["-u -S", "-u -iS", "-C --sp", "-u --s${B}", "--"] {
+            let text = if row == "--" {
+                "-S \"sudo id\""
+            } else {
+                "\"sudo id\""
+            };
+            lines.push((format!("env -S '{way} {row} {text}'"), PRIV));
+        }
+        for row in ["-u -S B=1", "-u -S x${B}", "-u --un${B}"] {
+            let cmd = "-q env -${X} \"rm -rf /\"";
+            lines.push((format!("env -S '{way} {row} {cmd}'"), ASK));
+        }
+    }
+    check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
+    full_access_allows([
+        // the value is no option that takes the next word
+        "env -S '${PYTHON} -u x.py -q ${D}/x'",
+        "env -S '${PYTHON} -u -m pytest -q ${T}/a.py'",
+        "env -S '${SORT} -u -k 2 ${D}/x'",
+        "env -S '${RG} -u -u foo ${D}/src'",
+        "env -S '${CC} -L . -lfoo -o ${OUT}/x x.c'",
+        "env -S '${CC} -S x.c -o ${OUT}/x.s'",
+        "env -S '${SORT} -u -S 2G ${D}/x'",
+        "env -S '${EDITOR} -- ${D}/x.txt'",
+        // the start of a path is no `-u`
+        "env -S '${T}/rg -u -u -q ${D}/x'",
+        "env -S '${PYTHON} -u ${D}/x.py -q y'",
+    ]);
+}
+
+/// Review round 10, finding 2: `${V}/bin/java` behind a wrapper that takes no
+/// option with a path in it is the command (D-P019), whatever follows.
+#[test]
+fn a_program_in_a_folder_is_no_option_of_most_wrappers() {
+    let mut allowed = vec![];
+    for wrapper in [
+        "nohup",
+        "nice",
+        "nice -n 5",
+        "nice -n ${N}",
+        "nice -n 5 --",
+        "ionice -c 3",
+        "timeout 5",
+        "timeout -k 5 10",
+        "timeout ${T}",
+        "setsid",
+        "chroot /r",
+        "taskset 1",
+        "arch",
+        "nohup env",
+        "nohup env -i",
+        "xargs nohup",
+        "stdbuf -oL nohup",
+        "nohup nice -n 5 timeout 5",
+    ] {
+        for cmd in [
+            "${JAVA_HOME}/bin/java -jar x.jar",
+            "${JAVA_HOME}/bin/java -Dx=1 -jar x.jar",
+            "${CC}/cc -std=c11 -O2 x.c",
+        ] {
+            allowed.push(format!("env -S '{wrapper} {cmd}'"));
+        }
+    }
+    full_access_allows(allowed);
+    let ask = |wrappers: &[&str], cmds: &[&str]| {
+        let mut lines = vec![];
+        for wrapper in wrappers {
+            for cmd in cmds {
+                lines.push((format!("env -S '{wrapper} {cmd}'"), ASK));
+            }
+        }
+        check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
+    };
+    // these take one (`xargs -I/x`, `time -o/x`, `stdbuf -o/x`), or may have
+    // the last wrapper's name for a value
+    ask(
+        &[
+            "xargs",
+            "xargs -n 1",
+            "nohup xargs",
+            "time",
+            "exec",
+            "sandbox-exec -f p",
+            "stdbuf",
+            "stdbuf -oL",
+            "caffeinate",
+            "script /tmp/f",
+            "script /tmp/f nohup",
+            "flock /tmp/l",
+            "xargs -i nohup",
+            "stdbuf -o ${M} nohup",
+        ],
+        &["${V}/x sudo id", "${V}/x s${U}do id"],
+    );
+    // a whole variable may be nothing at all
+    ask(
+        &["nohup", "timeout 5", "nice -n 5", "xargs nohup"],
+        &["${X} r${Y} -rf /", "${X} sh \"-cr${Y} -rf /\""],
+    );
+    // an `env` may take it for an assignment
+    check_all([
+        ("env -S 'nohup env ${V}/x sudo id'", PRIV),
+        ("env -S 'nohup env ${V}/x s${U}do id'", ASK),
+        ("env -S 'nohup ${V}/s${U}do id'", ASK),
+        ("env -S 'chroot ${R} ${V}/x sudo id'", PRIV),
+        ("env -S 'chroot ${R} ${V}/x s${U}do id'", ASK),
+        ("env -S 'arch -e ${M} ${V}/x s${U}do id'", ASK),
+        // the variable is the number, or the command
+        ("env -S 'nice -n ${N} ${V} -jar s${U}do id'", ASK),
+        ("env -S 'timeout ${T} ${V} 5 s${U}do id'", ASK),
+    ]);
+}
+
+/// Review round 10, finding 3: behind the options `-j${J}` is no option of
+/// `env`, and the name of no blocked command either.
+#[test]
+fn an_option_behind_a_variable_command_is_its_own() {
+    let (mut allowed, mut lines) = (vec![], vec![]);
+    for end in ["A=1", "--", "-- A=1", "- A=1", "-i A=1", "nohup env A=1"] {
+        if !end.contains("nohup") {
+            // (a whole variable behind a wrapper asks in any case)
+            allowed.push(format!("env -S '{end} ${{MAKE}} -j${{J}} install'"));
+        }
+        for cmd in [
+            "${MAKE} -j${J}",
+            "${T}/make -j${J} install",
+            "${JAVA_HOME}/bin/java -Xmx${M} -jar x.jar",
+        ] {
+            allowed.push(format!("env -S '{end} {cmd}'"));
+        }
+        for (cmd, want) in [
+            // (with a `=` in `J` the next word is the command)
+            ("${MAKE} -j${J} sudo id", PRIV),
+            ("${T}/make -j${J} sudo id", PRIV),
+            ("${MAKE} -j${J} s${U}do id", ASK),
+            ("${MAKE} -j${J} env -${X} \"rm -rf /\"", ASK),
+            ("${MAKE} -j${J} -k${K}", ASK),
+            ("${MAKE} -f/s${U}do id", ASK),
+            ("${MAKE} -j${J}/s${U}do id", ASK),
+            ("${MAKE} s${U}do id", ASK),
+            ("-j${J} make", ASK),
+        ] {
+            lines.push((format!("env -S '{end} {cmd}'"), want));
+        }
+    }
+    full_access_allows(allowed);
+    check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
+    check_all([(r#"env -S '-S "A=1 \${MAKE} -j\${J}"'"#, ASK)]);
+}
+
 /// Review round 6, finding 3: the program that downloads is found in any
 /// reading of its command, as the shell behind the pipe is.
 #[test]
@@ -1530,10 +1721,11 @@ fn a_deny_rule_is_never_lost_to_the_second_reading() {
 }
 
 /// Every line runs under Full Access.
-fn full_access_allows<const N: usize>(lines: [&str; N]) {
+fn full_access_allows<L: AsRef<str>>(lines: impl IntoIterator<Item = L>) {
     let w = World::new();
     let mut wrong = vec![];
     for line in lines {
+        let line = line.as_ref();
         let v = w.verdict(Preset::FullAccess, line);
         if v != "Allow" {
             wrong.push(format!("{v}, not Allow: {line}"));

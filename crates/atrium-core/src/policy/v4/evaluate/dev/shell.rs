@@ -3950,6 +3950,12 @@ fn read_env_argv(
     // the words after a wrapper's own that may still be its: an option it
     // doesn't know, or one that may take a value or not, came before
     let mut maybe_its = 0usize;
+    // where `${V}/x` is surely the command, and no option of the wrapper
+    // before it, whatever `V` is ([`takes_no_path`])
+    let mut fixed: Option<usize> = None;
+    // a wrapper may have taken the next one's name for a value, or reads its
+    // options behind the command too (`script`)
+    let mut unsure = false;
     while let Some(w) = todo.pop() {
         let name = if has_command_substitution(&w, m) {
             substituted_program_at(&w, depth, cache, m)
@@ -3967,6 +3973,8 @@ fn read_env_argv(
             any_env = true;
             maybe_its = 0;
             opaque |= read_env_options(&mut todo, &mut out, &mut state, cache, m);
+            // (what it may be to `env` is read there)
+            fixed = (!unsure).then_some(out.len());
         } else if unwraps(&b) {
             if any_env && wrapped.is_none() {
                 wrapped = Some(out.len());
@@ -3975,6 +3983,9 @@ fn read_env_argv(
                 Some(n) => maybe_its = n,
                 None => break,
             }
+            let safe = takes_no_path(&b);
+            unsure |= matches!(&*b, "flock" | "script") || (!safe && maybe_its > 0);
+            fixed = (safe && !unsure).then_some(out.len());
         } else if maybe_its > 0 && b != "find" {
             maybe_its -= 1;
         } else if !gone {
@@ -4031,8 +4042,10 @@ fn read_env_argv(
     }
     // One that may be there or not, or be an option that takes the next
     // word, puts the rest in doubt. (Not one with something before it:
-    // `5${T}` is always one word.)
+    // `5${T}` is always one word. Nor the command `${V}/x` where it is
+    // `fixed`.)
     let mut movable = filled()
+        .filter(|&k| k != command || fixed != Some(k) || vanishes(&out[k]))
         .filter(|&k| out[k].starts_with(VAR) || (is_option(&out[k]) && !out[k].contains('=')))
         .peekable();
     // (also a number: `nice -n ${N} sh` runs `sh` only when it is there)
@@ -4114,6 +4127,32 @@ struct EnvState {
 /// 5`).
 type Number = (usize, bool);
 
+/// The wrappers that run nothing when an option with a path in it (`-x/bin/a`,
+/// `--x=y/bin/a`) stands right before the command: they take no option there,
+/// none with a value, or only a number. Any other one is taken to read it:
+/// `xargs -I/a`, `time -o/a`, `exec -a/a`, `sandbox-exec -f/a`, and, as
+/// measured on macOS, `stdbuf -o/a` and `caffeinate -t1/a`.
+fn takes_no_path(b: &str) -> bool {
+    matches!(
+        b,
+        "nohup"
+            | "builtin"
+            | "command"
+            | "busybox"
+            | "toybox"
+            | "setsid"
+            | "unbuffer"
+            | "nice"
+            | "ionice"
+            | "arch"
+            // (behind their operand)
+            | "timeout"
+            | "chroot"
+            | "chrt"
+            | "taskset"
+    )
+}
+
 /// Whether the variable at `k` is a wrapper's number and nothing runs when it
 /// is empty or an option: what follows can't take the number's place
 /// (`timeout ${T} make`, `nice -n ${N} make`). `timeout ${T} KILL 5 x` runs
@@ -4130,10 +4169,17 @@ fn stops_without_its_number(out: &[String], numbers: &[Number], k: usize) -> boo
             .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_alphabetic()))
     };
     let number = |k: usize| {
-        out.get(k)
-            .is_some_and(|w| may_be_number(w) && !(value && letter(w)))
+        out.get(k).is_some_and(|w| {
+            may_be_number(w) && !(value && letter(w)) && !a_path_from_a_variable(w)
+        })
     };
-    !number(k + 1) && !(number(k + 2) && out.get(k + 1).is_some_and(|w| names_a_signal(w)))
+    let signal = |w: &String| names_a_signal(w) && !a_path_from_a_variable(w);
+    !number(k + 1) && !(number(k + 2) && out.get(k + 1).is_some_and(signal))
+}
+
+/// Whether `w` is `${V}/x`: no number and no signal, whatever `V` is.
+fn a_path_from_a_variable(w: &str) -> bool {
+    w.starts_with(VAR) && w.contains('/')
 }
 
 /// Whether a wrapper may take `w` for its number (`timeout 5s x`, `nice -n
@@ -4221,7 +4267,9 @@ fn pass_wrapper(
             if !operand {
                 // an option's value, when more options follow it
                 let more = todo.len() > 1 && is_option(&todo[todo.len() - 2]);
-                if maybe == 0 || runs || ends || !more {
+                // (`nice -n ${N} ${V}/java -jar x`: `nice` takes no path)
+                let command = b == "nice" && a_path_from_a_variable(w_of(todo));
+                if maybe == 0 || runs || ends || !more || command {
                     return Some(maybe);
                 }
                 maybe -= 1;
@@ -4360,6 +4408,28 @@ fn dash_is_a_flag(w: &str) -> bool {
         && (rest.is_empty() || rest.starts_with(|c| "SuCPLU".contains(c) || VARS.contains(&c)))
 }
 
+/// Whether `w` may be an option of `env` that takes the next word (`-u`,
+/// `-iu`, `--unset` in any form, `-${X}`).
+fn takes_the_next(w: &str) -> bool {
+    const LONG: [&str; 4] = ["--unset", "--chdir", "--argv0", "--split-string"];
+    let before = w.split(VARS).next().unwrap_or("");
+    if before.len() > 2 && LONG.iter().any(|name| name.starts_with(before)) {
+        return !w.contains('=');
+    }
+    let letter = |s: &str| s.len() == 1 && "SuCPaLU".contains(s);
+    let first = before.trim_start_matches(FLAGS);
+    match w.rsplit_once(VAR_END) {
+        None => before.starts_with('-') && letter(first),
+        // (the variable may hold the `-`, and any letters)
+        Some((_, last)) => {
+            let last = last.trim_start_matches(FLAGS);
+            (before.is_empty() || before.starts_with('-'))
+                && first.is_empty()
+                && (last.is_empty() || letter(last))
+        }
+    }
+}
+
 /// The options and assignments of an `env`, for [`read_env_argv`]: takes
 /// them off `todo` (its next word last), and leaves the command there. What
 /// `dev` needs of them goes to `out` as it reads them: the options but its
@@ -4387,9 +4457,12 @@ fn read_env_options(
     // `env` may read past the next word whatever option that looks like. As an
     // assignment (`${A}/x` with `X=`) it ends the options, so one with a `=`
     // is an assignment too, and so on. As a `-u` a whole `${X}` takes the next
-    // word for its value.
+    // word for its value (`may_take`). When that word would take one too, the
+    // two readings stay one word apart: `${A} -u -u -q` is `(-u -u) (-u -q)`.
+    // `took`: the word read now may be such a value.
     let mut reads_on = false;
     let mut may_take = false;
+    let mut took;
     let mut equals;
     // an `--unset NAME` of this `env` was read as GNU's reads it
     let mut two_words = false;
@@ -4472,6 +4545,24 @@ fn read_env_options(
             }
         };
     }
+    // the value of an option that may be a value itself
+    macro_rules! shifted_value {
+        () => {{
+            let v = w_of(todo);
+            may_take = took && takes_the_next(v);
+            // As a `-S` it splits the next word: it stays to be read in doubt,
+            // if that is no plain word.
+            let splits = v.ends_with(['S', VAR_END]) || v.starts_with("--s");
+            let text = todo.len().checked_sub(2).map_or("", |k| &todo[k]);
+            let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,:".contains(c);
+            if may_take && splits && (text.starts_with('-') || !text.chars().all(plain)) {
+                doubt!();
+                None
+            } else {
+                value!()
+            }
+        }};
+    }
     // the words of a text, to be read next
     macro_rules! put {
         ($words:expr) => {
@@ -4483,16 +4574,23 @@ fn read_env_options(
             }
         };
     }
+    // (`$glued`: the text is in the option's own word)
     macro_rules! split {
-        ($text:expr) => {{
+        ($text:expr, $glued:expr) => {{
             let text: String = $text;
             state.split = true;
+            let words = split_env_text(&text, std::mem::take(&mut state.folders), m);
+            // As a value the text is one word, and is not split: it may be
+            // an option or an assignment then.
+            let one_word = took && words.len() > 1 && {
+                $glued || text.starts_with('-') || text.contains('=') || text.contains(VARS)
+            };
+            may_take |= took && $glued && words.len() == 1;
             // (`--split-string=make sudo id`: `sudo` runs if the option is
             // an assignment)
-            if two_words || (reads_on && equals) {
+            if two_words || one_word || (reads_on && equals) {
                 doubt!();
             }
-            let words = split_env_text(&text, std::mem::take(&mut state.folders), m);
             as_split = matches!(&words[..], [one] if *one == text);
             put!(words);
         }};
@@ -4503,7 +4601,8 @@ fn read_env_options(
         }
         // (a variable may hold the `=`)
         equals = w.contains('=') || w.contains(VARS);
-        reads_on &= std::mem::take(&mut may_take) || equals;
+        took = std::mem::take(&mut may_take);
+        reads_on &= took || equals;
         if std::mem::take(&mut as_split) && (doubt || !ended) {
             let (at, unknown) = glued_splits(&w, doubt);
             w.drain(..at);
@@ -4536,6 +4635,12 @@ fn read_env_options(
                 (true, _) if stopped => !is_option(&w) && unknown_command_asks(&w),
                 (true, _) => asks_in_doubt(&w),
                 (_, true) => !stops && (w.contains(VAR_AGAIN) || !value || text),
+                // `A=1 ${MAKE} -j${J}`: an argument of `${MAKE}`. Without that
+                // one it names no blocked command, and as an assignment it
+                // hides none: every word behind it is in doubt (`moves!`).
+                _ if ended && reads_on && w.starts_with('-') && !w.contains('/') => {
+                    w.contains(VAR_AGAIN)
+                }
                 // in the place of the command
                 _ => unknown_command_asks(&w),
             };
@@ -4641,6 +4746,10 @@ fn read_env_options(
         }
         ended |= assigns;
         if !ended && w == "--" {
+            // (as a value it ends nothing, and no command is named `-u`)
+            if took && w_of(todo).starts_with('-') {
+                doubt!();
+            }
             ended = true;
             continue;
         }
@@ -4651,15 +4760,15 @@ fn read_env_options(
                 None => (full.as_deref().unwrap_or(""), None),
             };
             match (name, val) {
-                ("--split-string", Some(v)) => split!(own(v, m)),
+                ("--split-string", Some(v)) => split!(own(v, m), true),
                 ("--split-string", None) => {
                     if let Some(v) = text!() {
-                        split!(v);
+                        split!(v, false);
                     }
                 }
                 ("--unset" | "--chdir" | "--argv0", None) => {
                     let name = own(name, m);
-                    let v = value!();
+                    let v = shifted_value!();
                     if v.is_some() || doubt {
                         emit!(name);
                     }
@@ -4702,13 +4811,17 @@ fn read_env_options(
             };
             let glued = (at + 1 < w.len()).then(|| own(&w[at + 1..], m));
             if letter == 'S' {
-                let text = if glued.is_some() { glued } else { text!() };
+                let own_word = glued.is_some();
+                let text = if own_word { glued } else { text!() };
                 if let Some(text) = text {
-                    split!(text);
+                    split!(text, own_word);
                 }
                 continue;
             }
-            let v = if glued.is_some() { glued } else { value!() };
+            let v = match glued {
+                Some(v) => Some(v),
+                None => shifted_value!(),
+            };
             // (`dev` doesn't know `-L` and `-U`)
             if doubt || (v.is_some() && !matches!(letter, 'L' | 'U')) {
                 emit!(format!("-{letter}"));
