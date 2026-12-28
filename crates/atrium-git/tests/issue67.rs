@@ -1,13 +1,13 @@
 //! Issue #67: no ref name over its cap is given out (S14), and nothing stays
 //! in the temp folder. The process record after a cancel is in `runner.rs`.
 mod support;
-use atrium_git::{GitError, PushSpec};
+use atrium_git::{BranchDelete, GitError, PushSpec};
 use atrium_protocol::{
     git::{MergeMode, UpstreamStatus},
     limits::MAX_REF_BYTES,
 };
 use std::path::{Path, PathBuf};
-use support::Fixture;
+use support::{Fixture, MARK, owned};
 
 /// One byte and three bytes a character: a cap in characters would let the
 /// second one through.
@@ -121,7 +121,10 @@ async fn a_branch_up_to_the_cap_can_be_made_used_merged_and_deleted() {
     for unit in UNITS {
         for bytes in [with_prefix, with_prefix + 1, MAX_REF_BYTES] {
             let branch = name(bytes, unit);
-            let made = f.git.create_branch(&f.ctx, &repo, &branch, "main").await;
+            let made = f
+                .git
+                .create_branch(&f.ctx, &repo, &branch, "main", MARK)
+                .await;
             assert!(made.is_ok(), "{bytes}: {made:?}");
 
             f.git.create_leaf(&repo, &path).unwrap();
@@ -129,7 +132,11 @@ async fn a_branch_up_to_the_cap_can_be_made_used_merged_and_deleted() {
             assert_eq!(entry.unwrap().branch.as_ref(), Some(&branch));
             f.at(&path, &["commit", "--allow-empty", "-m", "in the branch"]);
             let tip = f.at(&path, &["rev-parse", "HEAD"]);
-            let removed = f.git.remove_worktree(&f.ctx, &repo, &path, false).await;
+            let tree = owned(&f.git, &repo, &path);
+            let removed = f
+                .git
+                .remove_worktree(&f.ctx, &repo, &path, tree, false)
+                .await;
             removed.unwrap();
 
             let spec = f
@@ -149,15 +156,21 @@ async fn a_branch_up_to_the_cap_can_be_made_used_merged_and_deleted() {
 
             let deleted = f
                 .git
-                .delete_branch(&f.ctx, &repo, &branch, &tip, Some("main"))
+                .delete_branch(&f.ctx, &repo, &branch, Some(&tip), true, MARK)
                 .await;
-            assert!(deleted.is_ok(), "{bytes}: {deleted:?}");
+            assert!(
+                matches!(deleted, Ok(BranchDelete::Deleted)),
+                "{bytes}: {deleted:?}"
+            );
             assert_eq!(heads(&f), "refs/heads/main");
         }
 
         // Git itself takes the longer name, and Atrium refuses it.
         let branch = name(MAX_REF_BYTES + 1, unit);
-        let made = f.git.create_branch(&f.ctx, &repo, &branch, "main").await;
+        let made = f
+            .git
+            .create_branch(&f.ctx, &repo, &branch, "main", MARK)
+            .await;
         assert!(matches!(made, Err(GitError::Invalid(_))), "{made:?}");
         assert_eq!(heads(&f), "refs/heads/main");
         f.cmd(&["branch", &branch]);
@@ -174,8 +187,9 @@ async fn a_branch_up_to_the_cap_can_be_made_used_merged_and_deleted() {
                 .await
                 .map(|_| ()),
             f.git
-                .delete_branch(&f.ctx, &repo, &branch, &tip, None)
-                .await,
+                .delete_branch(&f.ctx, &repo, &branch, Some(&tip), false, MARK)
+                .await
+                .map(|_| ()),
         ] {
             assert!(matches!(result, Err(GitError::Invalid(_))), "{result:?}");
         }

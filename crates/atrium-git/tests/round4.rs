@@ -780,7 +780,8 @@ async fn worktrees_of_a_separate_git_dir_can_be_made_and_removed() {
     }
     let entry = git.add_worktree(&f.ctx, &repo, &leaf, "worker").await;
     assert_eq!(entry.unwrap().branch.as_deref(), Some("worker"));
-    git.remove_worktree(&f.ctx, &repo, &leaf, false)
+    let tree = support::owned(&git, &repo, &leaf);
+    git.remove_worktree(&f.ctx, &repo, &leaf, tree, false)
         .await
         .unwrap();
     assert!(!leaf.exists());

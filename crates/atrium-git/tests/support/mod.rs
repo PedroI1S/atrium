@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use atrium_git::{Git, GitCtx};
+use atrium_git::{Git, GitCtx, OwnedTree, Repo};
 use atrium_host::{
     BoxFuture,
     supervise::{CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder},
@@ -10,6 +10,22 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+/// The id of the worktree that Atrium makes in these tests (S7).
+pub const MARK: &str = "wt_0123456789abcdef";
+/// Marks a complete worktree, and is what its removal asks for.
+pub fn owned(git: &Git, repo: &Repo, path: &Path) -> OwnedTree<'static> {
+    let owned = tree(path);
+    git.mark_worktree(repo, path, owned).unwrap();
+    owned
+}
+/// The folder that is at `path` now, without marking it.
+pub fn tree(path: &Path) -> OwnedTree<'static> {
+    use std::os::unix::fs::MetadataExt;
+    OwnedTree {
+        ino: std::fs::symlink_metadata(path).unwrap().ino(),
+        mark: MARK,
+    }
+}
 pub struct Recorder(pub Mutex<Vec<String>>);
 impl ProcessRecorder for Recorder {
     fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<ProcessId, String>> {
@@ -17,6 +33,10 @@ impl ProcessRecorder for Recorder {
             self.0.lock().unwrap().push("intent".into());
             Ok(ProcessId(1))
         })
+    }
+    fn start(&self, _: ProcessId, _: bool, spawn: &mut dyn FnMut()) -> bool {
+        spawn();
+        true
     }
     fn confirm(&self, _: ProcessId, _: &ProcessIdentity) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async {
@@ -148,6 +168,10 @@ impl Fixture {
     }
     pub fn write(&self, path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
         std::fs::write(self.path().join(path), text).unwrap();
+    }
+    /// Marks a branch that git made as one that Atrium made.
+    pub fn mark(&self, branch: &str) {
+        self.cmd(&["config", &format!("branch.{branch}.atrium-id"), MARK]);
     }
     pub fn cmd(&self, argv: &[&str]) -> String {
         self.at(self.path(), argv)

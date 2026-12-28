@@ -345,6 +345,8 @@ impl Git {
         }
 
         let mut ending = End::NotStarted;
+        // Whether anything was written yet.
+        let mut begun = false;
         let write = async {
             if !added.is_empty() {
                 let argv = args(&[
@@ -353,8 +355,10 @@ impl Git {
                     "--pathspec-from-file=-",
                     "--pathspec-file-nul",
                 ]);
-                let input = nul_terminated(added.iter().map(Vec::as_slice));
-                self.run(ctx, wt, &argv, false, Some(input), &[]).await?;
+                let input = Some(nul_terminated(added.iter().map(Vec::as_slice)));
+                let (_, intents) = self.run_write(ctx, wt, &argv, false, input.into()).await?;
+                begun = true;
+                intents?;
             }
             if self.head(ctx, wt).await?.as_deref() != expected {
                 return Err(GitError::HeadMoved);
@@ -378,19 +382,24 @@ impl Git {
             let input = Input {
                 stdin: Some(req.message.as_bytes().to_vec()),
                 file: Some(file),
+                check: None,
             };
-            let (end, output) = self.run_write(ctx, wt, &argv, true, input).await;
+            let (end, output) = self.run_write(ctx, wt, &argv, true, input).await?;
+            begun = true;
             ending = end;
             output
         };
-        let result = write.await;
+        let result = match write.await {
+            Err(error) if !begun => return Err(cleaned(error, true)),
+            result => result,
+        };
 
-        let cleanup = cleanup_ctx(ctx);
+        let (git, cleanup) = self.cleaning(ctx);
         let ours = match ending {
             End::NotStarted | End::Nonzero => None,
             End::Zero | End::Interrupted => {
                 let output = result.as_ref().ok();
-                let ours = self.our_commit(&cleanup, wt, req, &selection.selected, output);
+                let ours = git.our_commit(&cleanup, wt, req, &selection.selected, output);
                 Some(ours.await)
             }
         };
@@ -402,7 +411,7 @@ impl Git {
             (Ok(_), _) => unreachable!("exit 0 is always attributed"),
             (Err(error), ours) => (error, ours),
         };
-        let unmoved = self
+        let unmoved = git
             .head(&cleanup, wt)
             .await
             .map(|head| head.as_deref() == expected);
@@ -416,7 +425,7 @@ impl Git {
             Ok(true) => Some(&selection.replaced),
             _ => None,
         };
-        let restored = self
+        let restored = git
             .restore_index(&cleanup, wt, &before, &added, displaced)
             .await
             .unwrap_or(false);

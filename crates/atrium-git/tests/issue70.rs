@@ -1,7 +1,7 @@
 //! Issue #70: a ref is written or deleted under its own name, never through a
 //! symbolic ref, and a ref that can't be read is never taken for a missing one.
 mod support;
-use atrium_git::{Git, GitError, Repo};
+use atrium_git::{BranchDelete, Git, GitError, Repo};
 use atrium_host::{
     BoxFuture,
     supervise::{ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder},
@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use support::Fixture;
+use support::{Fixture, MARK, owned};
 
 const NOWHERE: &str = "refs/heads/nowhere";
 
@@ -91,7 +91,10 @@ async fn deleting_a_symbolic_branch_is_refused_and_changes_nothing() {
     for target in ["refs/heads/dev", NOWHERE] {
         f.cmd(&["symbolic-ref", "refs/heads/mine", target]);
         let was = stored(&f);
-        let result = f.git.delete_branch(&f.ctx, &repo, "mine", &dev, None).await;
+        let result = f
+            .git
+            .delete_branch(&f.ctx, &repo, "mine", Some(&dev), false, MARK)
+            .await;
         assert_symbolic(result, "refs/heads/mine", target);
         assert_eq!(stored(&f), was, "{target}");
     }
@@ -105,6 +108,7 @@ async fn a_branch_that_turns_symbolic_before_its_deletion_costs_no_other() {
         let f = fixture();
         let repo = repo(&f).await;
         f.cmd(&["branch", "mine", "dev"]);
+        f.mark("mine");
         let other = branch(&f, target);
         let git = before(
             &f,
@@ -112,7 +116,7 @@ async fn a_branch_that_turns_symbolic_before_its_deletion_costs_no_other() {
             &format!("git symbolic-ref refs/heads/mine refs/heads/{target}"),
         );
         let result = git
-            .delete_branch(&f.ctx, &repo, "mine", &tip(&f, "dev"), None)
+            .delete_branch(&f.ctx, &repo, "mine", Some(&tip(&f, "dev")), false, MARK)
             .await;
         assert!(fired(&f).exists());
         assert_eq!(branch(&f, target), other, "{target}");
@@ -128,14 +132,17 @@ async fn an_ordinary_branch_is_deleted_alone_loose_or_packed() {
         let f = fixture();
         let repo = repo(&f).await;
         f.cmd(&["branch", "atrium/mine", "dev"]);
+        f.mark("atrium/mine");
         if pack {
             f.cmd(&["pack-refs", "--all"]);
         }
         let dev = (tip(&f, "dev"), branch(&f, "dev"));
-        f.git
-            .delete_branch(&f.ctx, &repo, "atrium/mine", &dev.0, Some("main"))
+        let deleted = f
+            .git
+            .delete_branch(&f.ctx, &repo, "atrium/mine", Some(&dev.0), true, MARK)
             .await
             .unwrap();
+        assert_eq!(deleted, BranchDelete::Deleted);
         assert_eq!(branch(&f, "atrium/mine"), [None, None]);
         assert_eq!(f.cmd(&["branch", "--format=%(refname:short)"]), "dev\nmain");
         assert_eq!((tip(&f, "dev"), branch(&f, "dev")), dev);
@@ -153,11 +160,11 @@ async fn a_branch_that_cannot_be_read_is_an_error_everywhere() {
     let path = std::fs::canonicalize(worktree.path()).unwrap();
     for error in [
         f.git
-            .delete_branch(&f.ctx, &repo, "mine", &dev, None)
+            .delete_branch(&f.ctx, &repo, "mine", Some(&dev), false, MARK)
             .await
             .unwrap_err(),
         f.git
-            .create_branch(&f.ctx, &repo, "mine", "dev")
+            .create_branch(&f.ctx, &repo, "mine", "dev", MARK)
             .await
             .unwrap_err(),
         f.git
@@ -189,6 +196,7 @@ async fn a_deletion_is_a_success_only_if_the_branch_is_proved_gone() {
         let f = fixture();
         let repo = repo(&f).await;
         f.cmd(&["branch", "mine", "dev"]);
+        f.mark("mine");
         let git = f.program(&format!(
             "#!/bin/sh\nif [ -e hooks/deleted ]; then {}; fi\ncase \"$*\" in \
              *'update-ref '*'-d refs/heads/mine '*) git \"$@\" || exit; : > hooks/deleted; \
@@ -196,7 +204,7 @@ async fn a_deletion_is_a_success_only_if_the_branch_is_proved_gone() {
             if later.is_empty() { ":" } else { later }
         ));
         let result = git
-            .delete_branch(&f.ctx, &repo, "mine", &tip(&f, "dev"), None)
+            .delete_branch(&f.ctx, &repo, "mine", Some(&tip(&f, "dev")), false, MARK)
             .await;
         assert!(f.path().join("hooks/deleted").exists());
         let Err(GitError::Unknown(message)) = result else {
@@ -214,7 +222,7 @@ async fn creating_over_any_existing_ref_is_refused_and_changes_nothing() {
         f.cmd(&["symbolic-ref", "refs/heads/mine", target]);
         let was = stored(&f);
         for at in ["dev", "main"] {
-            let result = f.git.create_branch(&f.ctx, &repo, "mine", at).await;
+            let result = f.git.create_branch(&f.ctx, &repo, "mine", at, MARK).await;
             assert_symbolic(result, "refs/heads/mine", target);
         }
         assert_eq!(stored(&f), was, "{target}");
@@ -222,7 +230,7 @@ async fn creating_over_any_existing_ref_is_refused_and_changes_nothing() {
     let was = stored(&f);
     for at in ["dev", "main"] {
         assert!(matches!(
-            f.git.create_branch(&f.ctx, &repo, "dev", at).await,
+            f.git.create_branch(&f.ctx, &repo, "dev", at, MARK).await,
             Err(GitError::Precondition(_))
         ));
     }
@@ -244,7 +252,7 @@ async fn a_ref_made_during_the_creation_is_not_written_through() {
         // The old command too, so that the old code meets the same ref.
         let pattern = "*'update-ref --no-deref -m '*' refs/heads/mine '*|*'branch -- mine '*";
         let git = before(&f, pattern, made);
-        let result = git.create_branch(&f.ctx, &repo, "mine", "main").await;
+        let result = git.create_branch(&f.ctx, &repo, "mine", "main", MARK).await;
         assert!(fired(&f).exists());
         assert_eq!(branch(&f, "dev"), dev, "{made}");
         assert_eq!(branch(&f, "nowhere"), [None, None], "{made}");
@@ -283,13 +291,15 @@ async fn a_new_branch_is_as_git_branch_makes_it() {
         let head = tip(&f, "main");
         f.cmd(&["branch", "--", "theirs", &head]);
         f.git
-            .create_branch(&f.ctx, &repo, "ours", "main")
+            .create_branch(&f.ctx, &repo, "ours", "main", MARK)
             .await
             .unwrap();
         let [[theirs, their_log], [ours, our_log]] = ["theirs", "ours"].map(|b| branch(&f, b));
         assert_eq!(ours, theirs);
         assert_eq!(our_log.is_some(), logs == "true");
         assert_eq!(without_time(our_log), without_time(their_log));
+        // Nothing but the mark (S7).
+        let config = format!("{config}\nbranch.ours.atrium-id={MARK}");
         assert_eq!(f.cmd(&["config", "--list"]), config);
     }
 }
@@ -311,7 +321,7 @@ async fn names_that_git_branch_refuses_stay_refused() {
             .unwrap();
         // `@{-1}` means a branch there, and is the name of none.
         assert!(!refused.status.success() || name == "@{-1}", "{name:?}");
-        let result = f.git.create_branch(&f.ctx, &repo, name, "main").await;
+        let result = f.git.create_branch(&f.ctx, &repo, name, "main", MARK).await;
         assert!(
             matches!(result, Err(GitError::Invalid(_))),
             "{name:?}: {result:?}"
@@ -319,7 +329,7 @@ async fn names_that_git_branch_refuses_stay_refused() {
     }
     // A branch and a folder of branches can't have one name.
     for name in ["folder", "dev/inside"] {
-        let result = f.git.create_branch(&f.ctx, &repo, name, "main").await;
+        let result = f.git.create_branch(&f.ctx, &repo, name, "main", MARK).await;
         assert!(
             matches!(result, Err(GitError::Failed { .. })),
             "{name}: {result:?}"
@@ -349,7 +359,7 @@ async fn a_worktree_is_never_made_on_a_symbolic_branch() {
 
     let dev = branch(&f, "dev");
     f.git
-        .create_branch(&f.ctx, &repo, "own", "dev")
+        .create_branch(&f.ctx, &repo, "own", "dev", MARK)
         .await
         .unwrap();
     let path = folder.join("own");
@@ -360,7 +370,7 @@ async fn a_worktree_is_never_made_on_a_symbolic_branch() {
     assert_eq!(branch(&f, "dev"), dev);
     let own = branch(&f, "own");
     f.git
-        .remove_worktree(&f.ctx, &repo, &path, false)
+        .remove_worktree(&f.ctx, &repo, &path, owned(&f.git, &repo, &path), false)
         .await
         .unwrap();
     assert_eq!([branch(&f, "own"), branch(&f, "dev")], [own, dev]);
@@ -566,6 +576,10 @@ impl ProcessRecorder for Failing {
             }
             Ok(ProcessId(1))
         })
+    }
+    fn start(&self, _: ProcessId, _: bool, spawn: &mut dyn FnMut()) -> bool {
+        spawn();
+        true
     }
     fn confirm(&self, _: ProcessId, _: &ProcessIdentity) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -835,7 +849,10 @@ async fn a_long_symbolic_target_does_not_push_out_the_advice() {
     let target = format!("refs/heads/{}", vec!["\"".repeat(210); parts].join("/"));
     f.cmd(&["symbolic-ref", "refs/heads/mine", &target]);
     let dev = tip(&f, "dev");
-    let result = f.git.delete_branch(&f.ctx, &repo, "mine", &dev, None).await;
+    let result = f
+        .git
+        .delete_branch(&f.ctx, &repo, "mine", Some(&dev), false, MARK)
+        .await;
     let Err(GitError::Precondition(message)) = result else {
         panic!("{result:?}");
     };
@@ -850,12 +867,13 @@ async fn noisy_deletion(pattern: &str) -> GitError {
     let f = fixture();
     let repo = repo(&f).await;
     f.cmd(&["branch", "mine", "dev"]);
+    f.mark("mine");
     let noise = f.path().join("hooks/noise");
     let text = format!("{}\nfatal: the reason\n", "\"\\\t".repeat(7000));
     std::fs::write(&noise, text).unwrap();
     let fail = format!("cat '{}' >&2; exit 128", noise.display());
     before(&f, pattern, &fail)
-        .delete_branch(&f.ctx, &repo, "mine", &tip(&f, "dev"), None)
+        .delete_branch(&f.ctx, &repo, "mine", Some(&tip(&f, "dev")), false, MARK)
         .await
         .unwrap_err()
 }
@@ -898,8 +916,13 @@ async fn head_is_the_name_of_no_branch() {
     f.git.create_leaf(&repo, &path).unwrap();
     let was = stored(&f);
     for result in [
-        f.git.create_branch(&f.ctx, &repo, "HEAD", "dev").await,
-        f.git.delete_branch(&f.ctx, &repo, "HEAD", &dev, None).await,
+        f.git
+            .create_branch(&f.ctx, &repo, "HEAD", "dev", MARK)
+            .await,
+        f.git
+            .delete_branch(&f.ctx, &repo, "HEAD", Some(&dev), false, MARK)
+            .await
+            .map(|_| ()),
         f.git
             .add_worktree(&f.ctx, &repo, &path, "HEAD")
             .await
@@ -1023,10 +1046,15 @@ async fn a_checkout_through_a_symbolic_branch_goes_by_the_real_one() {
     let info = f.git.commit_info(&f.ctx, f.path()).await.unwrap();
     assert_eq!(info.branch.as_deref(), Some("dev"));
     let dev = tip(&f, "dev");
-    assert!(matches!(
-        f.git.delete_branch(&f.ctx, &repo, "dev", &dev, None).await,
-        Err(GitError::Precondition(_))
-    ));
+    f.mark("dev");
+    let deleted = f
+        .git
+        .delete_branch(&f.ctx, &repo, "dev", Some(&dev), false, MARK)
+        .await;
+    assert!(
+        matches!(&deleted, Err(GitError::Precondition(why)) if why.contains("checked out")),
+        "{deleted:?}"
+    );
     for (into, blocked) in [("mine", true), ("dev", false)] {
         let spec = f
             .git

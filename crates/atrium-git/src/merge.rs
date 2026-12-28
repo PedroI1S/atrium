@@ -1,8 +1,4 @@
-use crate::{
-    Git, GitCtx, GitError, MergeSpec,
-    commit::{cleaned, cleanup_ctx},
-    runner::args,
-};
+use crate::{Git, GitCtx, GitError, MergeSpec, commit::cleaned, runner::args};
 use atrium_protocol::{git::MergeMode, limits::MAX_BLOCKERS};
 use std::path::Path;
 impl Git {
@@ -109,9 +105,9 @@ impl Git {
         };
         let (ending, result) = self
             .run_write(ctx, main, &argv, true, Default::default())
-            .await;
-        let cleanup = cleanup_ctx(ctx);
-        let path = self
+            .await?;
+        let (git, cleanup) = self.cleaning(ctx);
+        let path = git
             .path_to_head(&cleanup, main, Some(&spec.into_commit))
             .await
             .unwrap_or_default();
@@ -120,9 +116,9 @@ impl Git {
             MergeMode::NoFf => commit[1..] == [&*spec.into_commit, &*spec.branch_commit],
         });
         if let Some(position) = merge {
-            let on_target = self.branch(&cleanup, main).await.ok().flatten().as_deref()
+            let on_target = git.branch(&cleanup, main).await.ok().flatten().as_deref()
                 == Some(&spec.into)
-                && self.operation(&cleanup, main).await.ok() == Some(None);
+                && git.operation(&cleanup, main).await.ok() == Some(None);
             // A hook may commit on top of a merge that ended well.
             if crate::outcome::proven(ending, on_target, on_target && position == 0) {
                 return Ok(path[position][0].clone());
@@ -131,7 +127,7 @@ impl Git {
         let error = result
             .err()
             .unwrap_or_else(|| GitError::Unknown("merge did not complete".into()));
-        let mut conflicts = self
+        let mut conflicts = git
             .conflicts(&cleanup, main)
             .await
             .unwrap_or_default()
@@ -145,10 +141,10 @@ impl Git {
             // fields and must never be cut with an ellipsis (S14).
             .map(|p| String::from_utf8_lossy(&p).into_owned())
             .collect::<Vec<_>>();
-        let abort = if self.operation(&cleanup, main).await.ok().flatten()
+        let abort = if git.operation(&cleanup, main).await.ok().flatten()
             == Some(atrium_protocol::git::GitOperation::Merge)
         {
-            self.run(
+            git.run(
                 &cleanup,
                 main,
                 &args(&["merge", "--abort"]),
@@ -162,12 +158,12 @@ impl Git {
             true
         };
         let clean = abort
-            && self
+            && git
                 .head(&cleanup, main)
                 .await
                 .is_ok_and(|h| h.as_deref() == Some(&spec.into_commit))
-            && self.clean_status(&cleanup, main).await.unwrap_or(false)
-            && self.operation(&cleanup, main).await.ok() == Some(None);
+            && git.clean_status(&cleanup, main).await.unwrap_or(false)
+            && git.operation(&cleanup, main).await.ok() == Some(None);
         if !paths.is_empty() {
             return Err(GitError::Conflict {
                 paths,

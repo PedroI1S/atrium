@@ -690,9 +690,18 @@ impl Inner {
                     if let Some(id) = record
                         && permit.pauses == Some(s.pauses)
                     {
-                        let spawned_at = tokio::time::Instant::now();
-                        let spawned = self.spawn(command.take().unwrap());
-                        break Some((id, spawned_at, spawned));
+                        // What counts is what the closure did, whatever the
+                        // answer says: a process that runs is never lost. A
+                        // refusal is final (S13), so the check ends as if a
+                        // stop had cancelled it.
+                        let mut spawned = None;
+                        self.recorder.start(id, false, &mut || {
+                            if let Some(command) = command.take() {
+                                let at = tokio::time::Instant::now();
+                                spawned = Some((id, at, self.spawn(command).map(ChildGuard)));
+                            }
+                        });
+                        break spawned;
                     }
                     (s.pauses, s.generation)
                 };
@@ -740,7 +749,7 @@ impl Inner {
             };
             started = !matches!(&spawned, Err(failure) if failure.cleanup == Cleanup::Verified);
             let mut guard = match spawned {
-                Ok(c) => ChildGuard(c),
+                Ok(guard) => guard,
                 Err(failure) => return Ok(self.record_failed_spawn(id, failure).await),
             };
             let child = &mut guard.0;
@@ -1477,6 +1486,10 @@ mod tests {
                 }
             })
         }
+        fn start(&self, _: supervise::ProcessId, _: bool, spawn: &mut dyn FnMut()) -> bool {
+            spawn();
+            true
+        }
         fn confirm(
             &self,
             _: supervise::ProcessId,
@@ -1775,6 +1788,10 @@ mod tests {
     impl ProcessRecorder for Recorder {
         fn intent(&self, _: &ProcessOwner) -> BoxFuture<'_, Result<supervise::ProcessId, String>> {
             Box::pin(async { Ok(supervise::ProcessId(1)) })
+        }
+        fn start(&self, _: supervise::ProcessId, _: bool, spawn: &mut dyn FnMut()) -> bool {
+            spawn();
+            true
         }
         fn confirm(
             &self,

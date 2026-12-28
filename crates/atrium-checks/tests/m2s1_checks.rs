@@ -693,6 +693,8 @@ struct Recorder {
     fail_confirm: Mutex<bool>,
     by_id: Mutex<std::collections::HashMap<i64, ProcessIdentity>>,
     fail_intent: Mutex<bool>,
+    /// `start` answers no: before the spawn, or although it spawned (`true`).
+    refuse_start: Mutex<Option<bool>>,
     long_errors: Mutex<bool>,
     confirm_delay: Mutex<bool>,
     blocked_intent: Mutex<Option<CheckRunId>>,
@@ -750,6 +752,14 @@ impl ProcessRecorder for Recorder {
                 Ok(ProcessId(events.len() as i64))
             }
         })
+    }
+    fn start(&self, _: ProcessId, cleanup: bool, spawn: &mut dyn FnMut()) -> bool {
+        assert!(!cleanup, "a check undoes nothing");
+        let refused = *self.refuse_start.lock().unwrap();
+        if refused != Some(false) {
+            spawn();
+        }
+        refused.is_none()
     }
     fn confirm(
         &self,
@@ -1780,6 +1790,38 @@ async fn closing_fingerprint_needs_a_started_check() {
             .await
             .expect("shutdown must finish");
     }
+}
+
+/// S13: a stopping daemon answers no. Then no command runs, no row stays, and
+/// the run ends as a stop would have ended it.
+#[tokio::test]
+async fn a_check_that_the_recorder_refuses_never_runs() {
+    let h = Harness::new();
+    *h.recorder.refuse_start.lock().unwrap() = Some(false);
+    let mut req = h.req(1, "touch ran");
+    req.config.checks.push(CheckDef {
+        name: "second".into(),
+        command: "touch ran".into(),
+        timeout_s: 60,
+    });
+    h.runner.enqueue(req).unwrap();
+    let row = h.done(1).await;
+    let outcome = RunOutcome::Cancelled;
+    assert_eq!(row.state, CheckRunState::Finished { outcome });
+    assert_eq!(row.results[0].status, CheckStatus::Cancelled);
+    assert_eq!(*h.recorder.events.lock().unwrap(), ["intent", "clear"]);
+    assert!(!h.temp.0.join("ran").exists());
+
+    // The next one isn't held up. And a no doesn't hide a command that runs.
+    *h.recorder.refuse_start.lock().unwrap() = Some(true);
+    h.runner.enqueue(h.req(2, "touch ran")).unwrap();
+    passed(&h.done(2).await);
+    assert!(h.temp.0.join("ran").exists());
+    let events = h.recorder.events.lock().unwrap().clone();
+    assert_eq!(events[2..], ["intent", "confirm", "clear"]);
+    tokio::time::timeout(EVENT_WAIT, h.runner.shutdown(Duration::ZERO))
+        .await
+        .expect("shutdown must finish");
 }
 
 /// The folder that the recorder looked at isn't the one the runner holds.
