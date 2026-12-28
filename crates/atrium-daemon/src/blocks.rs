@@ -17,6 +17,8 @@ use tokio::sync::watch;
 use crate::workspaces::{Edit, WriteScope, cut, new_id, unknown, validate_id};
 use crate::{Failure, Inner, Phase, StartError, failure, now_ms};
 
+mod follow;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Action<'a> {
     Probe(&'a Path),
@@ -147,6 +149,8 @@ pub(crate) struct Recorder {
     op: Option<GitOpId>,
     /// Its processes that aren't accounted for yet.
     running: watch::Sender<Activity>,
+    /// Those whose rows are kept up to date.
+    followed: follow::Rows,
 }
 
 #[derive(Default)]
@@ -171,6 +175,7 @@ impl Recorder {
             write,
             op: None,
             running: Default::default(),
+            followed: Default::default(),
         })
     }
     pub(crate) fn for_op(inner: &Arc<Inner>, op: &GitOpId) -> Arc<Self> {
@@ -179,6 +184,7 @@ impl Recorder {
             write: None,
             op: Some(op.clone()),
             running: Default::default(),
+            followed: Default::default(),
         })
     }
     /// Seal this probe's recorder before releasing registration. Git may
@@ -309,6 +315,7 @@ impl ProcessRecorder for Recorder {
                 .await
                 .map_err(|e| e.to_string())?;
             self.running.send_modify(|all| all.rows.push(id));
+            self.followed.add(id, &owner);
             drop(recording);
             // The phase can change even while the edit lock excludes
             // new blocks. No spawn is possible until we return the id, and
@@ -330,15 +337,18 @@ impl ProcessRecorder for Recorder {
     ) -> BoxFuture<'_, Result<(), String>> {
         let identity = identity.clone();
         Box::pin(async move {
-            self.inner()?
-                .ws
-                .store
+            let inner = self.inner()?;
+            let (store, stop) = (&inner.ws.store, inner.ws.cleanup_token());
+            store
                 .process_confirm(id, &identity)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            self.followed.start(store, stop, id, identity);
+            Ok(())
         })
     }
     fn clear(&self, id: ProcessId) -> BoxFuture<'_, ()> {
+        self.followed.remove(id);
         Box::pin(async move {
             if let Ok(inner) = self.inner() {
                 let clear = inner.ws.store.process_clear(id);
@@ -353,6 +363,7 @@ impl ProcessRecorder for Recorder {
         })
     }
     fn unverified(&self, id: ProcessId, message: &str) -> BoxFuture<'_, ()> {
+        self.followed.remove(id);
         let message = cut(message, MAX_TEXT_BYTES);
         Box::pin(async move {
             let Ok(inner) = self.inner() else {

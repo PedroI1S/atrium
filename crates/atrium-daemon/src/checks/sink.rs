@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use atrium_checks::{RunSink, StartDecision};
-use atrium_core::{StorageStatus, WorkspaceStore};
+use atrium_core::StorageStatus;
 use atrium_host::BoxFuture;
 use atrium_host::supervise::{
-    self, CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder,
+    CancelToken, ProcessId, ProcessIdentity, ProcessOwner, ProcessRecorder,
 };
 use atrium_protocol::checks::*;
 use atrium_protocol::limits::{COMMAND_DEADLINE, MAX_CHECK_ERROR_BYTES};
@@ -398,121 +398,19 @@ impl Drop for Reading {
     }
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn following_a_process_ends_with_its_row_or_the_daemon() {
-    use super::tests::{Bench, isolated, stop};
-    if !isolated("checks::sink::following_a_process_ends_with_its_row_or_the_daemon").await {
-        return;
-    }
-    let bench = Bench::new("[checks]\na = 'true'").await;
-    let mut known = supervise::identify(std::process::id()).unwrap().unwrap();
-    known.executable.clear();
-    for stopping in [false, true] {
-        let held = bench.gates.before("confirm_git");
-        let (row, done) = watch::channel(());
-        let token = CancelToken::default();
-        let mut following = std::pin::pin!(follow(
-            bench.inner().ws.store.clone(),
-            done,
-            token.clone(),
-            ProcessId(-1),
-            known.clone()
-        ));
-        // The program changed and the store hasn't answered.
-        tokio::select! {
-            () = held.reached() => {}
-            () = &mut following => panic!("lost the process"),
-        }
-        if stopping {
-            token.cancel();
-        } else {
-            drop(row);
-        }
-        std::future::poll_fn(|cx| {
-            assert!(following.as_mut().poll(cx).is_ready(), "still following");
-            std::task::Poll::Ready(())
-        })
-        .await;
-    }
-    stop(bench.daemon).await;
-}
-
 /// The processes that have a row, and their runs.
 #[derive(Default)]
-struct Rows(Mutex<HashMap<ProcessId, Row>>);
-
-struct Row {
-    run: CheckRunId,
-    /// Removing the row closes this channel, including during a store wait.
-    alive: watch::Sender<()>,
-}
+struct Rows(Mutex<HashMap<ProcessId, CheckRunId>>);
 
 impl Rows {
-    fn lock(&self) -> MutexGuard<'_, HashMap<ProcessId, Row>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ProcessId, CheckRunId>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Keeps a check's row naming the program that its process runs. A shell
-/// replaces itself with the last command it is given (`cargo test`), and
-/// macOS's `/bin/sh` with another shell; the process stays the same one. If
-/// the daemon dies, the next start kills only what the row still describes,
-/// so with the first program in it the check would go on for ever.
-///
-/// Nothing reports an `exec`, so this looks: often at first, when the shell
-/// does it, then once a second. A daemon that dies in between leaves a row
-/// that names the program before, and the next start blocks what the check
-/// could touch, as for any process it can't be sure of.
-///
-/// A row that the runner clears meanwhile stays gone: its number is never
-/// given to another one, and an update of it changes nothing.
-async fn follow(
-    store: Arc<dyn WorkspaceStore>,
-    mut done: watch::Receiver<()>,
-    stop: CancelToken,
-    id: ProcessId,
-    mut known: ProcessIdentity,
-) {
-    let tracking = async {
-        let mut pause = Duration::from_millis(5);
-        loop {
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(Duration::from_secs(1));
-            let pid = known.pid;
-            #[cfg(test)]
-            let caller = std::thread::current().id();
-            let identify = move || {
-                #[cfg(test)]
-                assert_ne!(caller, std::thread::current().id());
-                supervise::identify(pid)
-            };
-            let now = match tokio::task::spawn_blocking(identify).await {
-                Ok(Ok(Some(now))) => now,
-                Ok(Ok(None)) | Err(_) => return,
-                // It can't be read in the middle of an `exec`.
-                Ok(Err(_)) => continue,
-            };
-            // The pid is another process's once the runner has reaped this one.
-            if (now.pgid, now.start_time) != (known.pgid, known.start_time) {
-                return;
-            }
-            if now != known && store.process_confirm(id, &now).await.is_ok() {
-                known = now;
-            }
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = done.changed() => {}
-        () = stop.cancelled() => {}
-        () = tracking => {}
-    }
-}
-
 /// `blocks::Recorder`, plus what only a check run has: its worktree and its
-/// slot are looked at once more before each process, a stop doesn't wait for
-/// the store, and the row follows the process ([`follow`]).
+/// slot are looked at once more before each process, and a stop doesn't wait
+/// for the store.
 pub(super) struct Recorder {
     inner: Weak<Inner>,
     blocks: Arc<blocks::Recorder>,
@@ -603,13 +501,7 @@ impl ProcessRecorder for Recorder {
                     _ => message,
                 });
             }
-            self.rows.lock().insert(
-                id,
-                Row {
-                    run: run.clone(),
-                    alive: watch::channel(()).0,
-                },
-            );
+            self.rows.lock().insert(id, run.clone());
             Ok(id)
         })
     }
@@ -627,26 +519,10 @@ impl ProcessRecorder for Recorder {
         identity: &ProcessIdentity,
     ) -> BoxFuture<'_, Result<(), String>> {
         let confirmed = self.blocks.confirm(id, identity);
-        let identity = identity.clone();
         Box::pin(async move {
-            let row = self
-                .rows
-                .lock()
-                .get(&id)
-                .map(|row| (row.run.clone(), row.alive.subscribe()));
-            let Some((inner, (run, done))) = self.inner.upgrade().zip(row) else {
+            let run = self.rows.lock().get(&id).cloned();
+            let Some((inner, run)) = self.inner.upgrade().zip(run) else {
                 return confirmed.await;
-            };
-            let confirmed = async {
-                confirmed.await?;
-                tokio::spawn(follow(
-                    inner.ws.store.clone(),
-                    done,
-                    inner.ws.stop_token().clone(),
-                    id,
-                    identity,
-                ));
-                Ok(())
             };
             tokio::select! {
                 confirmed = confirmed => confirmed,
