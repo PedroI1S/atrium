@@ -2036,8 +2036,11 @@ fn fix3_finding2_unbounded_wrappers_and_interpreters() {
     let many_12: Vec<String> = (1..=12).map(|i| format!("-A{i} v{i}")).collect();
     let opts_12 = format!("-A0 {}", many_12.join(" "));
     let mut rows = vec![
-        row("F2", format!("env {opts_12} -S 'cat .ssh/id_rsa'"), ask_all),
-        row("F2", format!("env {opts_12} -S 'cat .npmrc'"), ask_all),
+        // Since issue 109 the text is read as the words `env` splits it into,
+        // so a credential file in it is a hit within the bounded readings:
+        // a hard deny, as in the same line without `-S`.
+        row("F2", format!("env {opts_12} -S 'cat .ssh/id_rsa'"), H_CR),
+        row("F2", format!("env {opts_12} -S 'cat .npmrc'"), H_CR),
         row("F2", format!("env {opts_12} -S 'cat .pypirc'"), ask_all),
         row(
             "F2",
