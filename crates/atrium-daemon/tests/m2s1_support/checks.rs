@@ -28,7 +28,8 @@ pub async fn isolated(test: &str) -> bool {
         .env(CHILD, "1")
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(Duration::from_secs(120), output)
+    // Its own waits end first, and say what for.
+    let output = tokio::time::timeout(crate::common::SOON * 6, output)
         .await
         .expect("the isolated test ends")
         .unwrap();

@@ -2,7 +2,7 @@
 //! daemon, store and recorder even before B has a command that writes git.
 use super::*;
 use crate::Daemon;
-use crate::checks::tests::{Bench, isolated};
+use crate::checks::tests::{Bench, SOON, STOPS, isolated};
 use atrium_git::GitError;
 use atrium_host::lifecycle::Paths;
 use atrium_host::supervise::{ProcessOwner, ProcessRecorder};
@@ -49,13 +49,7 @@ async fn git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .kill_on_drop(true)
         .status();
-    assert!(
-        timeout(COMMAND_DEADLINE, run)
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
+    assert!(timeout(SOON, run).await.unwrap().unwrap().success());
 }
 
 /// A repository with one commit, registered. Its root and main worktree.
@@ -192,7 +186,7 @@ async fn workspace_rule_uses_the_real_workspace_store_and_holds_edit_through_wri
         assert_eq!(pending.await.unwrap_err().0, ErrorCode::Invalid);
     }
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 #[tokio::test]
@@ -297,7 +291,7 @@ async fn root_write_rechecks_blocks_and_excludes_only_its_root() {
     drop(second);
     assert!(RootWrite::acquire(inner, b, None, until).await.is_ok());
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 #[test]
@@ -355,7 +349,7 @@ async fn an_expired_command_waits_for_nothing() {
     assert_eq!(at_once(dispatch(inner, remove, now)).await, Err(deadline()));
     drop((edit, registration, root_lock));
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// The wait for Edit comes after the one for the root, and is within the
@@ -377,7 +371,7 @@ async fn a_root_is_let_go_at_the_deadline_while_edit_is_held() {
     assert!(inner.ws.root_lock(&root).try_lock().is_ok());
     drop(edit);
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// Each wait of a command ends when the daemon stops, with its answer. What
@@ -463,7 +457,7 @@ async fn a_stop_ends_every_wait_of_a_command() {
     outcome.await.unwrap().unwrap();
     drop((registration, root_lock, release));
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// S14: one deadline for the whole registration. Its last step doesn't get a
@@ -597,7 +591,7 @@ async fn stalled_probe_releases_registration() {
         assert!(release.send(()).is_ok(), "the look still hangs");
     }
     drop(inner);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// A process refused because the daemon is stopping says so, even if there
@@ -628,7 +622,7 @@ async fn a_probe_that_a_stop_refused_says_so() {
     assert_ne!(inner.phase(), Phase::Running);
     assert_eq!(refused(), ErrorCode::Busy);
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// The time is up while an operation still cleans up: the stop ends, and no
@@ -650,7 +644,7 @@ async fn a_stop_is_bounded_and_closes_at_its_end() {
     assert!(inner.ws.is_closed());
     drop(running);
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// S13: the time of the stop is over while a process is being recorded. The
@@ -737,7 +731,7 @@ async fn a_stop_ends_overdue_cleanups_and_waits_for_edit() {
     assert!(closed.try_recv().is_ok());
     drop(running);
     daemon.stop(true);
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// S14: a read is ended by the stop, not by its own deadline.
@@ -777,7 +771,7 @@ async fn a_stop_cancels_a_short_read() {
         .unwrap();
     daemon.stop(true);
     assert_eq!(diff.await.unwrap(), Err(blocks::stopping()));
-    timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+    timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// A detached look continues to occupy its place until the OS thread exits.

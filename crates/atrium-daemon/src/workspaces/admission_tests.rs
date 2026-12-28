@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 
 use super::*;
+use crate::checks::tests::STOPS;
 use crate::{Daemon, git_ops};
 use atrium_core::*;
 use atrium_host::BoxFuture;
@@ -291,7 +292,7 @@ async fn the_phase_decides_which_processes_start() {
     .await
     .unwrap();
     starts([false; 6]).await;
-    timeout(COMMAND_DEADLINE, s.daemon.stopped()).await.unwrap();
+    timeout(STOPS, s.daemon.stopped()).await.unwrap();
 }
 
 /// A stop between the first check and the stored intent: nothing starts, and
@@ -325,5 +326,5 @@ async fn an_intent_that_a_stop_overtook_is_rolled_back() {
     assert_eq!(s.rows.processes().await.unwrap().len(), 1);
     assert_eq!(inner.phase(), Phase::Stopping);
     drop(_running);
-    timeout(COMMAND_DEADLINE, s.daemon.stopped()).await.unwrap();
+    timeout(STOPS, s.daemon.stopped()).await.unwrap();
 }

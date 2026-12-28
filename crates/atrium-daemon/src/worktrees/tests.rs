@@ -2,7 +2,9 @@
 use super::*;
 use crate::blocks::Recorder;
 use crate::checks::tests::gates::Gates;
-use crate::checks::tests::{Bench, connect, git, isolated, native, receive, send, stop, until};
+use crate::checks::tests::{
+    Bench, SOON, STOPS, connect, git, isolated, native, receive, send, stop, until,
+};
 use crate::workspaces::tests::{registered, start, with_git};
 use atrium_host::supervise::ProcessRecorder;
 use atrium_protocol::wire::{ClientMessage, CommandResult};
@@ -440,9 +442,7 @@ async fn an_overdue_cleanup_is_ended() {
 
     drop(inner);
     daemon.stop(true);
-    tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
-        .await
-        .unwrap();
+    tokio::time::timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// Run in a private home with a Git wrapper. Only the final HEAD read and
@@ -459,7 +459,7 @@ PATH=${PATH#*:}
 if test -f "$HOME/armed"; then
     case " $* " in
         *" worktree add "*) exit 1 ;;
-        *" update-ref -d "*|*" HEAD^{commit} "*)
+        *" update-ref "*" -d "*|*" HEAD^{commit} "*)
             mkfifo "$HOME/held" || exit 2
             read -r release < "$HOME/held" ;;
     esac
@@ -481,7 +481,7 @@ exec git "$@"
         .env("ATRIUM_TEST_ISOLATED", "1")
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(12 * COMMAND_DEADLINE, child)
+    let output = tokio::time::timeout(SOON * 6, child)
         .await
         .unwrap()
         .unwrap();
@@ -867,7 +867,5 @@ async fn a_cancelled_creation_makes_nothing_and_a_late_registration_isnt_ours() 
 
     drop((guard, inner));
     daemon.stop(true);
-    tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
-        .await
-        .unwrap();
+    tokio::time::timeout(STOPS, daemon.stopped()).await.unwrap();
 }

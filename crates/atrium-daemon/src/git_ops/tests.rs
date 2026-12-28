@@ -3,7 +3,7 @@ use atrium_host::supervise::ProcessRecorder;
 
 use super::*;
 use crate::blocks::Recorder;
-use crate::checks::tests::{Bench, git, isolated, stop};
+use crate::checks::tests::{Bench, STOPS, git, isolated, stop};
 use crate::workspaces::tests::{at_once, registered, start, with_git};
 
 /// S14: after `DeadlineExceeded` nothing starts, though the store was only
@@ -253,9 +253,7 @@ async fn an_expired_command_doesnt_wait_for_edit() {
     assert_eq!(pushed, late);
     drop(edit);
     daemon.stop(true);
-    tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
-        .await
-        .unwrap();
+    tokio::time::timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// A stop ends the wait for a root by two tokens. Whichever is seen first,
@@ -306,9 +304,7 @@ async fn a_stop_interrupts_an_operation_that_waits_for_its_root() {
     drop(ops);
     drop(inner);
     daemon.stop(true);
-    tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
-        .await
-        .unwrap();
+    tokio::time::timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 /// A worktree's removal can begin while the task that created it still ends.
@@ -333,9 +329,7 @@ async fn two_operations_with_one_id_are_both_waited_for() {
     assert!(second.cancel.is_cancelled(), "with the phase");
     assert!(inner.ws.stop_token().is_cancelled());
     drop(second);
-    tokio::time::timeout(COMMAND_DEADLINE, daemon.stopped())
-        .await
-        .unwrap();
+    tokio::time::timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 #[test]
