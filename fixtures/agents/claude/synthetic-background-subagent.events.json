@@ -1,0 +1,413 @@
+[
+  {
+    "type": "session_started",
+    "provider": "claude",
+    "native_session_id": "s1",
+    "model": "claude-synthetic",
+    "tools": [
+      "Agent",
+      "Bash"
+    ],
+    "enforcement": {
+      "level": "partial",
+      "reasons": [
+        {
+          "code": "untested_version",
+          "message": "CLI version unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Read calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Edit calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Delete calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Move calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Search calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Execute calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Fetch calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Mcp calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "Subagent calls: Unknown"
+        },
+        {
+          "code": "coverage_unknown",
+          "message": "ProviderSpecific calls: Unknown"
+        }
+      ],
+      "provider": "claude",
+      "cli_version": null,
+      "version_tested": false,
+      "coverage": [],
+      "config_sources": []
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 1
+  },
+  {
+    "type": "message_completed",
+    "message_id": "user:1",
+    "kind": "user",
+    "body": {
+      "type": "inline",
+      "text": "Start two background subagents."
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "toolu_a1",
+    "name": "Agent",
+    "kind": "other",
+    "title": "probe agent-1",
+    "input": {
+      "description": "probe agent-1",
+      "prompt": "p",
+      "run_in_background": true
+    }
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_started",
+    "raw": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "agent-1",
+      "tool_use_id": "toolu_a1",
+      "task_type": "local_agent",
+      "subagent_type": "general-purpose",
+      "description": "probe agent-1",
+      "prompt": "p",
+      "is_backgrounded": true,
+      "spawn_depth": 1,
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "toolu_a1",
+    "status": "succeeded",
+    "output": "Async agent launched successfully.",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "toolu_a2",
+    "name": "Agent",
+    "kind": "other",
+    "title": "probe agent-2",
+    "input": {
+      "description": "probe agent-2",
+      "prompt": "p",
+      "run_in_background": true
+    }
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_started",
+    "raw": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "agent-2",
+      "tool_use_id": "toolu_a2",
+      "task_type": "local_agent",
+      "subagent_type": "general-purpose",
+      "description": "probe agent-2",
+      "prompt": "p",
+      "is_backgrounded": true,
+      "spawn_depth": 1,
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "toolu_a2",
+    "status": "succeeded",
+    "output": "Async agent launched successfully.",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_2:0",
+    "kind": "assistant",
+    "body": {
+      "type": "inline",
+      "text": "Both run."
+    }
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 1,
+      "output_tokens": 1,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": 0.0
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 1,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 1,
+      "output_tokens": 1,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": 0.0
+    }
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "toolu_b1",
+    "name": "Bash",
+    "kind": "execute",
+    "title": "touch a",
+    "input": {
+      "command": "touch a"
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-1",
+    "call_id": "toolu_b1",
+    "name": "Bash",
+    "kind": "execute",
+    "title": "touch a",
+    "input": {
+      "command": "touch a"
+    },
+    "reason": null,
+    "rememberable": true
+  },
+  {
+    "type": "tool_call_started",
+    "call_id": "toolu_b2",
+    "name": "Bash",
+    "kind": "execute",
+    "title": "touch b",
+    "input": {
+      "command": "touch b"
+    }
+  },
+  {
+    "type": "approval_requested",
+    "request_id": "req-2",
+    "call_id": "toolu_b2",
+    "name": "Bash",
+    "kind": "execute",
+    "title": "touch b",
+    "input": {
+      "command": "touch b"
+    },
+    "reason": null,
+    "rememberable": true
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_notification",
+    "raw": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "shell-1",
+      "tool_use_id": "toolu_shell",
+      "status": "completed",
+      "summary": "sleep 20",
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 2
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_3:0",
+    "kind": "assistant",
+    "body": {
+      "type": "inline",
+      "text": "The command finished."
+    }
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 1,
+      "output_tokens": 1,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": 0.0
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 2,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 1,
+      "output_tokens": 1,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": 0.0
+    }
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-1",
+    "outcome": "approved"
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "toolu_b1",
+    "status": "succeeded",
+    "output": "",
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_4:0",
+    "kind": "assistant",
+    "body": {
+      "type": "inline",
+      "text": "Done."
+    }
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_updated",
+    "raw": {
+      "type": "system",
+      "subtype": "task_updated",
+      "task_id": "agent-2",
+      "patch": {
+        "status": "stopped",
+        "end_time": 1
+      },
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "tool_call_finished",
+    "call_id": "toolu_b2",
+    "status": "cancelled",
+    "output": null,
+    "error": null,
+    "truncated_bytes": 0
+  },
+  {
+    "type": "request_resolved",
+    "request_id": "req-2",
+    "outcome": "cancelled"
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_notification",
+    "raw": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "agent-2",
+      "tool_use_id": "toolu_a2",
+      "status": "stopped",
+      "summary": "probe agent-2",
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_updated",
+    "raw": {
+      "type": "system",
+      "subtype": "task_updated",
+      "task_id": "agent-1",
+      "patch": {
+        "status": "completed",
+        "end_time": 1
+      },
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "unmapped",
+    "record_type": "system/task_notification",
+    "raw": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "agent-1",
+      "tool_use_id": "toolu_a1",
+      "status": "completed",
+      "summary": "probe agent-1",
+      "session_id": "s1"
+    }
+  },
+  {
+    "type": "turn_started",
+    "turn": 3
+  },
+  {
+    "type": "message_completed",
+    "message_id": "msg_5:0",
+    "kind": "assistant",
+    "body": {
+      "type": "inline",
+      "text": "The first finished."
+    }
+  },
+  {
+    "type": "usage",
+    "usage": {
+      "input_tokens": 1,
+      "output_tokens": 1,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": 0.0
+    }
+  },
+  {
+    "type": "turn_completed",
+    "turn": 3,
+    "outcome": "completed",
+    "usage": {
+      "input_tokens": 1,
+      "output_tokens": 1,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "reasoning_tokens": null,
+      "cost_usd": 0.0
+    }
+  },
+  {
+    "type": "session_ended",
+    "exit_code": 0,
+    "reason": "shutdown"
+  }
+]
