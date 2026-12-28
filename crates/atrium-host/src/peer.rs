@@ -65,7 +65,7 @@ pub enum PeerError {
     Unsupported,
     /// Only from `VerifiedDaemon::after_reply` on macOS: the system names no
     /// peer any more (`ENOTCONN`). A failed check like the others; the window
-    /// adds a sentence (contract S16, T3).
+    /// adds a sentence (contract S16).
     #[error("the peer closed the connection before it could be checked again")]
     Closed,
 }
