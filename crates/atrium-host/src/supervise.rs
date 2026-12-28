@@ -2106,14 +2106,26 @@ pub enum ProcessOwner {
     },
 }
 
-/// Records every git, check and terminal process (S13): `intent` →
-/// [`spawn_group`] (or `Pty::spawn`) → `confirm` → completion only through
-/// [`terminate`] (or `Pty::close`) → `clear`. Implemented by the daemon over
-/// the store.
+/// Records every git, check and terminal process (S13): `intent` → `start`,
+/// with [`spawn_recorded`] (or `Pty::spawn`) inside it → `confirm` →
+/// completion only through [`terminate`] (or `Pty::close`) → `clear`.
+/// Implemented by the daemon over the store.
 pub trait ProcessRecorder: Send + Sync {
     /// Durable before return. Called BEFORE spawn: a crash after it and
     /// before `confirm` leaves a row with no identity (S13).
     fn intent(&self, owner: &ProcessOwner) -> crate::BoxFuture<'_, Result<ProcessId, String>>;
+    /// The last decision, right before the process starts (#68). `cleanup` is
+    /// true only for a process that undoes or verifies a write which this call
+    /// has already begun; everything else passes false. Either runs `spawn`
+    /// exactly once, on this thread, and answers true, or never runs it and
+    /// answers false: then nothing was started, and the caller clears the row.
+    /// What the implementation closes is closed for good when its closing
+    /// returns: no `spawn` is running then, and none runs later.
+    ///
+    /// Synchronous and short: it looks at no disk, and its own lock is a leaf,
+    /// never held while calling into a runner. Several may run at once, and
+    /// one waits only for a closing. `spawn` only starts the process.
+    fn start(&self, id: ProcessId, cleanup: bool, spawn: &mut dyn FnMut()) -> bool;
     fn confirm(
         &self,
         id: ProcessId,
