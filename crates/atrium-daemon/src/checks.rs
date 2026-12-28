@@ -18,7 +18,7 @@
 //! ([`settle`]), and no other run starts meanwhile; if the daemon goes first,
 //! [`recover`] ends it at the next start.
 
-mod files;
+pub(crate) mod files;
 mod logs;
 mod sink;
 mod slot;
@@ -33,7 +33,6 @@ use std::time::Duration;
 
 use atrium_checks::{AtriumToml, RunRequest, Runner, RunnerConfig};
 use atrium_core::{RunRecord, StorageStatus, StoreResult, WorkspaceRecord};
-use atrium_host::supervise::CancelToken;
 use atrium_protocol::checks::*;
 use atrium_protocol::limits::*;
 use atrium_protocol::thread::{Cleanup, Location, ThreadId, ThreadSummary};
@@ -71,11 +70,12 @@ struct Open {
     folder: Folder,
     /// The runner calls may_start and both fingerprints in one task. The
     /// fingerprint callback has no run id, and several slots can use a tree.
+    /// A run that a pause sends back to the queue starts again in another one.
     task: Option<tokio::task::Id>,
     /// The user cancelled it.
     cancelled: bool,
-    /// Ends the wait for the store while a process is being recorded.
-    cancel: CancelToken,
+    /// The automatic run that replaced it before it started.
+    superseded_by: Option<CheckRunId>,
     /// A stop or a cancel ended its check before that was recorded.
     cut: bool,
 }
@@ -103,6 +103,9 @@ pub(crate) struct State {
     retry: AtomicBool,
     settling: tokio::sync::Mutex<()>,
     work: Arc<Notify>,
+    /// Fingerprints whose git isn't accounted for yet. The runner may have let
+    /// go of them.
+    reading: watch::Sender<usize>,
 }
 
 impl State {
@@ -304,7 +307,7 @@ async fn enqueue(
             folder,
             task: None,
             cancelled: false,
-            cancel: CancelToken::default(),
+            superseded_by: None,
             cut: false,
         },
     );
@@ -334,8 +337,28 @@ async fn enqueue(
         abandon(edit, run).await;
         return Err(refused);
     }
+    if after_turn {
+        supersede(state, &run);
+    }
     publish(inner, &run);
     Ok(run)
+}
+
+/// The runner has just replaced the automatic runs of this worktree that wait
+/// or take their first fingerprint. It leaves one alone whose start it is
+/// reporting already. That report waits for the `Edit` that the caller holds,
+/// so that run hasn't started either: this mark ends it there.
+fn supersede(state: &State, by: &CheckRunSummary) {
+    for open in state.book().open.values_mut() {
+        let old = &open.run;
+        if old.worktree_id == by.worktree_id
+            && old.seq < by.seq
+            && old.state == CheckRunState::Queued
+            && matches!(old.trigger, CheckTrigger::AfterTurn { .. })
+        {
+            open.superseded_by.get_or_insert_with(|| by.run_id.clone());
+        }
+    }
 }
 
 /// Ends a stored run that the runner never got. Its row stays, as that of any
@@ -371,19 +394,15 @@ fn room(inner: &Inner, workspace: &WorkspaceId) -> bool {
 fn cancel_run(state: &State, id: &CheckRunId) -> bool {
     let mark = |cancelled| {
         let mut book = state.book();
-        book.open.get_mut(id).map(|open| {
-            let before = std::mem::replace(&mut open.cancelled, cancelled);
-            (before, open.cancel.clone())
-        })
+        let open = book.open.get_mut(id)?;
+        Some(std::mem::replace(&mut open.cancelled, cancelled))
     };
     // Marked first: the end can be stored before `cancel` returns.
-    let Some((before, token)) = mark(true) else {
+    let Some(before) = mark(true) else {
         return false;
     };
     let cancelled = state.runner().is_some_and(|runner| runner.cancel(id));
-    if cancelled {
-        token.cancel();
-    } else {
+    if !cancelled {
         mark(before);
     }
     cancelled
@@ -772,13 +791,15 @@ pub(crate) fn wake(inner: &Inner) {
     }
 }
 
-/// Ends every run. `workspaces::stop_all` bounds it. The fingerprints and the
-/// waits of the sink have ended already, with `stop_token`.
+/// Ends every run. `workspaces::stop_all` bounds it. The waits of the sink have
+/// ended already, with `stop_token`. The runner doesn't wait for the git of a
+/// fingerprint that it dropped, so this does: git's row would stay otherwise.
 pub(crate) async fn stop_all(inner: &Arc<Inner>) {
     let state = &inner.ws.checks;
     if let Some(runner) = state.runner() {
         runner.shutdown(CHECK_KILL_GRACE).await;
     }
+    let _ = state.reading.subscribe().wait_for(|all| *all == 0).await;
     settle(inner).await;
 }
 

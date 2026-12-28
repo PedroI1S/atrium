@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use atrium_checks::{RunSink, StartDecision};
 use atrium_host::lifecycle::Paths;
-use atrium_host::supervise::{ProcessOwner, ProcessRecorder};
+use atrium_host::supervise::{CancelToken, ProcessOwner, ProcessRecorder};
 use atrium_protocol::limits::{MAX_STREAM_QUEUE_BYTES, STREAM_FRAME_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -22,10 +22,16 @@ use crate::conn::Conn;
 use crate::{Daemon, Options};
 
 pub(crate) mod gates;
+mod starts;
 use gates::{Gates, Started};
 
-/// How long something may take that should happen at once.
-pub(crate) const SOON: Duration = Duration::from_secs(20);
+/// How long a test waits for something that should happen at once, on a machine
+/// that may be busy. As in `tests/common`.
+pub(crate) const SOON: Duration = Duration::from_secs(60);
+
+/// The same for a daemon that stops. One that waits for work that never ends
+/// takes a minute (`workspaces::stop_all`), so this has to stay well below.
+pub(crate) const STOPS: Duration = Duration::from_secs(30);
 
 #[track_caller]
 pub(crate) fn until(mut check: impl AsyncFnMut() -> bool) -> impl Future<Output = ()> {
@@ -295,7 +301,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) {
 
 pub(crate) async fn stop(daemon: Daemon) {
     daemon.stop(true);
-    tokio::time::timeout(SOON, daemon.stopped()).await.unwrap();
+    tokio::time::timeout(STOPS, daemon.stopped()).await.unwrap();
 }
 
 pub(crate) async fn send(stream: &mut UnixStream, message: Value) {
@@ -510,7 +516,7 @@ fn opened(inner: &Inner, run: &CheckRunSummary, folder: Folder) {
         folder,
         task: None,
         cancelled: false,
-        cancel: CancelToken::default(),
+        superseded_by: None,
         cut: false,
     };
     inner.ws.checks.book().open.insert(run.run_id.clone(), open);
@@ -547,28 +553,35 @@ async fn a_run_starts_only_while_everything_still_holds() {
 
     let sink = super::sink::Sink(Arc::downgrade(inner));
     let tree = &main.worktree_id;
-    let mut queued = run(&[CheckStatus::Pending]);
-    queued.state = CheckRunState::Queued;
-    let ask = async |tree: &WorktreeId, sha256: &str| {
-        let mut run = queued.clone();
-        run.worktree_id = tree.clone();
-        run.config_sha256 = sha256.into();
-        let folder = folder(inner, &main).await;
-        opened(inner, &run, folder);
-        sink.may_start(&run.run_id, tree, 0, sha256).await
-    };
-    assert_eq!(ask(tree, &sha256).await, StartDecision::Start);
-    let other = ask(tree, &"0".repeat(64)).await;
-    assert!(matches!(other, StartDecision::Reject { .. }), "{other:?}");
-    let gone = ask(&WorktreeId("wt_gone".into()), &sha256).await;
-    assert!(matches!(gone, StartDecision::Reject { .. }), "{gone:?}");
-    free.store(0, Ordering::Relaxed);
-    assert_eq!(ask(tree, &sha256).await, StartDecision::Hold);
-    free.store(u64::MAX, Ordering::Relaxed);
     let state = |state| inner.hub().ws.trees.get_mut(tree).unwrap().state = state;
+    // After a pause it is asked again for a run that has started, too.
+    for at in [
+        CheckRunState::Queued,
+        CheckRunState::Running { position: 0 },
+    ] {
+        let ask = async |tree: &WorktreeId, sha256: &str| {
+            let mut run = run(&[CheckStatus::Pending]);
+            run.state = at.clone();
+            run.worktree_id = tree.clone();
+            run.config_sha256 = sha256.into();
+            let folder = folder(inner, &main).await;
+            opened(inner, &run, folder);
+            sink.may_start(&run.run_id, tree, 0, sha256).await
+        };
+        assert_eq!(ask(tree, &sha256).await, StartDecision::Start);
+        let other = ask(tree, &"0".repeat(64)).await;
+        assert!(matches!(other, StartDecision::Reject { .. }), "{other:?}");
+        let gone = ask(&WorktreeId("wt_gone".into()), &sha256).await;
+        assert!(matches!(gone, StartDecision::Reject { .. }), "{gone:?}");
+        free.store(0, Ordering::Relaxed);
+        assert_eq!(ask(tree, &sha256).await, StartDecision::Hold);
+        free.store(u64::MAX, Ordering::Relaxed);
+        state(WorktreeState::Creating);
+        let unready = ask(tree, &sha256).await;
+        assert!(matches!(unready, StartDecision::Reject { .. }));
+        state(WorktreeState::Ready);
+    }
     state(WorktreeState::Creating);
-    let unready = ask(tree, &sha256).await;
-    assert!(matches!(unready, StartDecision::Reject { .. }));
     let refused = enqueue(inner, tree, None, None, CheckTrigger::Manual, &by(soon)).await;
     assert_eq!(refused.unwrap_err().0, ErrorCode::Busy);
     state(WorktreeState::Missing);

@@ -19,10 +19,7 @@ pub(super) fn verify(
     let hash = atrium_checks::sha256_hex(&[data, workspace.0.as_bytes()].concat());
     // The cache parent is already resolved. Follow no new link on the
     // way to the root, including one at the root itself.
-    let mut root = files::folder(Path::new("/"))?;
-    for name in slots.strip_prefix("/").map_err(io::Error::other)? {
-        root = files::folder_in(&root, name)?;
-    }
+    let root = files::folder_at(slots)?;
     files::private(&root)?;
     let base = files::folder_in(&root, &hash[..12])?;
     files::private(&base)?;

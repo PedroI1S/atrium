@@ -3,7 +3,7 @@
 //! same bytes. A trusted hash is never copied from a cached summary.
 use super::*;
 use atrium_checks::AtriumToml;
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 
@@ -47,18 +47,8 @@ pub(super) struct Checkout {
 
 impl Checkout {
     pub(super) fn open(path: &Path) -> Result<Self, Failure> {
-        let open_dir = || -> io::Result<_> {
-            let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
-            let mut dir = open("/", flags, Mode::empty())?;
-            for part in path.components().skip(1) {
-                if !matches!(part, std::path::Component::Normal(_)) {
-                    return Err(io::Error::other("Invalid root"));
-                }
-                dir = openat(&dir, part.as_os_str(), flags, Mode::empty())?;
-            }
-            Ok(File::from(dir))
-        };
-        Self::from_dir(path, open_dir().map_err(|_| invalid("Root unavailable"))?)
+        let dir = crate::checks::files::folder_at(path);
+        Self::from_dir(path, dir.map_err(|_| invalid("Root unavailable"))?)
     }
 
     fn from_dir(path: &Path, dir: File) -> Result<Self, Failure> {
@@ -442,6 +432,8 @@ mod tests {
         assert!(matches!(result, Err((ErrorCode::UnknownTarget, _))));
         drop(result);
         daemon.stop(true);
-        timeout(COMMAND_DEADLINE, daemon.stopped()).await.unwrap();
+        timeout(crate::checks::tests::STOPS, daemon.stopped())
+            .await
+            .unwrap();
     }
 }

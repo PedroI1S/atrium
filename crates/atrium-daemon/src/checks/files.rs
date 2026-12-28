@@ -5,19 +5,46 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, openat, unlinkat};
 use rustix::io::Errno;
 
-const FOLDER: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
+const LINKLESS: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+const FOLDER: OFlags = LINKLESS.union(OFlags::RDONLY);
+
+/// Opens a folder only to go on from it. As when a path is used, that asks for
+/// the permission to enter the folder, not to list it.
+#[cfg(target_os = "linux")]
+const ENTER: OFlags = LINKLESS.union(OFlags::PATH);
+#[cfg(target_os = "macos")]
+const ENTER: OFlags = LINKLESS.union(OFlags::from_bits_retain(libc::O_SEARCH as _));
 
 /// `path` itself must not be a link. Links before it are followed.
 pub(super) fn folder(path: &Path) -> io::Result<File> {
     Ok(rustix::fs::open(path, FOLDER, Mode::empty())?.into())
+}
+
+/// The folder at an absolute path, with no link anywhere on the way. Only the
+/// folder itself has to be readable.
+pub(crate) fn folder_at(path: &Path) -> io::Result<File> {
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("not an absolute path"));
+    }
+    let mut parts = parts.peekable();
+    let flags = |last| if last { FOLDER } else { ENTER };
+    let mut folder = rustix::fs::open("/", flags(parts.peek().is_none()), Mode::empty())?;
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::other("not a plain path"));
+        };
+        folder = openat(&folder, name, flags(parts.peek().is_none()), Mode::empty())?;
+    }
+    Ok(folder.into())
 }
 
 pub(super) fn folder_in(parent: &File, name: impl AsRef<OsStr>) -> io::Result<File> {

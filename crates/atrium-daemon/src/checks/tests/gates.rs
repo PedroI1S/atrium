@@ -290,8 +290,13 @@ impl Started {
         self.emit(event).await;
     }
 
-    pub(crate) async fn turn(&mut self, turn: u32) {
+    /// A turn that goes on until the test drops this.
+    pub(crate) async fn busy(&mut self, turn: u32) {
         self.emit(AgentEvent::TurnStarted { turn }).await;
+    }
+
+    pub(crate) async fn turn(&mut self, turn: u32) {
+        self.busy(turn).await;
         let outcome = TurnOutcome::Completed;
         let usage = None;
         self.emit(AgentEvent::TurnCompleted {

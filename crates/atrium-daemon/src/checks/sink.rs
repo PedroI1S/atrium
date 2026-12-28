@@ -78,6 +78,9 @@ async fn refusal(
         if open.cancelled {
             return Some(RunOutcome::Cancelled);
         }
+        if let Some(by) = &open.superseded_by {
+            return Some(RunOutcome::Superseded { by: by.clone() });
+        }
         (open.run.clone(), open.folder.clone())
     };
     let registered = match Registered::load(edit.inner, &run.worktree_id).await {
@@ -99,6 +102,10 @@ async fn refusal(
 
 /// S2's questions, before the runner prepares anything for the run. A stop
 /// ends the waits: nothing starts any more.
+///
+/// After a pause the runner asks again: for a run that was still `Queued`,
+/// which starts over in another task, and for one that is `Running`, before
+/// its next process.
 async fn may_start(
     inner: &Arc<Inner>,
     id: &CheckRunId,
@@ -111,15 +118,33 @@ async fn may_start(
         found => found,
     };
     let edit = inner.ws.edit_until(inner, until).await?;
-    // Draining or stopping: no new run. The stop ends it as `Interrupted`.
-    // Nor while an end waits to be stored: its run still counts as running.
-    if inner.phase() != Phase::Running || !inner.ws.checks.book().ends.is_empty() {
-        return Ok(StartDecision::Hold);
+    {
+        let mut book = inner.ws.checks.book();
+        let queued = match book.open.get_mut(id) {
+            Some(open) if open.run.state == CheckRunState::Queued => {
+                // Of an earlier try, whose task has ended.
+                open.task = None;
+                true
+            }
+            _ => false,
+        };
+        // Draining: no new run, but one that runs goes on. Stopping: nothing.
+        // The stop ends both as `Interrupted`. Nor does anything go on while an
+        // end waits to be stored: its run still counts as running, and the
+        // store has just refused a write.
+        let going = match inner.phase() {
+            Phase::Running => true,
+            Phase::Draining => !queued,
+            Phase::Stopping => false,
+        };
+        if !going || !book.ends.is_empty() {
+            return Ok(StartDecision::Hold);
+        }
     }
     match refusal(&edit, id, found).await {
         None => {}
         Some(RunOutcome::Error { message }) => return Ok(StartDecision::Reject { message }),
-        // The runner is about to hear of the cancel.
+        // The runner is about to hear of the cancel, or of the newer run.
         Some(_) => return Ok(StartDecision::Hold),
     }
     let Some(tree) = inner.hub().ws.trees.get(worktree).cloned() else {
@@ -293,8 +318,8 @@ impl RunSink for Sink {
         let (worktree, path) = (worktree.clone(), path.to_owned());
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or_else(gone)?;
-            // Even after a refused start, the runner asks for a closing
-            // fingerprint. Only the task of a still open run may read.
+            // Only the task of a run that still goes on may read: the end of
+            // another one can be stored before the runner knows of it.
             let task = tokio::task::try_id().ok_or_else(gone)?;
             let folder = inner
                 .ws
@@ -303,7 +328,10 @@ impl RunSink for Sink {
                 .open
                 .values()
                 .find(|open| {
-                    open.task == Some(task) && open.run.worktree_id == worktree && !open.cancelled
+                    open.task == Some(task)
+                        && open.run.worktree_id == worktree
+                        && !open.cancelled
+                        && open.superseded_by.is_none()
                 })
                 .map(|open| open.folder.clone())
                 .ok_or(CUT)?;
@@ -319,13 +347,54 @@ impl RunSink for Sink {
             if !found.is(&folder) {
                 return Err(REPLACED.into());
             }
-            let root = &registered.root.root_id;
-            let ctx = crate::git_ops::context(root, Some(&worktree), &path, None, until, stop);
-            crate::workspaces::git_read(&inner)
-                .tree_fingerprint(&ctx, &path)
-                .await
-                .map_err(|error| error.to_string())
+            // The runner drops this call when its run is cancelled. Git still
+            // has to be ended then, and its row cleared: that goes on in a
+            // task of its own, which `stop_all` waits for.
+            let cancel = CancelToken::default();
+            let _dropped = CancelOnDrop(cancel.clone());
+            let reading = Reading::new(&inner.ws.checks.reading);
+            let task = tokio::spawn(async move {
+                let _reading = reading;
+                let root = &registered.root.root_id;
+                let ctx =
+                    crate::git_ops::context(root, Some(&worktree), &path, None, until, &cancel);
+                let git = crate::workspaces::git_read(&inner);
+                let mut taken = std::pin::pin!(git.tree_fingerprint(&ctx, &path));
+                tokio::select! {
+                    taken = &mut taken => taken,
+                    () = inner.ws.stop_token().cancelled() => {
+                        cancel.cancel();
+                        taken.await
+                    }
+                }
+            });
+            let taken = task.await.map_err(|error| error.to_string())?;
+            taken.map_err(|error| error.to_string())
         })
+    }
+}
+
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Counts a fingerprint whose git isn't accounted for yet.
+struct Reading(watch::Sender<usize>);
+
+impl Reading {
+    fn new(all: &watch::Sender<usize>) -> Self {
+        all.send_modify(|all| *all += 1);
+        Self(all.clone())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.send_modify(|all| *all -= 1);
     }
 }
 
@@ -442,8 +511,8 @@ async fn follow(
 }
 
 /// `blocks::Recorder`, plus what only a check run has: its worktree and its
-/// slot are looked at once more before each process, a stop or a cancel
-/// doesn't wait for the store, and the row follows the process ([`follow`]).
+/// slot are looked at once more before each process, a stop doesn't wait for
+/// the store, and the row follows the process ([`follow`]).
 pub(super) struct Recorder {
     inner: Weak<Inner>,
     blocks: Arc<blocks::Recorder>,
@@ -545,10 +614,13 @@ impl ProcessRecorder for Recorder {
         })
     }
 
-    /// The process runs, and until this returns the runner watches neither its
-    /// timeout nor a cancel. After an error the runner kills the group and
-    /// only then asks for its row to be cleared. A confirmation that the store
-    /// takes late comes before that, in the order they were sent.
+    /// The process runs already. The runner drops this call on a cancel and at
+    /// the check's timeout. What is left to end here is a wait for the store
+    /// that a stop cuts short before the runner hears of it, or that lasts too
+    /// long: the row has no identity until then. After an error or a drop the
+    /// runner kills the group and only then asks for its row to be cleared. A
+    /// confirmation that the store takes late comes before that, in the order
+    /// they were sent.
     fn confirm(
         &self,
         id: ProcessId,
@@ -576,18 +648,9 @@ impl ProcessRecorder for Recorder {
                 ));
                 Ok(())
             };
-            let state = &inner.ws.checks;
-            let cancel = state.book().open.get(&run).map(|open| open.cancel.clone());
-            let cancelled = async {
-                match &cancel {
-                    Some(cancel) => cancel.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
             tokio::select! {
                 confirmed = confirmed => confirmed,
                 () = inner.ws.stop_token().cancelled() => Err(Self::cut(&inner, &run)),
-                () = cancelled => Err(Self::cut(&inner, &run)),
                 () = tokio::time::sleep(COMMAND_DEADLINE) => {
                     Err("the process couldn't be recorded in time".into())
                 }
