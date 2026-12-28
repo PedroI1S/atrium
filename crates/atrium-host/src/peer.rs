@@ -297,10 +297,25 @@ pub fn verify_daemon_peer(
     }
 }
 
+/// This app's own daemon, both parts from one look at the app's own path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDaemon {
+    /// What [`verify_daemon_peer`] checks against.
+    pub install: DaemonInstall,
+    /// `atriumd` next to the app's file, in every kind of install: the daemon
+    /// that this app starts.
+    pub executable: PathBuf,
+}
+
+/// The app calls this once, when it starts, and keeps the answer (S16). On
+/// macOS the app's own path is the one `proc_pidpath` gives for its pid, which
+/// isn't always `realpath`'s; on Linux it is the canonical one.
+pub fn own_daemon() -> std::io::Result<OwnDaemon> {
+    unimplemented!("M2S1-18")
+}
+
 /// This app's own install, from its executable's canonical path. M2S1-18
-/// changes that on macOS to the path `proc_pidpath` gives for the app's own
-/// pid, which isn't always `realpath`'s. The app calls this once, when it
-/// starts, and keeps the answer (S16).
+/// replaces it by [`own_daemon`].
 pub fn own_install() -> std::io::Result<DaemonInstall> {
     let exe = std::env::current_exe()?.canonicalize()?;
     install_for(&exe)
