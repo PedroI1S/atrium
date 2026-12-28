@@ -357,7 +357,7 @@ impl VerifiedDaemon {
 #[cfg(target_os = "macos")]
 pub enum BeforeHello { Ready, Closed }   // Closed: unreachable, not a failed check
 pub const LINUX_DAEMON_CHECK: bool; pub const MACOS_DAEMON_CHECK: bool; pub const fn daemon_check_active() -> bool; // S16's interim rule
-// PeerError gains Unsupported: macOS only, while MACOS_DAEMON_CHECK is false
+// PeerError gains Unsupported: macOS only, while MACOS_DAEMON_CHECK is false; and Closed: only from after_reply, for ENOTCONN. It is a refusal (T3)
 /// This app's own daemon, both from one look at the app's own path. `executable` is `atriumd` next to the app's file, in every kind of install.
 pub struct OwnDaemon { pub install: DaemonInstall, pub executable: PathBuf }
 pub fn own_daemon() -> io::Result<OwnDaemon>;   // M2S1-18. Until then own_install() -> io::Result<DaemonInstall>, which it removes
@@ -930,10 +930,6 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 - a silent copy. Step 7 is about the first reply only, and whoever has a copy can read the whole session and write into it. That nobody gets one from `atriumd` is rule 4 below; an older daemon doesn't have it;
 - a process of the user that sits on the socket keeps the app from its daemon.
 
-**Unreachable or refused** (both systems):
-- *Unreachable:* before `Hello`, the peer's connection or process is shown to have ended, whichever step noticed it, the first question for its user included (`ENOTCONN`). Also when the connection ends, or `ANSWER_TIMEOUT` passes, after `Hello` and before the first frame is whole. The app tries again.
-- *Refused:* every other failed check. That includes another user's process, any failure in step 7, and a wrong pid in the reply.
-
 **What `atriumd` does for step 7** (1 to 3: M2S1-19; 4: M2S1-20; all in before `MACOS_DAEMON_CHECK` becomes `true`):
 1. It sends nothing before it has read `Hello`. That includes a refusal because it is full.
 2. Every `Incompatible` is written, and the sending half closed, within `REFUSAL_PATIENCE`. If that fails, the connection is closed at once. Otherwise the daemon keeps it until the client closes it, for at most `REFUSAL_CLOSE_WAIT`. What the client still sends is thrown away, through a buffer of fixed size, and doesn't extend the wait. Once the daemon is stopping, all connections together have `FINISH_PATIENCE` for what is left of this.
@@ -941,17 +937,63 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 4. **It keeps its connections to itself.** It passes neither its listener nor a connection to another process, and no program that it starts has a copy of one. On macOS a new socket exists for a moment before it can be marked close-on-exec, and a program started in that moment would keep it. So from `bind` on the daemon starts programs only with `without_sockets` (`spawn_recorded` adds it itself) or through `Pty::spawn`, whose child does the same for every descriptor above 2. This takes no lock: accepting and starting never wait for each other.
 
 **Replacing an older daemon.** The pin authenticates the connection; it does not make a later pid-directed signal safe (on macOS the pid can be reused between a re-check and `kill`). So replacement sends no pid signal:
-- **protocol ≥ 3, the app:** it opens a fresh connection and verifies it again. Before `Hello`, the peer must be the very process that was refused before (on macOS `is_same_process`) and hold the lock. It sends `Hello { replace: Some(mode) }`, reads `Incompatible` and checks it (on macOS with step 7 and the fresh connection's token; the lock may be free by then). It closes that connection, and only then waits for the lock to be released. Only the message "replacement accepted" means that the daemon stops. Any other answer is an error that the window shows, and nothing is waited for.
+- **protocol ≥ 3, the app:** it opens a fresh connection and verifies it again. Before `Hello`, the peer must be the very process that was refused before (on macOS `is_same_process`) and hold the lock. It sends `Hello { replace: Some(mode) }`, reads `Incompatible` and checks it (on macOS with step 7 and the fresh connection's token; the lock may be free by then). It closes that connection, and only then waits for the lock to be released. Only the message "replacement accepted" means that the daemon stops. After any other answer nothing is waited for.
 - **protocol ≥ 3, the daemon:** it acts on `replace` only if `role` is `App`, the client's protocol is another one and at least 3, and `verify_app_connection` passes, which is M1's check that the app holds its connection (`m1.md` §4, rule 1). `verify_app_peer` alone only gives a place in the line. If the check fails, the answer is "unverified client" and nothing stops. If it passes, the daemon answers `Incompatible` with the message "replacement accepted", closes its sending half, and then stops itself as M1's SIGTERM (`WhenIdle`) or SIGINT (`Now`) would, without waiting for the app to close first. If the answer can't be written, nothing stops. In every other case `replace` is ignored. This is the same with a place, and without one for the app that waited for it (M2S1-19, requirement 2). A connection without a place that isn't the app's is only told "too many clients".
 - The words "replacement accepted", "too many clients", "unverified client" and "protocol version mismatch" are fixed from protocol 3 on, like the frame that carries them.
 - **protocol 2** (M1 development daemons only; no stable install ever runs one): on Linux the app signals through the connection's pidfd (`VerifiedDaemon::signal`). On macOS it sends nothing: the window names the older daemon (pid, path) and asks the user to quit it.
 
-**On a refusal** (both systems) no command is sent, no process is signalled, and nothing in the frame is acted on or shown. The window offers to try again, never to replace, and says exactly one of these:
-- `verify_daemon_peer` failed (on macOS steps 1 to 6): "Atrium couldn't verify its daemon (<path>)", with the path that the app looked for: `<dir>/atriumd`, or the stable root;
-- anything later failed, the lock included: "Atrium couldn't verify its daemon (<path>, process <pid>)", with the verified path and pid;
-- that, and the token can't be read any more after the reply (`ENOTCONN`), which is what a daemon without rule 2 causes: the same, followed by ". Quit that process and try again."
+**Unreachable or refused.** The two tables say how an attempt without success ends, on both systems unless a line names one. The first line that fits decides. *Unreachable:* the app tries again by itself, and the window says no more than that it is connecting. *Refused:* no command is sent, no process is signalled, nothing in the frame is acted on or shown, and the app stops until the user asks for another try. The window then says one text. Three of them are for a failed check. T1's path is in the table; T2 has the path and the pid that `verify_daemon_peer` gave:
+- **T1:** "Atrium couldn't verify its daemon (<path>)"
+- **T2:** "Atrium couldn't verify its daemon (<path>, process <pid>)"
+- **T3:** T2, followed by ". Quit that process and try again."
 
-A daemon that had already accepted a replacement may still stop. The check doesn't protect against a same-user process that rewrites files inside the root (`m1.md` §4); it stops a stray process on the socket from driving the UI and its previews.
+A peer has *ended* only if the system proves it: its connection gives the end of the stream or `ECONNRESET`, or the pinned process has exited. After the reply this counts only at the second look at the lock. On macOS that look comes after `after_reply` has passed, and an error of `after_reply` is never such a proof.
+
+| An ordinary connection, in this order | Outcome |
+|---|---|
+| `own_daemon()` gave no answer | refused before any connection: "Atrium can't verify its daemon. Start Atrium again." |
+| no socket file, or the connection can't be made | unreachable |
+| after an attempt that was unreachable, `atriumd` can't be started | refused: one line of the start's own error |
+| the socket's file isn't safe to use | refused: "the daemon's socket at <socket> isn't safe to use: <why>" |
+| the peer's user: `ENOTCONN` | unreachable |
+| the peer's user: another one, or any other error | refused: T1 with the socket's path |
+| `verify_daemon_peer` or the lock fails, and the peer has ended | unreachable, except after another user's process or `Unsupported` |
+| `verify_daemon_peer` fails otherwise (macOS: steps 1 to 6), or an active check gives no pid | refused: T1 with the path that the app looked for, `<dir>/atriumd` or the stable root |
+| the lock is free, unreadable, or another process's | refused: T2 |
+| macOS, `before_hello`: `Closed` | unreachable |
+| macOS, `before_hello` fails, also if the peer has ended since | refused: T2 |
+| `Hello` is too long for a frame (never with the app's own name) | refused: "the client's name is too long for a frame" |
+| `Hello` can't be written; the connection ends, or `ANSWER_TIMEOUT` passes, before the first frame is whole | unreachable |
+| the first frame isn't a control frame, or is over its limit | refused: T2 on macOS. On Linux as today: "the daemon's handshake is invalid: <reason>", or "the daemon exceeded the handshake size limit" |
+| macOS, `after_reply`: `ENOTCONN`, which is what a daemon without rule 2 causes | refused: T3, although the peer may have ended |
+| macOS, `after_reply` fails otherwise | refused: T2 |
+| the frame can't be parsed | refused: "the daemon's handshake is invalid". On Linux the parser's message still follows it, as today; that has an issue of its own |
+| the reply's `daemon_pid` is another | refused: T2 |
+| the second look at the lock (not for a replacement) fails, and the peer has ended | unreachable |
+| the second look fails otherwise | refused: T2 |
+| `Welcome` with another version or role; another message than `Welcome` or `Incompatible` | refused: "the daemon welcomed the client with another protocol version or role"; "the daemon answered `Hello` with something else" |
+| `Incompatible`, the app's own version, "too many clients" | unreachable |
+| `Incompatible`, the app's own version, any other message | the banner "The background service refused this app", with the message |
+| `Incompatible`, another version | the window offers the replacement |
+
+| A replacement, in this order | Outcome |
+|---|---|
+| no daemon of another version had refused the app | "the daemon is not an older one" |
+| the check is active, and nothing is pinned | T1 with the path that the app looked for |
+| the older process has exited, or the lock is free | nothing is sent, and the app connects again. If the signal or the fresh connection fails, the app looks for this once more before it says a text |
+| its protocol is below 3, and it isn't protocol 2 in a development install on Linux | "Please quit the older Atrium daemon (pid <pid>, <path>)". If the lock is that daemon's, the app waits for it and connects again |
+| the lock is unreadable or another process's; on Linux, the signal for protocol 2 fails | T2 |
+| the fresh connection fails a check, or its first frame isn't valid or is another message | the text of the table above |
+| another process answers on it than before | T2 with that process |
+| everything that is unreachable in the table above, up to the first whole frame | "The older daemon didn't answer. Try again." |
+| `Incompatible` with another version than before, or a valid `Welcome` | "the daemon's handshake is invalid" |
+| `Incompatible` with "too many clients", "unverified client" or "protocol version mismatch" | "The older daemon didn't accept the replacement (<message>)" |
+| `Incompatible` with any other message but "replacement accepted" | "The older daemon didn't accept the replacement" |
+| accepted, and the lock isn't free after `REPLACE_LIMIT` (45 s) | "the older daemon is still running; Atrium connects again when it stops", and the wait goes on. No text while turns that the user let finish still run |
+| accepted, and the lock can't be looked at any more | T2 |
+| a newer request, or a new connection, takes its place | no text |
+
+If the app refuses the reply to a replacement, the daemon may still have accepted it and stop. The check doesn't protect against a same-user process that rewrites files inside the root (`m1.md` §4); it stops a stray process on the socket from driving the UI and its previews.
 
 **The interim rule on macOS (D-245), `dev` only.** `atrium_host::peer` holds two constants, each on a line of its own, and `daemon_check_active()`, which reads the one for the running system:
 - `pub const LINUX_DAEMON_CHECK: bool`, `false` until M2S1-09 sets it;
@@ -982,25 +1024,31 @@ Everything that depends on the rule reads the constants, so no other task has to
   - the reply waits before `Hello`, and also when its sender has closed since;
   - the connection is the program's descriptor 0, 1 or 2 (one test each);
   - the connection is the program's descriptor 2. The test holds `before_hello` between its two reads, in the order in which the code makes them. Meanwhile a child replies, the program uses the connection through descriptor 2 and then puts `/dev/null` there. *Catches* a look that comes before the descriptors, which finds nothing in either read;
-- macOS, the reply that is refused is each of `Welcome`, `Incompatible` and a frame that can't be parsed, on an ordinary connection and on one that asks for a replacement. Nothing of it reaches the window, the parser's message included;
+- macOS, step 7, the same test program with a file, a pipe and another Unix socket as descriptors 0, 1 and 2, and with none of them open: it is accepted;
+- macOS, step 7, with a `test-support` hook in `atrium-host` that puts one wrong answer in place of the system's, while the peer lives and nothing waits. No `Hello` is sent, and the app is refused, after each of these: the query for one descriptor gives another error, or an answer of another size; the app's own end names no peer; the look gives an error that isn't `EAGAIN` or `ECONNRESET`. With `ECONNRESET` the daemon is unreachable. If the second token can't be read, for another reason than `ENOTCONN`, the reply is refused. *Catches* a query that fails and counts as "not the connection";
+- macOS, the reply that is refused is each of `Welcome`, `Incompatible`, a frame that can't be parsed, one that isn't a control frame and one over the limit, on an ordinary connection and on one that asks for a replacement. The text is T2, and nothing of the frame reaches the window, the parser's message included. *Catches* a return before `after_reply`;
 - macOS, a peer that closes before `Hello` is unreachable, not refused, also when it closes before the first question for its user or between two steps; an `Incompatible` followed by a half-close is accepted, and one followed by a close is refused with nothing of it shown;
+- the peer writes a good `Welcome`, and ends and frees the lock before the second look, which the test holds until then (on macOS after `after_reply` has passed): the app tries again. If the lock is free and the peer lives on, it is refused. *Catches* a second look that counts every failure as a refusal, or every failure as an end;
 - macOS, `own_daemon()`: the app started through a link and through `/System/Volumes/Data`; its file deleted before the call: no daemon is started, no `Hello` is sent, and the window says to start Atrium again;
 - both systems, `own_daemon()`: a development and a stable install each give their own `atriumd`; after the call the app's file is renamed or deleted, and the start hook still starts that `atriumd`. *Catches* a second look at the app's path;
-- both systems, the window's three texts under "On a refusal", each word for word (the third on macOS);
-- both systems, replacement: only "replacement accepted" makes the app wait for the lock; "unverified client", "protocol version mismatch" and "too many clients" are errors. The fresh connection of another process, or of the same pid after an `exec` (macOS), gets no `Hello`;
+- both systems, every line of the two tables under "Unreachable or refused": the outcome, and the text word for word. After "unreachable" the app connects again by itself; after a refusal it doesn't until it is asked to, and it has sent nothing after `Hello`. Another user's process is a made-up uid, because a real one needs root;
+- both systems, replacement: only "replacement accepted" makes the app wait for the lock. A made-up message is refused without a word of it in the text. The fresh connection of another process, or of the same pid after an `exec` (macOS), gets no `Hello`;
 - M2S1-19, with the real `atriumd`:
   - it sends nothing before `Hello`, also when it is full: a client that only connects reads no byte; once it sends `Hello`, it gets the refusal. A part of a `Hello`, and one that can't be parsed, get no answer;
   - after `Incompatible` the client reads the end of the stream while the connection still exists (on macOS `LOCAL_PEERTOKEN` still answers); `atriumd` lets go when the client closes, and after `REFUSAL_CLOSE_WAIT` when the client doesn't, also when the client keeps sending;
+  - an `Incompatible` whose write fails, and one whose write a test holds for longer than `REFUSAL_PATIENCE`: the connection is closed at once, without `REFUSAL_CLOSE_WAIT`;
   - the bounds of its requirement 2, each with the other one full and with both full; apps that got a place and keep it don't count any more;
   - with every place held by connections that send a refused `Hello` late and never close, the app's own client (`atrium-client`) gets its place before it gives up;
   - it stops within its limits while connections are in each of the waits and one refusal can't be written;
-  - macOS: started with a socket as descriptor 2, others as 20 and as a number above 1,000, a copy of one of them, a pipe and a file, and with descriptors 0 and 1 closed: it has `/dev/null` as 0, 1 and 2, no socket is left, and the pipe and the file are, before it does anything else;
+  - macOS: a test reads the source of `atriumd`'s `main`: `drop_inherited_sockets(Replace)` is its first statement. *Catches* a thread or a file before it, which the next rows don't see;
+  - macOS: started with a socket as descriptor 2, others as 20 (a listener) and as a number above 1,000, a copy of one of them, a pipe and a file, and with descriptors 0 and 1 closed: it has `/dev/null` as 0, 1 and 2, no socket is left, and the pipe and the file are, before it does anything else;
   - macOS: with `--help` and a socket as descriptor 1, nothing reaches the socket. *Catches* rule 3 after the arguments;
   - macOS: with a socket as descriptor 2, a hook makes `drop_inherited_sockets` fail, once while it lists the descriptors and once while it replaces one: `atriumd` exits with a failure and nothing reaches the socket. *Catches* an error that is logged or ignored. The hook exists only with `atrium-host`'s `test-support` feature;
 - M2S1-20, macOS. The test process has a socket open that isn't close-on-exec, which is what a program started in the wrong moment sees:
   - the programs that `spawn_recorded`, each of the two version queries and `CommandNotifier` start (a test program in place of `claude`, `codex` and `osascript`) don't have the socket. *Catches* each place without `without_sockets`;
   - a file passed on with `inherit` still arrives. *Catches* a child that marks every descriptor;
   - if the child can't list its descriptors, the program doesn't start. *Catches* an ignored error;
+  - while a test holds one child before its `exec`, a start on another thread finishes. *Catches* a lock inside `without_sockets`;
 - M2S1-20, both systems: a test reads the sources of the crates that `atriumd` is made of and fails if a process is started in a place that isn't on its list. *Catches* a new place that nobody looked at;
 - M2S1-07b, with the real `atriumd`:
   - both modes of `replace`, with a place and without one. From a `Dev` connection, from a peer that isn't the app, and with the same protocol version nothing stops; an answer that can't be written stops nothing; the app can still check the answer of a daemon that is stopping;
@@ -1241,7 +1289,7 @@ That makes **22 tasks**.
 3. drain the terminal reader while no client is attached;
 4. act on `Hello.replace` as S16's "Replacing an older daemon" says, in `server.rs`, with its Test rows. There is one decision, used with a place and without one. The check is `verify_app_connection`, never `verify_app_peer` alone;
 5. ask `VerifiedApp::still_holds` for every message from the app after `Welcome`, the binary stream frames included (`m1.md` §4, rule 2);
-6. pass its S16 rows on a Mac; if it merges after M2S1-18, also run a real replacement of an older `atriumd` by the app there.
+6. pass its S16 rows on a Mac, and write the hostile versions of the macOS ones; if it merges after M2S1-18, also run a real replacement of an older `atriumd` by the app there.
 
 **M2S1-08** must: rank `ChecksFailed` below `CleanupUnverified`, keep the attention fields, and honour `notify_checks_failed`.
 
@@ -1281,7 +1329,7 @@ The views:
 
 **M2S1-13a** must: keep `protocol.ts` generated and checked, and add serde shapes for every new type, including `StartThread` without `location`.
 
-**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`. S16's macOS rows are not part of it: M2S1-18 writes their hostile versions, and M2S1-19 and 20 those of their own macOS rows, so this task doesn't wait for them.
+**M2S1-13b** must: write hostile versions of every §4 Test, including the rows of S1's table against hostile paths, S11 in `app/src/terminal/m2s1_adversarial.test.ts` and S17 in `app/scripts/test_m2s1_adversarial_install.py`. S16's macOS rows are not part of it: M2S1-18 writes their hostile versions, and M2S1-07b, 19 and 20 those of their own macOS rows, so this task doesn't wait for them.
 
 **M2S1-14** must: commit a command for every §5 performance row, extend the M1 harnesses with the workspace load, and record the Linux numbers in `docs/spikes/M2S1-perf.md`.
 
@@ -1307,7 +1355,7 @@ The views:
    - right before `Hello`, on the same stream (macOS: `before_hello`, whose `Closed` is `CheckError::Gone`);
    - after the first frame is read whole and before it is parsed (macOS: `after_reply`), for `Welcome` and `Incompatible`, on an ordinary connection and on one that asks for a replacement. On Linux nothing is added to what M2S1-09 checks;
    - once the check is active, a `CheckedPeer` always has a pid, and the reply's `daemon_pid` must equal it. An ordinary connection looks at the lock again before it is used; a replacement doesn't, because the daemon may have let go of it;
-3. tell unreachable from refused, and say S16's texts, on both systems. For the pid, `CheckError::Refused` carries an `Option<u32>` beside the path;
+3. end every attempt as the two tables under "Unreachable or refused" say, on both systems. `CheckError::Refused` then carries what T1, T2 and T3 need: the path, an `Option<u32>` for the pid, and whether `after_reply` gave `PeerError::Closed`;
 4. do the app's half of the replacement as S16 says, on both systems. An `atriumd` from before M2S1-07b never says "replacement accepted", so such a daemon isn't replaced, as today;
 5. write `own_daemon()` and use its one answer as S16 says, on both systems, and remove `own_install()`. `ATRIUM_DAEMON` in debug builds stays as it is;
 6. set `MACOS_DAEMON_CHECK` last, once M2S1-19 and 20 are in, and remove the interim rule's branches and tests;
@@ -1389,7 +1437,7 @@ After Astra's round 4 (ten findings, `docs/agents/reviews/contract-s16-macos-rou
 | 4 | The client's side of step 7 has an owner, M2S1-18, with the paths it needs; `is_same_process` | §2, §3.5, §8 |
 | 5 | One value for every wait, and the client's limit longer than the daemon's | §5 |
 | 6 | The two groups without a place, and what N11 promises | §8 (19) |
-| 7 | Unreachable or refused; "replacement accepted" | S16 |
+| 7 | Unreachable or refused, as two tables with one text for each end (round 6); "replacement accepted" | S16 |
 | 8 | `own_daemon()` gives the install and the daemon's path from one look, once | §3.5, S16, §8 (18) |
 | 9 | `drop_inherited_sockets`, with its order and its failure | §3.5, S16 |
 | 10 | More Test rows, with the order of steps forced | S16 |

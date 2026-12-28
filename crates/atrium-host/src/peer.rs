@@ -63,6 +63,11 @@ pub enum PeerError {
     /// (contract S16's interim rule). A failure anywhere else.
     #[error("this system can't verify the daemon yet")]
     Unsupported,
+    /// Only from `VerifiedDaemon::after_reply` on macOS: the system names no
+    /// peer any more (`ENOTCONN`). A failed check like the others; the window
+    /// adds a sentence (contract S16, T3).
+    #[error("the peer closed the connection before it could be checked again")]
+    Closed,
 }
 
 /// Verifies the peer of a connected unix socket against `expected`. Any
@@ -262,8 +267,8 @@ impl VerifiedDaemon {
     }
 
     /// Once the first frame is read whole from the same `stream`, before it is
-    /// parsed or used in any other way. Every error is a failure, `ENOTCONN`
-    /// included.
+    /// parsed or used in any other way. Every error is a failure,
+    /// [`PeerError::Closed`] (`ENOTCONN`) included.
     pub fn after_reply(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError> {
         let _ = (stream, &self.pin);
         unimplemented!("M2S1-18")
