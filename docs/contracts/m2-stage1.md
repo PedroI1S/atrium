@@ -942,17 +942,19 @@ Then the handshake: `Welcome.daemon_pid` or `Incompatible.daemon_pid` must equal
 - The words "replacement accepted", "too many clients", "unverified client" and "protocol version mismatch" are fixed from protocol 3 on, like the frame that carries them.
 - **protocol 2** (M1 development daemons only; no stable install ever runs one): on Linux the app signals through the connection's pidfd (`VerifiedDaemon::signal`). On macOS it sends nothing: the window names the older daemon (pid, path) and asks the user to quit it.
 
-**Unreachable or refused.** Every end that isn't named here stays as it is on `dev`, with its text and in the order in which `connect` and `Upgrade` look at things today.
+**Unreachable or refused.** Every end that isn't in the table below stays as it is on `dev`, with its text and in the order in which `connect` and `Upgrade` look at things today.
 - *Unreachable:* the app tries again by itself. A replacement isn't repeated; it ends as on `dev`.
 - *Refused:* no command is sent, no process is signalled, and the app stops until the user asks for another try. Nothing that an unverified peer wrote is acted on or shown (on Linux the parser's message still is, which has an issue of its own).
-- A peer has *ended* only if the system proves it: its connection gives the end of the stream or `ECONNRESET`, or the pinned process has exited. An error of `after_reply` is never such a proof. Once `after_reply` has passed, `connect`'s second check counts an ended peer as unreachable, as on `dev`.
+- A peer has *ended* only if the system proves it: its connection gives the end of the stream or `ECONNRESET`, or, on Linux, the pinned process has exited. An error of `after_reply` is never such a proof. Once `after_reply` has passed, `connect`'s second check counts an ended peer as unreachable, as on `dev`.
 
 What S16 adds or changes, for an ordinary connection and for a replacement:
 
 | End | Where | Outcome |
 |---|---|---|
 | `own_daemon()` failed | before everything else; no daemon is started | refused: "Atrium can't verify its daemon. Start Atrium again." |
-| once `verify_daemon_peer` has passed, a refusal by the lock, the reply's `daemon_pid`, `connect`'s second check or `same_daemon`; also `Upgrade`'s refusals of the process that it has pinned | where they are on `dev` | refused, as on `dev`, but the text has the path and the pid that `verify_daemon_peer` gave: "Atrium couldn't verify its daemon (<path>, process <pid>)". Every other text on `dev` stays without a pid |
+| macOS: what the interim rule lets pass today: `verify_daemon_peer` or the lock fails, the check gives no pid, the reply's `daemon_pid` is another, `connect`'s second check fails, a replacement has no pinned process, `ATRIUM_DAEMON` names another daemon | where Linux finds it today | as on Linux today, with the next line's text |
+| once `verify_daemon_peer` has passed, a refusal by the lock, the reply's `daemon_pid`, `connect`'s second check or `same_daemon`; also `Upgrade`'s refusals of the process that it has pinned | where they are on `dev` | refused, as on `dev`, but the text names the process that was refused: "Atrium couldn't verify its daemon (<path>, process <pid>)". Path and pid are those of the last `verify_daemon_peer` that passed on this connection, so for "another process answers now" the process that answers now, and for `Upgrade` the pinned one's. Where `verify_daemon_peer` itself fails, a second time on the same connection included, the text stays without a pid: on macOS another process can have the connection by then. So does every other text on `dev` |
+| macOS: a replacement's fresh connection is the same process after an `exec` (`is_same_process`) | where `same_daemon` compares `identity` today | refused before `Hello`, as another process: the text with the pid |
 | macOS: `before_hello` gives `Closed` | right before `Hello` is written | unreachable |
 | macOS: `before_hello` fails | the same | refused, also if the peer has ended since: the text with the pid |
 | macOS: the first frame isn't a control frame, or is over a limit | where `connect` finds it | refused: the text with the pid |
