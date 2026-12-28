@@ -226,8 +226,9 @@ pub trait Store: Send + Sync {
     /// Incarnations with a recorded process and no end: crash recovery.
     fn live_processes(&self) -> BoxFuture<'_, StoreResult<Vec<(ThreadId, u32, ProcessIdentity)>>>;
 
-    /// Every thread's current incarnation that has events and no `SessionEnded`,
-    /// archived or not (CR-10).
+    /// Every thread's current incarnation that has no `SessionEnded`: with
+    /// events, archived or not (CR-10); without any, only if the thread is
+    /// archived, as `threads` doesn't show it (#84).
     fn unfinished_incarnations(&self) -> BoxFuture<'_, StoreResult<Vec<(ThreadId, u32)>>>;
 
     fn rules(&self) -> BoxFuture<'_, StoreResult<(u64, Vec<Rule>)>>;

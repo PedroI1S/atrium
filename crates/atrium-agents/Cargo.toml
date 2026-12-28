@@ -16,6 +16,7 @@ thiserror.workspace = true
 tokio.workspace = true
 sha2 = "0.10" # M1-07
 toml = "0.8" # M1-08
+rustix = { version = "1", features = ["fs"] } # #53 (config files are opened without blocking)
 
 [lints]
 workspace = true

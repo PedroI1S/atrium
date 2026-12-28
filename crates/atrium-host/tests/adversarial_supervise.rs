@@ -6,18 +6,25 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use atrium_host::lifecycle::{
     InstanceLock, LifecycleError, Paths, install_keep_running, secure_dir,
 };
 #[cfg(target_os = "linux")]
 use atrium_host::peer::{AppIdentity, PeerError, verify_app_peer};
-use atrium_host::supervise::{ProcessIdentity, identify, kill_recorded, spawn_group, terminate};
+use atrium_host::supervise::{
+    ProcessIdentity, SupervisedChild, identify, kill_recorded, spawn_group, terminate,
+    terminate_blocking,
+};
 use atrium_protocol::thread::Cleanup;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, Lines};
 #[cfg(target_os = "linux")]
 use tokio::net::UnixStream;
-use tokio::process::Command;
+use tokio::process::{ChildStdin, ChildStdout, Command};
+
+/// How long a test waits for what a busy machine may take long to do.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 struct TempDir(PathBuf);
 
@@ -48,33 +55,30 @@ impl Drop for TempDir {
     }
 }
 
-struct KillPidOnDrop(u32);
-
-impl Drop for KillPidOnDrop {
-    fn drop(&mut self) {
-        if let Ok(raw) = i32::try_from(self.0)
-            && raw > 1
-        {
-            // SAFETY: `raw > 1` targets a specific child pid created by this test.
-            unsafe {
-                libc::kill(raw, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-struct KillGroupOnDrop(u32);
+/// Kills the group of a child the test started, and reaps the child, unless
+/// the test has reaped it: `terminate_blocking` then refuses. Only an unreaped
+/// leader keeps the pid and the group's number from going to processes that
+/// aren't the test's.
+///
+/// What isn't a child of the test can't be kept like that, so it is never
+/// signalled here: such a process ends by itself, once the test closes a pipe.
+struct KillGroupOnDrop(SupervisedChild);
 
 impl Drop for KillGroupOnDrop {
     fn drop(&mut self) {
-        if let Ok(raw) = i32::try_from(self.0)
-            && raw > 1
-        {
-            // SAFETY: `raw > 1`, so `-raw <= -2` targets only the child process group created by this test.
-            unsafe {
-                libc::kill(-raw, libc::SIGKILL);
-            }
-        }
+        let _ = terminate_blocking(&mut self.0, Duration::ZERO);
+    }
+}
+
+/// The same for a plain child: `Child::kill` sends nothing once it is reaped.
+#[cfg(target_os = "linux")]
+struct KillOnDrop(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -111,7 +115,8 @@ fn identify_rejects_degenerate_pids_and_unreaped_zombies() {
     let pid = child.id();
 
     let mut saw_zombie = false;
-    for _ in 0..200 {
+    let started = Instant::now();
+    while started.elapsed() < PATIENCE {
         #[cfg(target_os = "linux")]
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
             && stat.contains(") Z ")
@@ -140,51 +145,110 @@ fn identify_rejects_degenerate_pids_and_unreaped_zombies() {
     assert_eq!(identify(pid).unwrap(), None);
 }
 
-fn spawn_group_retry_etxtbsy(path: &Path, arg: &str) -> atrium_host::supervise::SupervisedChild {
-    for _ in 0..40 {
-        let mut cmd = Command::new(path);
-        cmd.arg(arg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match spawn_group(cmd) {
-            Ok(child) => return child,
-            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(err) => panic!("spawn_group failed: {err:?}"),
-        }
+const ECHO_HELPER: &str = "ATRIUM_ADV_ECHO_HELPER";
+
+/// In the process a [`CopiedProgram`] starts: sends each line back until
+/// stdin ends, then returns `true`. `false` in the test itself.
+fn echoed_as_helper() -> bool {
+    if std::env::var_os(ECHO_HELPER).is_none() {
+        return false;
     }
-    panic!("spawn_group still hit ETXTBSY after retries");
+    for line in std::io::stdin().lines() {
+        println!("ECHO:{}", line.expect("read a line"));
+    }
+    true
+}
+
+/// A program at a path of the test's choosing that runs until it is killed.
+/// It is a copy of this test binary, not of `sleep`: macOS kills a copy of a
+/// system program as it starts, so what the test looked at was a process
+/// about to die by itself.
+struct CopiedProgram {
+    running: KillGroupOnDrop,
+    stdin: ChildStdin,
+    stdout: Lines<tokio::io::BufReader<ChildStdout>>,
+}
+
+impl CopiedProgram {
+    /// `test` is the calling test, which starts with [`echoed_as_helper`].
+    async fn start(path: &Path, test: &str) -> Self {
+        std::fs::copy(std::env::current_exe().unwrap(), path).expect("copy the test binary");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let mut running = loop {
+            let mut cmd = Command::new(path);
+            cmd.args(["--exact", test, "--nocapture", "--quiet"])
+                .env(ECHO_HELPER, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            match spawn_group(cmd) {
+                Ok(child) => break KillGroupOnDrop(child),
+                // another test's fork still holds the copy open for writing
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && started.elapsed() < PATIENCE =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("spawn_group failed: {err:?}"),
+            }
+        };
+        let mut program = Self {
+            stdin: running.0.child.stdin.take().unwrap(),
+            stdout: tokio::io::BufReader::new(running.0.child.stdout.take().unwrap()).lines(),
+            running,
+        };
+        program.answers("started").await;
+        program
+    }
+
+    /// Waits until the program has sent `word` back: it is running now.
+    async fn answers(&mut self, word: &str) {
+        let exchange = async {
+            self.stdin
+                .write_all(format!("{word}\n").as_bytes())
+                .await
+                .expect("the program reads");
+            while let Some(line) = self.stdout.next_line().await.expect("read a line") {
+                if line.strip_prefix("ECHO:") == Some(word) {
+                    return;
+                }
+            }
+            panic!("the program ended before it answered {word:?}");
+        };
+        tokio::time::timeout(PATIENCE, exchange)
+            .await
+            .unwrap_or_else(|_| panic!("no answer to {word:?}"));
+    }
 }
 
 #[tokio::test]
 async fn identify_handles_weird_comm_with_parens_and_spaces() {
+    if echoed_as_helper() {
+        return;
+    }
     let tmp = TempDir::new("comm");
     let weird_bin = tmp.path().join("evil ) R 1 1 1 (name");
-    let sleep_path = if Path::new("/bin/sleep").exists() {
-        Path::new("/bin/sleep")
-    } else {
-        Path::new("/usr/bin/sleep")
-    };
-    std::fs::copy(sleep_path, &weird_bin).expect("copy sleep binary");
-    std::fs::set_permissions(&weird_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut program = CopiedProgram::start(
+        &weird_bin,
+        "identify_handles_weird_comm_with_parens_and_spaces",
+    )
+    .await;
+    let recorded = program.running.0.identity.clone();
 
-    let mut sup = spawn_group_retry_etxtbsy(&weird_bin, "30");
-    let _guard = KillGroupOnDrop(sup.identity.pgid);
-
-    let live = identify(sup.identity.pid)
+    let live = identify(recorded.pid)
         .expect("identify")
         .expect("live process");
-    assert_eq!(live.pid, sup.identity.pid);
-    assert_eq!(live.pgid, sup.identity.pid);
-    assert_eq!(live.start_time, sup.identity.start_time);
+    assert_eq!(live.pid, recorded.pid);
+    assert_eq!(live.pgid, recorded.pid);
+    assert_eq!(live.start_time, recorded.start_time);
     assert_eq!(live.executable, std::fs::canonicalize(&weird_bin).unwrap());
 
-    let term = terminate(&mut sup, Duration::ZERO)
+    let term = terminate(&mut program.running.0, Duration::ZERO)
         .await
         .expect("terminate");
-    assert!(term.killed);
+    assert!(term.killed, "{term:?}");
 }
 
 #[tokio::test]
@@ -250,10 +314,12 @@ async fn kill_recorded_refuses_degenerate_and_self_identities_without_signalling
 #[tokio::test]
 async fn kill_recorded_unverified_when_leader_exited_and_reaped_but_grandchild_remains_in_pgid() {
     if std::env::var_os("ATRIUM_ADV_ORPHAN_PGID_HELPER").is_some() {
+        // `cat` runs until the test closes the pipe that is this helper's
+        // stdin (fd 3, since `&` gives a command `/dev/null` as its stdin).
         let mut cmd = StdCommand::new("/bin/sh");
         cmd.arg("-c")
-            .arg("sleep 30 &\n bg=$!\n echo \"GROUP:$!\"\n exit 0")
-            .stdin(Stdio::null())
+            .arg("exec 3<&0\n cat <&3 >/dev/null &\n echo \"GROUP:$!\"\n exit 0")
+            .stdin(Stdio::inherit())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         // SAFETY: `setpgid(0, 0)` is async-signal-safe and touches no shared memory.
@@ -282,7 +348,7 @@ async fn kill_recorded_unverified_when_leader_exited_and_reaped_but_grandchild_r
         return;
     }
 
-    let out = StdCommand::new(std::env::current_exe().unwrap())
+    let mut helper = StdCommand::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg(
             "kill_recorded_unverified_when_leader_exited_and_reaped_but_grandchild_remains_in_pgid",
@@ -290,8 +356,14 @@ async fn kill_recorded_unverified_when_leader_exited_and_reaped_but_grandchild_r
         .arg("--nocapture")
         .arg("--quiet")
         .env("ATRIUM_ADV_ORPHAN_PGID_HELPER", "1")
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
         .expect("run helper");
+    // The grandchild ends when this is dropped, at the end of the test. It
+    // isn't a child of the test, which therefore never signals it.
+    let _keeps_grandchild = helper.stdin.take().unwrap();
+    let out = helper.wait_with_output().expect("the helper's output");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout
@@ -301,8 +373,6 @@ async fn kill_recorded_unverified_when_leader_exited_and_reaped_but_grandchild_r
     let mut parts = line.split(':');
     let leader_pid: u32 = parts.next().unwrap().parse().unwrap();
     let bg_pid: u32 = parts.next().unwrap().parse().unwrap();
-    let _guard_group = KillGroupOnDrop(leader_pid);
-    let _guard_bg = KillPidOnDrop(bg_pid);
 
     assert_eq!(
         identify(leader_pid).unwrap(),
@@ -330,21 +400,20 @@ async fn kill_recorded_unverified_when_leader_exited_and_reaped_but_grandchild_r
 
 #[tokio::test]
 async fn unlinked_running_executable_is_rejected_by_kill_recorded_and_verify_app_peer() {
+    if echoed_as_helper() {
+        return;
+    }
     let tmp = TempDir::new("deleted-bin");
-    let bin_copy = tmp.path().join("ephemeral-sleep");
-    let sleep_path = if Path::new("/bin/sleep").exists() {
-        Path::new("/bin/sleep")
-    } else {
-        Path::new("/usr/bin/sleep")
-    };
-    std::fs::copy(sleep_path, &bin_copy).expect("copy sleep");
-    std::fs::set_permissions(&bin_copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut sup = spawn_group_retry_etxtbsy(&bin_copy, "30");
-    let _guard = KillGroupOnDrop(sup.identity.pgid);
-    let recorded = sup.identity.clone();
+    let bin_copy = tmp.path().join("ephemeral-program");
+    let mut program = CopiedProgram::start(
+        &bin_copy,
+        "unlinked_running_executable_is_rejected_by_kill_recorded_and_verify_app_peer",
+    )
+    .await;
+    let recorded = program.running.0.identity.clone();
 
     std::fs::remove_file(&bin_copy).expect("unlink running binary");
+    program.answers("unlinked").await;
 
     #[cfg(target_os = "linux")]
     {
@@ -361,13 +430,14 @@ async fn unlinked_running_executable_is_rejected_by_kill_recorded_and_verify_app
             Cleanup::Unverified,
             "unlinked binary path no longer matches recorded executable"
         );
-        assert!(pid_exists(recorded.pid));
+        // refused, so it still runs
+        program.answers("refused").await;
     }
 
-    let term = terminate(&mut sup, Duration::ZERO)
+    let term = terminate(&mut program.running.0, Duration::ZERO)
         .await
         .expect("terminate");
-    assert!(term.killed);
+    assert!(term.killed, "{term:?}");
     assert!(!pid_exists(recorded.pid));
 }
 
@@ -385,18 +455,21 @@ async fn kill_recorded_setsid_grandchild_and_unreaped_zombie_leader_boundaries()
     let mut cmd = Command::new("/usr/bin/python3");
     cmd.arg("-c")
         .arg(
-            "import os, subprocess, sys, time\n\
-             p = subprocess.Popen(['/bin/sleep', '30'], start_new_session=True)\n\
+            "import subprocess, sys\n\
+             p = subprocess.Popen(['/bin/cat'], stdout=subprocess.DEVNULL, start_new_session=True)\n\
              sys.stdout.write(f'SETSID:{p.pid}\\n')\n\
              sys.stdout.flush()\n\
-             time.sleep(30)\n",
+             p.wait()\n",
         )
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut sup = spawn_group(cmd).expect("spawn python setsid parent");
+    let mut leader = KillGroupOnDrop(spawn_group(cmd).expect("spawn python setsid parent"));
+    let sup = &mut leader.0;
     let recorded = sup.identity.clone();
-    let _guard_group = KillGroupOnDrop(recorded.pgid);
+    // The grandchild, `cat`, ends when this is dropped, at the end of the
+    // test. It isn't a child of the test, which therefore never signals it.
+    let _keeps_grandchild = sup.child.stdin.take().unwrap();
 
     let stdout = sup.child.stdout.take().unwrap();
     let mut reader = tokio::io::BufReader::new(stdout);
@@ -410,7 +483,6 @@ async fn kill_recorded_setsid_grandchild_and_unreaped_zombie_leader_boundaries()
         .expect("SETSID prefix")
         .parse()
         .expect("setsid pid");
-    let _guard_setsid = KillPidOnDrop(setsid_pid);
 
     let cleanup_zombie = tokio::task::spawn_blocking({
         let recorded = recorded.clone();
@@ -446,7 +518,8 @@ async fn terminate_twice_and_fast_exiting_spawn_group_behave_safely() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut fast = spawn_group(fast_cmd).expect("spawn fast-exiting command");
-    let term = terminate(&mut fast, Duration::from_millis(200))
+    // It returns as soon as the leader has exited, however long the grace.
+    let term = terminate(&mut fast, PATIENCE)
         .await
         .expect("terminate fast child");
     assert_eq!(term.exit_code, Some(0));
@@ -465,7 +538,8 @@ async fn linux_verify_app_peer_rejects_relative_symlink_mismatch_and_deleted_exe
         let sock = std::env::var_os("ATRIUM_ADV_DELETED_PEER_SOCK").unwrap();
         let _conn = std::os::unix::net::UnixStream::connect(sock).expect("child connect");
         println!("CONNECTED");
-        std::thread::sleep(Duration::from_secs(30));
+        // connected until the test ends this process or its own
+        let _ = std::io::stdin().read_line(&mut String::new());
         return;
     }
 
@@ -555,7 +629,8 @@ async fn linux_verify_app_peer_rejects_relative_symlink_mismatch_and_deleted_exe
     std::fs::set_permissions(&copied_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let copied_meta = std::fs::metadata(&copied_bin).unwrap();
 
-    let mut child = loop {
+    let started = Instant::now();
+    let _child = loop {
         match StdCommand::new(&copied_bin)
             .arg("--exact")
             .arg("linux_verify_app_peer_rejects_relative_symlink_mismatch_and_deleted_exe")
@@ -563,18 +638,21 @@ async fn linux_verify_app_peer_rejects_relative_symlink_mismatch_and_deleted_exe
             .arg("--quiet")
             .env("ATRIUM_ADV_DELETED_PEER_SUBPROCESS", "1")
             .env("ATRIUM_ADV_DELETED_PEER_SOCK", &sock_path)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(c) => break c,
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            Ok(c) => break KillOnDrop(c),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < PATIENCE =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => panic!("spawn copied test binary: {e:?}"),
         }
     };
-    let _child_guard = KillPidOnDrop(child.id());
 
     let (peer_stream, _) = tokio_listener.accept().await.expect("accept child");
     std::fs::remove_file(&copied_bin).expect("unlink running child binary");
@@ -610,9 +688,6 @@ async fn linux_verify_app_peer_rejects_relative_symlink_mismatch_and_deleted_exe
         matches!(&lookalike_err, PeerError::NotApp(msg) if msg.contains("inode does not match")),
         "expected inode mismatch on lookalike (deleted) file, got {lookalike_err:?}"
     );
-
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[test]

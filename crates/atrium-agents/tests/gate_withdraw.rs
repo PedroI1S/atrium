@@ -14,21 +14,62 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atrium_agents::claude::{ClaudeAdapter, ClaudeOptions};
-use atrium_agents::codex::{CodexAdapter, CodexOptions};
+use atrium_agents::codex::{CodexAdapter, CodexNormalizer, CodexOptions};
 use atrium_agents::{
-    AgentAdapter, ApprovalTicket, BoxFuture, GateDecision, PermissionPolicy, Session,
-    SessionConfig, ToolCheck, ToolGate, Transport,
+    AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, GateDecision, Normalizer,
+    PermissionPolicy, Session, SessionConfig, ToolCheck, ToolGate, Transport,
 };
 use atrium_core::policy::{Ledger, SessionGate, SessionGateConfig, StoreRules};
 use atrium_core::store::{SqliteStore, StoreOptions};
 use atrium_core::{NewThread, Signal, Store};
-use atrium_protocol::agent::{AgentEvent, Provider, SessionCommand};
+use atrium_host::supervise::{ProcessIdentity, kill_recorded};
+use atrium_protocol::agent::{AgentEvent, MessageBody, Provider, SessionCommand};
 use atrium_protocol::policy::Preset;
 use atrium_protocol::thread::{Location, ThreadId};
 
 use common::fake_bin;
 
-fn scratch(name: &str) -> PathBuf {
+/// How long a test waits for something that is bound to happen.
+const SOON: Duration = Duration::from_secs(60);
+/// What the Codex adapter holds back beyond the event channel before it stops
+/// reading Codex (`PENDING_LIMIT` in `src/codex/adapter.rs`).
+const PENDING_LIMIT: usize = 4096;
+
+/// A folder of this test's own, removed on drop.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Stops the session's fake if the test fails: `kill_recorded` signals only a
+/// process that is still the recorded one.
+struct KillGroupOnFailure(ProcessIdentity);
+
+impl KillGroupOnFailure {
+    fn of(session: &Session) -> Self {
+        Self(session.process.clone().expect("the session has a process"))
+    }
+}
+
+impl Drop for KillGroupOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = kill_recorded(&self.0);
+        }
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
@@ -38,7 +79,7 @@ fn scratch(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 struct SpyGate {
@@ -157,17 +198,11 @@ impl ToolGate for SpyGate {
 }
 
 struct RealLedger {
-    dir: PathBuf,
     store: Arc<SqliteStore>,
     thread: ThreadId,
     inc: u32,
     gate: Arc<SpyGate>,
-}
-
-impl Drop for RealLedger {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
+    _dir: Scratch,
 }
 
 impl RealLedger {
@@ -252,11 +287,11 @@ impl RealLedger {
         };
         (
             Self {
-                dir,
                 store,
                 thread: s.thread_id,
                 inc,
                 gate,
+                _dir: dir,
             },
             hold,
         )
@@ -277,10 +312,9 @@ fn say(text: &str) -> SessionCommand {
 
 async fn next_matching(
     session: &mut Session,
-    secs: u64,
     pred: impl Fn(&AgentEvent) -> bool,
 ) -> Vec<AgentEvent> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let deadline = tokio::time::Instant::now() + SOON;
     let mut out = Vec::new();
     loop {
         let ev = tokio::time::timeout_at(deadline, session.events.recv())
@@ -295,15 +329,57 @@ async fn next_matching(
     }
 }
 
+/// Ends the session. An adapter sends `SessionEnded` after its last
+/// withdrawals, so a test may look at the ledger once this returns.
 async fn shutdown(mut session: Session) {
     let _ = session.commands.send(SessionCommand::Shutdown).await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_secs(2), session.events.recv()).await {
-            Ok(Some(env)) if matches!(env.event, AgentEvent::SessionEnded { .. }) => return,
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => return,
+    next_matching(&mut session, |e| {
+        matches!(e, AgentEvent::SessionEnded { .. })
+    })
+    .await;
+}
+
+fn approval_shown(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::ApprovalRequested { .. })
+}
+
+fn turn_done(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::TurnCompleted { .. })
+}
+
+/// A session whose fake asks for a tool call and gives it up 300 ms later,
+/// with the approval already open. `over` is the event that shows the end.
+///
+/// On a busy machine the gate can need longer than that to open the approval,
+/// or the adapter sees the request and its end together and never asks: such
+/// a session shows nothing about an open approval, and another is started.
+async fn given_up_with_the_approval_open(
+    name: &str,
+    mode: &str,
+    over: impl Fn(&AgentEvent) -> bool,
+) -> (Scratch, RealLedger, Session, KillGroupOnFailure) {
+    let trying = Instant::now();
+    loop {
+        let dir = scratch(name);
+        let ledger = RealLedger::new(Provider::Claude, &dir, Preset::Careful).await;
+        let mut session = ClaudeAdapter::new(claude_opts())
+            .start(
+                claude_config(&dir, mode, ledger.gate.clone()),
+                Transport::Local,
+            )
+            .await
+            .unwrap();
+        let guard = KillGroupOnFailure::of(&session);
+        session.commands.send(say("go")).await.unwrap();
+        let seen = next_matching(&mut session, &over).await;
+        if seen.iter().any(approval_shown) {
+            return (dir, ledger, session, guard);
         }
+        shutdown(session).await;
+        assert!(
+            trying.elapsed() < SOON,
+            "{name}: no approval was open when the request was given up"
+        );
     }
 }
 
@@ -332,6 +408,8 @@ fn claude_config(dir: &Path, mode: &str, gate: Arc<dyn ToolGate>) -> SessionConf
 fn claude_opts() -> ClaudeOptions {
     ClaudeOptions {
         managed_settings: Some(vec![]),
+        // Also how long the adapter waits for a withdrawal before it goes on.
+        gate_deadline: SOON,
         ..ClaudeOptions::default()
     }
 }
@@ -361,6 +439,7 @@ fn codex_opts(dir: &Path) -> CodexOptions {
     CodexOptions {
         user_dir: Some(dir.join("empty-codex-home")),
         system_dir: Some(dir.join("empty-codex-system")),
+        withdraw_timeout: Some(SOON),
         ..CodexOptions::default()
     }
 }
@@ -368,50 +447,38 @@ fn codex_opts(dir: &Path) -> CodexOptions {
 #[tokio::test]
 async fn claude_adapter_withdraws_cancelled_and_turn_ended_requests() {
     // 1. Provider cancels an open `can_use_tool` request (`control_cancel_request`).
-    let dir = scratch("claude-cancel");
-    let ledger = RealLedger::new(Provider::Claude, &dir, Preset::Careful).await;
-    let mut session = ClaudeAdapter::new(claude_opts())
-        .start(
-            claude_config(&dir, "canuse-cancel", ledger.gate.clone()),
-            Transport::Local,
-        )
-        .await
-        .unwrap();
-    session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::RequestResolved { .. })
-    })
-    .await;
-    let asked = ledger.gate.asked();
-    let withdrawn = ledger.gate.withdrawn();
-    assert_eq!(asked.len(), 1);
-    assert_eq!(withdrawn, asked);
-    assert_eq!(ledger.open_count().await, 0);
-    shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
+    //    The fake's next words show that the adapter is past the cancellation.
+    {
+        let (_dir, ledger, session, _guard) =
+            given_up_with_the_approval_open("claude-cancel", "canuse-cancel", |e| {
+                matches!(e, AgentEvent::MessageCompleted {
+                    body: MessageBody::Inline { text }, ..
+                } if text == "after-cancel")
+            })
+            .await;
+        let asked = ledger.gate.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            ledger.gate.withdrawn(),
+            asked,
+            "a cancelled request must be withdrawn"
+        );
+        assert_eq!(ledger.open_count().await, 0);
+        shutdown(session).await;
+    }
 
     // 2. Turn ends (`result`) while a `can_use_tool` Ask is still pending.
-    let dir = scratch("claude-result");
-    let ledger = RealLedger::new(Provider::Claude, &dir, Preset::Careful).await;
-    let mut session = ClaudeAdapter::new(claude_opts())
-        .start(
-            claude_config(&dir, "canuse-result", ledger.gate.clone()),
-            Transport::Local,
-        )
-        .await
-        .unwrap();
-    session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::TurnCompleted { .. })
-    })
-    .await;
+    let (_dir, ledger, session, _guard) =
+        given_up_with_the_approval_open("claude-result", "canuse-result", turn_done).await;
     let asked = ledger.gate.asked();
-    let withdrawn = ledger.gate.withdrawn();
     assert_eq!(asked.len(), 1);
-    assert_eq!(withdrawn, asked);
+    assert_eq!(
+        ledger.gate.withdrawn(),
+        asked,
+        "a request must be withdrawn when its turn ends"
+    );
     assert_eq!(ledger.open_count().await, 0);
     shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -425,13 +492,11 @@ async fn claude_adapter_withdraws_unmatched_hook_ask_when_input_changes() {
         )
         .await
         .unwrap();
+    let _guard = KillGroupOnFailure::of(&session);
     session.commands.send(say("go")).await.unwrap();
     // Wait until the second Ask (for the changed `can_use_tool`) is emitted:
     // the unmatched hook Ask ticket must already have been withdrawn.
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::ApprovalRequested { .. })
-    })
-    .await;
+    next_matching(&mut session, approval_shown).await;
     let asked = ledger.gate.asked();
     assert_eq!(asked.len(), 2, "expected hook Ask + can_use_tool Ask");
     let withdrawn = ledger.gate.withdrawn();
@@ -445,7 +510,6 @@ async fn claude_adapter_withdraws_unmatched_hook_ask_when_input_changes() {
     // Interrupt/shutdown withdraws the remaining open approval too.
     shutdown(session).await;
     assert_eq!(ledger.open_count().await, 0);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -459,28 +523,25 @@ async fn codex_adapter_withdraws_interrupted_approval_and_question_and_saturatio
         .start(cfg, Transport::Local)
         .await
         .unwrap();
+    let _guard = KillGroupOnFailure::of(&session);
     session.commands.send(say("go")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::ApprovalRequested { .. })
-    })
-    .await;
+    next_matching(&mut session, approval_shown).await;
     assert_eq!(ledger.open_count().await, 1);
     session
         .commands
         .send(SessionCommand::Interrupt)
         .await
         .unwrap();
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::TurnCompleted { .. })
-    })
-    .await;
+    next_matching(&mut session, turn_done).await;
     let asked = ledger.gate.asked();
-    let withdrawn = ledger.gate.withdrawn();
     assert_eq!(asked.len(), 1);
-    assert_eq!(withdrawn, asked);
+    assert_eq!(
+        ledger.gate.withdrawn(),
+        asked,
+        "an interrupted turn's approval must be withdrawn"
+    );
     assert_eq!(ledger.open_count().await, 0);
     shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 
     // 2. Interrupted turn with an open question.
     let dir = scratch("codex-interrupt-question");
@@ -492,8 +553,9 @@ async fn codex_adapter_withdraws_interrupted_approval_and_question_and_saturatio
         )
         .await
         .unwrap();
+    let _guard = KillGroupOnFailure::of(&session);
     session.commands.send(say("ask")).await.unwrap();
-    next_matching(&mut session, 10, |e| {
+    next_matching(&mut session, |e| {
         matches!(e, AgentEvent::QuestionAsked { .. })
     })
     .await;
@@ -503,17 +565,16 @@ async fn codex_adapter_withdraws_interrupted_approval_and_question_and_saturatio
         .send(SessionCommand::Interrupt)
         .await
         .unwrap();
-    next_matching(&mut session, 10, |e| {
-        matches!(e, AgentEvent::TurnCompleted { .. })
-    })
-    .await;
+    next_matching(&mut session, turn_done).await;
     let asked = ledger.gate.asked();
-    let withdrawn = ledger.gate.withdrawn();
     assert_eq!(asked.len(), 1);
-    assert_eq!(withdrawn, asked);
+    assert_eq!(
+        ledger.gate.withdrawn(),
+        asked,
+        "an interrupted turn's question must be withdrawn"
+    );
     assert_eq!(ledger.open_count().await, 0);
     shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 
     // 3. Saturation (`flood-then-ask`) opens tickets then declines them on
     //    saturation: must withdraw so no ledger slot leaks.
@@ -521,49 +582,59 @@ async fn codex_adapter_withdraws_interrupted_approval_and_question_and_saturatio
     let (ledger, hold) = RealLedger::holding(Provider::Codex, &dir, Preset::Careful).await;
     let mut cfg = codex_config(&dir, "flood-then-ask", ledger.gate.clone());
     cfg.env.push(("FAKE_FLOOD_COUNT".into(), "5500".into()));
-    let stdout_count = Arc::new(AtomicUsize::new(0));
-    let sc = stdout_count.clone();
+    // A normalizer of the test's own sees the same inputs as the adapter, and
+    // counts the events they make.
+    let made = Arc::new(AtomicUsize::new(0));
+    let count = made.clone();
+    let normalizer = Mutex::new(CodexNormalizer::new());
     let mut options = codex_opts(&dir);
-    options.tap = Some(Arc::new(move |input: &atrium_agents::AdapterInput, _ms| {
-        if matches!(input, atrium_agents::AdapterInput::Stdout { .. }) {
-            sc.fetch_add(1, Ordering::AcqRel);
-        }
+    options.tap = Some(Arc::new(move |input: &AdapterInput, _ms| {
+        let events = normalizer.lock().unwrap().on_input(input);
+        count.fetch_add(events.len(), Ordering::AcqRel);
     }));
     let session = CodexAdapter::with_options(options)
         .start(cfg, Transport::Local)
         .await
         .unwrap();
+    let _guard = KillGroupOnFailure::of(&session);
     session.commands.send(say("flood")).await.unwrap();
-    let wait_end = Instant::now() + Duration::from_secs(5);
-    while (session.events.len() < session.events.max_capacity()
+    // Full: every event the adapter can hold has been made, and none was read.
+    let full = PENDING_LIMIT + session.events.max_capacity();
+    let wait_end = Instant::now() + SOON;
+    while session.events.len() < session.events.max_capacity()
         || hold.2.load(Ordering::Acquire) < 2
-        || stdout_count.load(Ordering::Acquire) < 4096 + session.events.max_capacity() + 5)
-        && Instant::now() < wait_end
+        || made.load(Ordering::Acquire) < full
     {
+        assert!(
+            Instant::now() < wait_end,
+            "never full: {} of {full} events made, {} queued, {} gates started",
+            made.load(Ordering::Acquire),
+            session.events.len(),
+            hold.2.load(Ordering::Acquire)
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(session.events.len(), session.events.max_capacity());
     assert_eq!(hold.2.load(Ordering::Acquire), 2);
     hold.0.store(true, Ordering::Release);
     hold.1.notify_waiters();
 
     // Wait until both tickets were opened and withdrawn without draining `events`.
-    let wait_withdraw = Instant::now() + Duration::from_secs(5);
-    while (ledger.gate.asked().len() < 2 || ledger.gate.withdrawn().len() < 2)
-        && Instant::now() < wait_withdraw
-    {
+    let wait_withdraw = Instant::now() + SOON;
+    loop {
+        let asked = ledger.gate.asked();
+        let withdrawn = ledger.gate.withdrawn();
+        if asked.len() == 2
+            && asked.iter().all(|id| withdrawn.contains(id))
+            && ledger.open_count().await == 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_withdraw,
+            "both opened tickets must be withdrawn on saturation: opened {asked:?}, \
+             withdrawn {withdrawn:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let asked = ledger.gate.asked();
-    let withdrawn = ledger.gate.withdrawn();
-    assert_eq!(asked.len(), 2);
-    for id in &asked {
-        assert!(
-            withdrawn.contains(id),
-            "opened ticket {id} must be withdrawn on saturation: {withdrawn:?}"
-        );
-    }
-    assert_eq!(ledger.open_count().await, 0);
     shutdown(session).await;
-    let _ = fs::remove_dir_all(&dir);
 }

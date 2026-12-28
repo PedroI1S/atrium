@@ -118,3 +118,104 @@ describe("ages", () => {
     expect(ageLabel(t, t - 1000)).toBe("now");
   });
 });
+
+it("updates terminals, marks the snapshot complete and clears stale workspace state on resync", () => {
+  const terminal = {
+    terminal_id: "t1", worktree_id: "w1", thread_id: null, state: { type: "running" as const }, created_at_ms: 0,
+  };
+  let s = reduce(initialDaemonState(), { type: "terminal_updated", terminal });
+  expect(s.terminals.t1).toEqual(terminal);
+  expect(s.workspacesSynced).toBe(false);
+  s = reduce(s, { type: "workspaces_synced" });
+  expect(s.workspacesSynced).toBe(true);
+  s = reduce(s, { type: "worktree_removed", worktree_id: "w1" });
+  expect(s.terminals).toEqual({});
+  s = reduce(s, { type: "terminal_updated", terminal });
+  s = reduce(s, { type: "workspaces_reset" });
+  expect(s.terminals).toEqual({});
+  expect(s.workspacesSynced).toBe(false);
+});
+
+it("keeps bounded finished history while preserving running items", () => {
+  let state = initialDaemonState();
+  for (let i = 0; i < 35; ++i) {
+    state = reduce(state, {
+      type: "terminal_updated",
+      terminal: {
+        terminal_id: String(i), worktree_id: "wt", created_at_ms: i, thread_id: null,
+        state: i === 0 ? { type: "running" } : { type: "exited", code: 0, end: "closed", cleanup: "verified" },
+      },
+    });
+    state = reduce(state, {
+      type: "git_op_updated",
+      op: {
+        op_id: String(i), worktree_id: "wt", kind: "commit", started_at_ms: i,
+        finished_at_ms: i === 0 ? null : i,
+        state: i === 0 ? { type: "running" } : { type: "finished", outcome: { type: "committed", commit: "abc" } },
+      },
+    });
+  }
+  expect(Object.keys(state.terminals)).toHaveLength(33);
+  expect(Object.keys(state.gitOps)).toHaveLength(21);
+  expect(state.terminals[0]?.state.type).toBe("running");
+  expect(state.gitOps[0]?.state.type).toBe("running");
+  expect(state.terminals[1]).toBeUndefined();
+  expect(state.gitOps[1]).toBeUndefined();
+});
+
+it("distinguishes an empty snapshot from an unsynced connection", () => {
+  const synced = reduce(initialDaemonState(), { type: "workspaces_synced" });
+  const reset = reduce(synced, { type: "workspaces_reset" });
+  expect(synced.workspaces).toEqual(reset.workspaces);
+  expect(synced.workspacesSynced).toBe(true);
+  expect(reset.workspacesSynced).toBe(false);
+});
+
+it("limits finished checks by sequence and git operations by start time per worktree", () => {
+  let s = initialDaemonState();
+  for (const tree of ["a", "b"]) {
+    for (let i = 22; i >= 0; i--) {
+      const id = tree + i;
+      s = reduce(s, { type: "check_run_updated", run: {
+        run_id: id, worktree_id: tree, workspace_id: "w", seq: i, thread_id: null, trigger: { type: "manual" },
+        state: i ? { type: "finished", outcome: { type: "passed" } } : { type: "queued" },
+        results: [], complete: !!i, config_sha256: "", slot: null, changed_during_run: null,
+        cleanup: null, queued_at_ms: 0, started_at_ms: null, finished_at_ms: i ? 50 - i : null,
+      } });
+      s = reduce(s, { type: "git_op_updated", op: {
+        op_id: id, worktree_id: tree, kind: "commit", started_at_ms: i, finished_at_ms: i ? 50 - i : null,
+        state: i ? { type: "finished", outcome: { type: "committed", commit: "abc" } } : { type: "running" },
+      } });
+    }
+  }
+  for (const history of [s.checkRuns, s.gitOps]) {
+    expect(Object.keys(history)).toHaveLength(42);
+    for (const tree of ["a", "b"]) {
+      expect(history[tree + 0]).toBeDefined();
+      expect(history[tree + 2]).toBeUndefined();
+      expect(history[tree + 3]).toBeDefined();
+    }
+  }
+});
+
+it("removes a workspace's trees and terminals and only the named block", () => {
+  let s = initialDaemonState();
+  for (const id of ["a", "b"]) {
+    s = reduce(s, { type: "worktree_updated", worktree: {
+      worktree_id: id, workspace_id: id, root_id: "r", path: "/", kind: "main", state: { type: "ready" },
+      branch: null, head: null, base: null, git: null, checks: null, threads: [], updated_at_ms: 0,
+    } });
+    s = reduce(s, { type: "terminal_updated", terminal: {
+      terminal_id: id, worktree_id: id, thread_id: null, state: { type: "running" }, created_at_ms: 0,
+    } });
+    s = reduce(s, { type: "block_updated", block: {
+      block_id: id, since_ms: 0, resource: { type: "root", root_id: "r" }, kind: { type: "lock_file", path: "lock" },
+    } });
+  }
+  s = reduce(s, { type: "workspace_removed", workspace_id: "a" });
+  expect(Object.keys(s.worktrees)).toEqual(["b"]);
+  expect(Object.keys(s.terminals)).toEqual(["b"]);
+  expect(Object.keys(s.blocks)).toHaveLength(2);
+  s = reduce(s, { type: "block_removed", block_id: "b" });
+  expect(Object.keys(s.blocks)).toEqual(["a"]);
+});

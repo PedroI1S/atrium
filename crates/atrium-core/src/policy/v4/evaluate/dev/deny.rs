@@ -34,7 +34,7 @@ use crate::policy::v4::paths::sensitive::{
 };
 
 use super::shell::{self, Unit, base, own};
-use super::words::{self, CwdState, Role, Use, Walk, WalkOpts, lexical_resolve};
+use super::words::{self, CwdState, Role, Use, Walk, WalkOpts, Words, lexical_resolve};
 use super::{spent, spent_alloc, strings_bytes};
 
 pub(super) const MAX_BYTES: usize = 128 * 1024;
@@ -886,6 +886,12 @@ fn unknown_tok_dangerous(
 /// and whose words may be dangerous. `dev` asked everywhere for it; §2 keeps
 /// that ("Exhausted asks everywhere, as on `dev` for … K9"), so the
 /// best-effort pass records it as an Exhausted part (P5 round 4).
+///
+/// A reading was left out, so its words are judged here as they are written,
+/// and a word that a reading could turn into another one is dangerous
+/// whatever it spells (issue 48, review round 2: `"sudo id"` behind many
+/// `-S`; `could_hide_a_command`). `dev`'s names are then looked for in words
+/// that every reading sees whole.
 fn unknown_words_could_be_dangerous(
     invocations: &[shell::UnboundedUnknown],
     cwd: &Path,
@@ -894,57 +900,56 @@ fn unknown_words_could_be_dangerous(
     m: &mut ComputeBudget,
 ) -> bool {
     invocations.iter().any(|inv| {
-        let words = &inv.words;
-        let is_script_or_flock = words
-            .first()
-            .is_some_and(|w| matches!(&*base(w, m), "script" | "flock"));
-        (1..words.len()).any(|i| {
-            let w = &words[i];
-            if unknown_tok_dangerous(w, cwd, home, s, inv.piped, m) {
-                return true;
-            }
-            if let Some((_, val)) = w.split_once('=')
-                && val
-                    .split_whitespace()
-                    .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
-            {
-                return true;
-            }
-            if w.starts_with('-') && !w.starts_with("--") {
-                for flag in ['C', 'S'] {
-                    // `w` starts with the one-byte `-`, and `pos` is the
-                    // byte index of a one-byte flag letter
-                    if let Some(pos) = w[1..].find(flag) {
-                        let after = &w[1 + pos + 1..];
-                        if after
-                            .split_whitespace()
-                            .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-            // Separate argument word after -S/--split-string, -C/--chdir, or script/flock -c/--command.
-            let takes_split_arg = (w.starts_with("--")
-                && !w.contains('=')
-                && w.len() >= 3
-                && ("--split-string".starts_with(w.as_str())
-                    || "--chdir".starts_with(w.as_str())
-                    || (is_script_or_flock && "--command".starts_with(w.as_str()))))
-                || (w.starts_with('-')
-                    && !w.starts_with("--")
-                    && (w.ends_with(['S', 'C']) || (is_script_or_flock && w.ends_with('c'))));
-            if takes_split_arg
-                && let Some(next) = words.get(i + 1)
-                && next
-                    .split_whitespace()
-                    .any(|t| unknown_tok_dangerous(t, cwd, home, s, inv.piped, m))
-            {
-                return true;
-            }
-            false
+        inv.words.iter().skip(1).any(|w| {
+            // (a spent budget asks anyway)
+            !spent(m, w.len())
+                && (could_hide_a_command(w)
+                    || unknown_tok_dangerous(w, cwd, home, s, inv.piped, m)
+                    || w.split_once('=').is_some_and(|(_, val)| {
+                        unknown_tok_dangerous(val, cwd, home, s, inv.piped, m)
+                    }))
         })
+    })
+}
+
+/// Whether a reading of a wrapper's words could make another word of `w`, so
+/// that `w` as written doesn't show the command (issue 48, review round 2).
+/// A reading splits, unquotes or expands a text (`env -S`, `script -c`), or
+/// takes a value out of an option:
+/// - anything but letters, digits and the punctuation of plain names and
+///   paths may do something to a shell or to `env -S`: spaces, quotes, `\`
+///   (`\_`, `\t` and `\c` too), `$`, `#`, operators, globs;
+/// - `env` reads what `-S` and `-C` give it again, once for each of them, so
+///   those options count by themselves, in any cluster and by any prefix of
+///   their long names;
+/// - so does a short option with more than digits behind its letter: that may
+///   be its value (`-csudo`, `-f.npmrc`);
+/// - what follows the `=` of a long option may be an option of its own
+///   (`Opt::Split`: `script --quiet=-csudo f`), so the last two points hold
+///   for it too, and a long option with a `=` there counts by itself
+///   (`--quiet=--command=sudo`). The value of an assignment (`CFLAGS=-Wall`)
+///   is never read as an option.
+///
+/// The caller looks for `dev`'s names in what follows a `=`.
+fn could_hide_a_command(w: &str) -> bool {
+    w.contains(|c: char| !(c.is_alphanumeric() || "-_./:,=+@%".contains(c)))
+        || option_could_hide_a_command(w)
+}
+
+/// The part of [`could_hide_a_command`] about options.
+fn option_could_hide_a_command(w: &str) -> bool {
+    if let Some(long) = w.strip_prefix("--") {
+        let (name, val) = long.split_once('=').unwrap_or((long, ""));
+        return (!name.is_empty()
+            && ["split-string", "chdir"]
+                .iter()
+                .any(|n| n.starts_with(name)))
+            // (so this looks behind one `=` at most)
+            || (val.starts_with("--") && val.contains('='))
+            || option_could_hide_a_command(val);
+    }
+    w.strip_prefix('-').is_some_and(|flags| {
+        flags.contains(['S', 'C']) || flags.chars().skip(1).any(|c| !c.is_ascii_digit())
     })
 }
 
@@ -978,6 +983,29 @@ pub(super) fn analyze_line(
     literal: bool,
     m: &mut ComputeBudget,
 ) -> Analysis {
+    let a = lex_line(line, start, Some((home, s)), literal, m);
+    if a.overflow {
+        return a;
+    }
+    let opts = WalkOpts {
+        fixed_cwd: false,
+        literal_tilde: literal,
+        words: Words::All,
+    };
+    let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
+    finish(a, walk, m)
+}
+
+/// [`analyze_line`]'s units and raw text, before any word is read or any
+/// directory followed. `unknown`: what the unknown wrappers' words are
+/// checked against (`Analysis::unbounded_unknown_dangerous`), if they are.
+pub(super) fn lex_line(
+    line: &str,
+    start: &Path,
+    unknown: Option<(&Path, &Sensitive)>,
+    literal: bool,
+    m: &mut ComputeBudget,
+) -> Analysis {
     let mut a = Analysis {
         start: start.to_path_buf(),
         ..Analysis::default()
@@ -988,7 +1016,9 @@ pub(super) fn analyze_line(
         return a;
     }
     let l = shell::lex(line, m);
-    if !l.unbounded_unknown_words.is_empty() {
+    if let Some((home, s)) = unknown
+        && !l.unbounded_unknown_words.is_empty()
+    {
         a.unbounded_unknown_dangerous =
             unknown_words_could_be_dangerous(&l.unbounded_unknown_words, start, home, s, m);
     }
@@ -1000,12 +1030,7 @@ pub(super) fn analyze_line(
     if !literal {
         drop_marks(&mut a.units, m);
     }
-    let opts = WalkOpts {
-        fixed_cwd: false,
-        literal_tilde: literal,
-    };
-    let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
-    finish(a, walk, m)
+    a
 }
 
 /// D-212 (M1-52 round 21): on a call read in full, `dev` adds no
@@ -1018,6 +1043,71 @@ fn drop_marks(units: &mut [Unit], m: &mut ComputeBudget) {
     }
 }
 
+impl Analysis {
+    /// Whether a walk that followed the `cd`s placed every unit (M1-67).
+    pub(super) fn is_placed(&self) -> bool {
+        !self.fixed_cwd && self.unit_cwd.len() == self.units.len()
+    }
+}
+
+/// Raw texts alone, with no units and no words (M1-67).
+pub(super) fn raw_only(raw: Vec<String>, start: &Path) -> Analysis {
+    Analysis {
+        raw,
+        start: start.to_path_buf(),
+        ..Analysis::default()
+    }
+}
+
+/// How [`read_again`] reads the units of a text (M1-67).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// The commands alone, following no `cd`: what they do wherever they
+    /// run.
+    Commands,
+    /// The commands, each where the text's `cd`s leave it.
+    CommandsInPlace,
+    /// Their words as paths, but not the values inside a short-option
+    /// cluster: only a word that names the same path wherever it is read.
+    Words,
+    /// Those words, each where `CommandsInPlace` found its command.
+    WordsInPlace,
+}
+
+/// The units of `a` read again as `r` says, without lexing them or following
+/// their `cd`s again, and without the raw text (M1-67). `WordsInPlace` is
+/// only for a whole `CommandsInPlace` (`Analysis::is_placed`).
+pub(super) fn read_again(
+    a: Analysis,
+    home: &Path,
+    literal: bool,
+    r: Reading,
+    m: &mut ComputeBudget,
+) -> Analysis {
+    let (unit_cwd, unknown) = (a.unit_cwd, a.cwd_unknown);
+    let mut a = Analysis {
+        units: a.units,
+        start: a.start,
+        ..Analysis::default()
+    };
+    a.fixed_cwd = matches!(r, Reading::Commands | Reading::Words);
+    let opts = WalkOpts {
+        fixed_cwd: a.fixed_cwd,
+        literal_tilde: literal && !a.fixed_cwd,
+        words: if matches!(r, Reading::Words | Reading::WordsInPlace) {
+            Words::NoClusters
+        } else {
+            Words::Skip
+        },
+    };
+    let walk = if r == Reading::WordsInPlace {
+        words::walk_words(&a.units, unit_cwd, unknown, home, &resolve, opts, m)
+    } else {
+        words::walk(&a.units, &a.start, home, &resolve, opts, m)
+    };
+    finish(a, walk, m)
+}
+
 /// The same analysis over units given by the caller (P1's tolerant units,
 /// converted), with no raw text: see `WalkOpts::fixed_cwd`. (On a call read
 /// in full the caller dropped the units' marks, D-212, D-213.)
@@ -1025,6 +1115,7 @@ pub(super) fn analyze_units(
     units: Vec<Unit>,
     start: &Path,
     home: &Path,
+    words: Words,
     m: &mut ComputeBudget,
 ) -> Analysis {
     let mut a = Analysis {
@@ -1042,6 +1133,7 @@ pub(super) fn analyze_units(
     let opts = WalkOpts {
         fixed_cwd: true,
         literal_tilde: false,
+        words,
     };
     let walk: Walk = words::walk(&a.units, start, home, &resolve, opts, m);
     finish(a, walk, m)
@@ -2092,18 +2184,8 @@ impl Sensitive {
         }
         let home_ssh = format!("{}/.ssh/", self.home);
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
-            let mut rest = t.as_str();
-            loop {
-                if spent(m, 2 * rest.len() + anchor.len()) {
-                    return None;
-                }
-                let Some(i) = rest.find(anchor) else { break };
-                // `i` is where `anchor` starts and `anchor` is whole
-                // chars, so `i + anchor.len()` is a char boundary
-                rest = &rest[i + anchor.len()..];
-                if Self::ssh_private_at(rest) {
-                    return Some("credential-read");
-                }
+            if Self::raw_ssh_names(&t, anchor, true, m)? > 0 {
+                return Some("credential-read");
             }
         }
         None
@@ -2123,34 +2205,57 @@ impl Sensitive {
         )
     }
 
-    /// The `~/.ssh/` names `raw_hit` reads after `anchor` in `t` (already
-    /// normal), counted: a private key's name, not a public or readable
-    /// file. Charged as `raw_hit` charges; `None` once spent.
-    fn raw_ssh_names(t: &str, anchor: &str, m: &mut ComputeBudget) -> Option<usize> {
+    /// The `~/.ssh/` names after `anchor` in `t` (already normal), counted:
+    /// a private key's name, not a public or readable file. With `first` it
+    /// stops at the first one. `None` once the budget is spent.
+    ///
+    /// The text is read once for all its names (issue 48): the look for
+    /// `anchor` is charged first, the bytes after the first name (the rest
+    /// of the look, and where each name ends) when that name isn't enough,
+    /// and each name after that by itself.
+    fn raw_ssh_names(t: &str, anchor: &str, first: bool, m: &mut ComputeBudget) -> Option<usize> {
+        if spent(m, 2 * t.len() + anchor.len()) {
+            return None;
+        }
         let mut n = 0;
-        let mut rest = t;
-        loop {
-            if spent(m, 2 * rest.len() + anchor.len()) {
+        let mut from = 0;
+        let mut ends = [0; 2];
+        let mut rest_charged = false;
+        while let Some(i) = t[from..].find(anchor) {
+            // `i` is where `anchor` starts and `anchor` is whole chars, so
+            // `from` is a char boundary
+            from += i + anchor.len();
+            if Self::ssh_private_at(t, from, &mut ends) {
+                n += 1;
+                if first {
+                    return Some(n);
+                }
+            }
+            let rest = if rest_charged {
+                0
+            } else {
+                2 * (t.len() - from)
+            };
+            rest_charged = true;
+            if spent(m, rest + anchor.len()) {
                 return None;
             }
-            let Some(i) = rest.find(anchor) else {
-                return Some(n);
-            };
-            rest = &rest[i + anchor.len()..];
-            if Self::ssh_private_at(rest) {
-                n += 1;
-            }
         }
+        Some(n)
     }
 
-    /// Whether the name at the start of `rest` (just after a `~/.ssh/`
-    /// anchor) is a private key's, not a public or readable file. The name
-    /// is read twice, ending at a blank or ``; | & ) ` `` and also at `< > (`
-    /// (M1-57 round 2, review round 1, finding 4: `id_rsa<.pub` is
-    /// `id_rsa` read from `.pub`), and either private reading counts, so
-    /// the second reading only adds hits (`~/.ssh/(id_rsa)` stays one).
-    /// Borrows `rest`, allocating nothing; the callers charge reading it.
-    fn ssh_private_at(rest: &str) -> bool {
+    /// Whether the name at `start` in `t` (just after a `~/.ssh/` anchor) is
+    /// a private key's, not a public or readable file. The name is read
+    /// twice, ending at a blank or ``; | & ) ` `` and also at `< > (` (M1-57
+    /// round 2, review round 1, finding 4: `id_rsa<.pub` is `id_rsa` read
+    /// from `.pub`), and either private reading counts, so the second
+    /// reading only adds hits (`~/.ssh/(id_rsa)` stays one). Allocates
+    /// nothing; the caller charges reading it.
+    ///
+    /// `ends` holds where each reading of the name before this one ended
+    /// (zeros at first). A name that starts inside that one ends where it
+    /// did, so names read in the text's order read each byte once.
+    fn ssh_private_at(t: &str, start: usize, ends: &mut [usize; 2]) -> bool {
         let private = |name: &str| {
             !name.is_empty()
                 && !(name.ends_with(".pub")
@@ -2158,15 +2263,18 @@ impl Sensitive {
                     || name == "config"
                     || name == "authorized_keys")
         };
-        let end = |more: bool| {
-            rest.find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, ';' | '|' | '&' | ')' | '`')
-                    || (more && matches!(c, '<' | '>' | '('))
-            })
-            .unwrap_or(rest.len())
-        };
-        private(&rest[..end(false)]) || private(&rest[..end(true)])
+        [false, true].into_iter().zip(ends).any(|(more, end)| {
+            if *end < start {
+                *end = t[start..]
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, ';' | '|' | '&' | ')' | '`')
+                            || (more && matches!(c, '<' | '>' | '('))
+                    })
+                    .map_or(t.len(), |i| start + i);
+            }
+            private(&t[start..*end])
+        })
     }
 
     /// D-210 (§6, §11 item 9): `raw_hit` on a call read in full, where a
@@ -2182,7 +2290,7 @@ impl Sensitive {
     /// whole text); otherwise only a pattern word holding a hitting form
     /// or anchor is read further, and each distinct one is looked for in
     /// the text once, its count kept.
-    fn raw_hit_outside(
+    pub(super) fn raw_hit_outside(
         &self,
         text: &str,
         patterns: &[String],
@@ -2212,7 +2320,7 @@ impl Sensitive {
         let home_ssh = format!("{}/.ssh/", self.home);
         let mut anchors: Vec<(&str, usize)> = vec![];
         for anchor in ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", home_ssh.as_str()] {
-            let n = Self::raw_ssh_names(&t, anchor, m)?;
+            let n = Self::raw_ssh_names(&t, anchor, false, m)?;
             if n > 0 {
                 if super::grow(&mut anchors, m) {
                     return None;
@@ -2279,8 +2387,8 @@ impl Sensitive {
         for (anchor, n) in anchors {
             let mut covered = 0usize;
             for (q, k) in &ps {
-                covered =
-                    covered.saturating_add(k.saturating_mul(Self::raw_ssh_names(q, anchor, m)?));
+                let names = Self::raw_ssh_names(q, anchor, false, m)?;
+                covered = covered.saturating_add(k.saturating_mul(names));
             }
             if n > covered {
                 return Some("credential-read");
@@ -2578,6 +2686,7 @@ const GREP_VAL_L: &[&str] = &[
     "max-count",
     "after-context",
     "before-context",
+    // only GNU `grep`'s takes the next word ([`grep_recursive`])
     "context",
     "directories",
     "devices",
@@ -2594,8 +2703,23 @@ const GREP_VAL_L: &[&str] = &[
 /// `-`, or `-R`/`--dereference-recursive` (which `dev` returned as `None`
 /// too). The caller (`recursive_reader`) bounds the work: `args` were
 /// charged by size.
+///
+/// macOS `grep` takes `--context[=NUM]`, GNU `--context NUM` (issue 28), so
+/// a line with a bare one is read as GNU reads it, as `dev` did, and then as
+/// macOS does: it searches recursively if either reading does. Two readings
+/// at most, each linear in the size charged.
 fn grep_recursive(args: &[String]) -> Option<bool> {
+    match grep_recursive_as(args, true)? {
+        (false, true) => grep_recursive_as(args, false).map(|(recursive, _)| recursive),
+        (recursive, _) => Some(recursive),
+    }
+}
+
+/// [`grep_recursive`] in one build's reading: whether a bare `--context`
+/// takes the next word. The second answer is whether one was read.
+fn grep_recursive_as(args: &[String], context_takes_next: bool) -> Option<(bool, bool)> {
     let mut recursive = false;
+    let mut bare_context = false;
     let mut i = 0;
     let mut dd = false;
     while i < args.len() {
@@ -2628,7 +2752,9 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
                 recursive = true;
             }
             if GREP_VAL_L.contains(&name) {
-                if !has_val {
+                let bare = !has_val && name == "context";
+                bare_context |= bare;
+                if !has_val && (!bare || context_takes_next) {
                     i += 1;
                 }
             } else if !GREP_BOOL_L.contains(&name) {
@@ -2656,7 +2782,7 @@ fn grep_recursive(args: &[String]) -> Option<bool> {
             }
         }
     }
-    Some(recursive)
+    Some((recursive, bare_context))
 }
 
 /// `dev`'s gate `tree_walker`: commands that copy or archive whole trees.
@@ -2893,7 +3019,7 @@ struct Ctx<'a> {
     units: Vec<UnitFacts<'a>>,
     /// `real_cwds`: per unit, `dev`'s cwds as P2 resolves them on disk
     /// (empty on a call read in full).
-    real: Vec<Vec<PathBuf>>,
+    real: Vec<Rc<Vec<PathBuf>>>,
     /// `Ctx::through_links`'s resolutions, each path (and reading: as a
     /// literal or as a glob) once.
     linked: std::cell::RefCell<[HashMap<PathBuf, Rc<[PathBuf]>>; 2]>,
@@ -2901,7 +3027,12 @@ struct Ctx<'a> {
     no_links: Rc<[PathBuf]>,
     /// `Ctx::at_start`: some unit of the text changes directory.
     moves: std::cell::OnceCell<bool>,
+    /// `Ctx::positions`, per unit asked for.
+    positions: std::cell::RefCell<HashMap<usize, Rc<Positions<'a>>>>,
 }
+
+/// Where each text stands among a unit's argv words.
+type Positions<'a> = HashMap<&'a str, Rc<Vec<usize>>>;
 
 /// D-217 sweep (M1-52 round 23; Neon round 22, finding 1): on a call not
 /// read in full, P2 follows no `cd` it can't model (D-201), while `dev`'s
@@ -2913,41 +3044,48 @@ struct Ctx<'a> {
 /// paths. Each distinct folder is resolved once (a table, its hashing and
 /// the escaped copy charged first; P2's resolution charges itself). Empty
 /// on a call read in full, under `fixed_cwd`, and without P2's resolver.
-fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<Vec<PathBuf>> {
+fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<Rc<Vec<PathBuf>>> {
     let Some(x) = facts.hooks.expand else {
         return vec![];
     };
     if facts.hooks.read_in_full || a.fixed_cwd {
         return vec![];
     }
-    // nothing to read (and nothing allocated) unless some unit may be in a
-    // folder other than the start (Neon round 23, finding 5): one look per
-    // candidate, charged first
-    let n: usize = a.unit_cwd.iter().map(|c| c.as_slice().len()).sum();
-    if spent(m, n + a.unit_cwd.len() + 1) {
+    // the units that run in the same directories share one list (M1-67):
+    // each list is read once, here and below
+    let key = |c: &CwdState| Rc::as_ptr(c.list());
+    let set = 2 * std::mem::size_of::<*const words::DirList>() + 1;
+    if spent(m, a.unit_cwd.len() + 1) || spent_alloc(m, a.unit_cwd.len() * set) {
         return vec![];
     }
-    // each comparison with the start reads up to the candidate's bytes
-    // (Neon round 24, finding 5)
-    let bytes: usize = a
-        .unit_cwd
-        .iter()
-        .flat_map(CwdState::as_slice)
-        .map(|p| p.as_os_str().len())
-        .sum();
-    if spent(m, bytes + n + 1)
-        || !a
-            .unit_cwd
-            .iter()
-            .any(|c| c.as_slice().iter().any(|p| *p != a.start))
-    {
+    let mut lists = HashSet::with_capacity(a.unit_cwd.len());
+    // nothing to read unless some unit may be in a folder other than the
+    // start (Neon round 23, finding 5): each comparison with the start reads
+    // up to the candidate's bytes, charged first (Neon round 24, finding 5)
+    let mut elsewhere = false;
+    for c in &a.unit_cwd {
+        if !lists.insert(key(c)) {
+            continue;
+        }
+        let bytes: usize = c.as_slice().iter().map(|p| p.as_os_str().len() + 1).sum();
+        if spent(m, bytes + 1) {
+            return vec![];
+        }
+        elsewhere = elsewhere || c.as_slice().iter().any(|p| *p != a.start);
+    }
+    if !elsewhere {
         return vec![];
     }
-    let mut out: Vec<Vec<PathBuf>> = vec![];
+    let mut out: Vec<Rc<Vec<PathBuf>>> = vec![];
+    let mut of_list: HashMap<*const words::DirList, Rc<Vec<PathBuf>>> = HashMap::new();
     let mut table: HashMap<&PathBuf, Vec<PathBuf>> = HashMap::new();
     for c in &a.unit_cwd {
         if super::grow(&mut out, m) {
             return out;
+        }
+        if let Some(v) = of_list.get(&key(c)) {
+            out.push(Rc::clone(v));
+            continue;
         }
         let mut v: Vec<PathBuf> = vec![];
         for p in c.as_slice() {
@@ -2998,6 +3136,11 @@ fn real_cwds(facts: &CallFacts<'_>, a: &Analysis, m: &mut ComputeBudget) -> Vec<
                 v.push(r.clone());
             }
         }
+        if spent_alloc(m, 2 * set + 3 * std::mem::size_of::<Vec<PathBuf>>()) {
+            return out;
+        }
+        let v = Rc::new(v);
+        of_list.insert(key(c), Rc::clone(&v));
         out.push(v);
     }
     out
@@ -3344,7 +3487,7 @@ impl Target {
     }
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn home(&self) -> &Path {
         self.facts.home
     }
@@ -3510,7 +3653,8 @@ impl Ctx<'_> {
             return false;
         }
         match self.a.unit_cwd.get(i) {
-            Some(CwdState::Known(v)) => {
+            Some(c @ CwdState::Known(_)) => {
+                let v = c.as_slice();
                 v.len() == 1
                     && !spent(m, self.a.start.as_os_str().len() + 1)
                     && v[0] == self.a.start
@@ -3552,28 +3696,58 @@ impl Ctx<'_> {
     /// The wrapper words before `eff` are skipped, while `k0` may start the
     /// facts at them (round 13, finding 3: `~/env rm -rf ''~/env` reads
     /// `rm`'s operand's facts, not the wrapper's).
+    ///
+    /// Found by the unit's index of its words, so a command with thousands
+    /// of operands isn't read again for each (M1-67).
     fn word_hooks<'s>(
         &'s self,
         i: usize,
         word: &'s str,
         m: &mut ComputeBudget,
-    ) -> impl Iterator<Item = &'s WordHook> + use<'s> {
-        let unit = self.a.units.get(i);
-        let hooks = self.units.get(i).and_then(|f| f.hooks);
-        if let Some(x) = unit {
-            let _ = spent(m, strings_bytes(&x.seg.argv));
-        }
-        hooks.into_iter().flat_map(move |v| {
-            unit.into_iter().flat_map(move |x| {
-                let n = x.seg.argv.len();
-                let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
-                x.seg.argv[start..]
-                    .iter()
-                    .zip(v.tail_from(start))
-                    .filter(move |(w, _)| w.as_str() == word)
-                    .map(|(_, h)| h)
+    ) -> impl Iterator<Item = &'s WordHook> + use<'s, 'a> {
+        let found = self.units.get(i).and_then(|f| f.hooks).and_then(|v| {
+            let x = self.a.units.get(i)?;
+            let at = self.positions(i, m)?;
+            let n = x.seg.argv.len();
+            let start = v.k0.max(n.saturating_sub(x.eff.len())).min(n);
+            if spent(m, word.len() + 1) {
+                return None;
+            }
+            let at = Rc::clone(at.get(word)?);
+            (!spent(m, at.len())).then_some((v, at, start))
+        });
+        found.into_iter().flat_map(|(v, at, start)| {
+            (0..at.len()).filter_map(move |n| {
+                let k = *at.get(n)?;
+                (k >= start).then(|| v.get(k)).flatten()
             })
         })
+    }
+
+    /// Unit `i`'s words by text, made once and charged first (§8). `None`
+    /// when the budget is spent.
+    fn positions(&self, i: usize, m: &mut ComputeBudget) -> Option<Rc<Positions<'a>>> {
+        if let Some(at) = self.positions.borrow().get(&i) {
+            return Some(Rc::clone(at));
+        }
+        let a: &'a Analysis = self.a;
+        let argv = &a.units.get(i)?.seg.argv;
+        // a slot of the table (at most half empty) and a shared list per
+        // word, and the units' own table
+        let slot = 2 * (std::mem::size_of::<(&str, Rc<Vec<usize>>)>() + 1)
+            + std::mem::size_of::<Vec<usize>>()
+            + 6 * std::mem::size_of::<usize>();
+        if spent(m, strings_bytes(argv) + argv.len() + 1) || spent_alloc(m, (argv.len() + 1) * slot)
+        {
+            return None;
+        }
+        let mut at: Positions<'a> = HashMap::with_capacity(argv.len());
+        for (k, w) in argv.iter().enumerate() {
+            Rc::make_mut(at.entry(w.as_str()).or_default()).push(k);
+        }
+        let at = Rc::new(at);
+        self.positions.borrow_mut().insert(i, Rc::clone(&at));
+        Some(at)
     }
 
     /// The exact model's facts for word `j` of unit `i`'s effective argv
@@ -3719,8 +3893,8 @@ impl Ctx<'_> {
         let rel = format!("./{word}");
         match self.a.unit_cwd.get(i) {
             Some(c) => c
-                .candidates()
-                .into_iter()
+                .as_slice()
+                .iter()
                 .map(|c| lexical_resolve(&rel, c, self.home(), m))
                 .collect(),
             None => vec![lexical_resolve(&rel, &self.a.start, self.home(), m)],
@@ -3845,8 +4019,7 @@ impl Ctx<'_> {
         // a call not read in full, a word of the unit with this text
         // never hides P2's paths for a text with a `~` (`of=~/devlink` next
         // to `~''/devlink`). A text with none has one reading wherever it
-        // is, so the lookup there could add nothing and is skipped (its
-        // scan is the one charged above).
+        // is, so the lookup there could add nothing and is skipped.
         // Round 23 sweep: a unit with no facts of its own (one P1 didn't
         // parse, `eval "shred devlink"`) has no hook for the word, so its
         // text never hides P2's paths either.
@@ -3854,11 +4027,7 @@ impl Ctx<'_> {
             || (!t.by_word
                 && !(self.literal() && word.contains('~'))
                 && self.units.get(i).is_some_and(|f| f.hooks.is_some())
-                && self
-                    .a
-                    .units
-                    .get(i)
-                    .is_some_and(|x| x.seg.argv.iter().any(|w| w == word)));
+                && self.positions(i, m).is_some_and(|at| at.contains_key(word)));
         // the lookup's hashing, charged first (round 11, finding 5)
         if !in_unit && spent(m, word.len() + 1) {
             return out;
@@ -3906,7 +4075,7 @@ impl Ctx<'_> {
                 };
                 // (and on a call not read in full, `dev`'s own cwds as
                 // P2 resolves them, `real_cwds`)
-                let real = self.real.get(i).into_iter().flatten();
+                let real = self.real.get(i).into_iter().flat_map(|r| r.iter());
                 for c in self
                     .unit_paths(i, !call_wide)
                     .flat_map(|u| u.cwds.iter())
@@ -3952,12 +4121,21 @@ impl Ctx<'_> {
             }
         }
         if !found {
-            let cwd = match self.a.unit_cwd.get(i) {
-                Some(c) => c.clone(),
-                None => CwdState::Known(vec![self.a.start.clone()]),
+            // (the cwds read in place, and an absolute word, the same in
+            // each, resolved once: on the hard-deny reserve every target
+            // comes here; M1-67)
+            let cwds = match self.a.unit_cwd.get(i) {
+                Some(c) => c.as_slice(),
+                None => std::slice::from_ref(&self.a.start),
             };
-            for c in cwd.candidates() {
+            for c in cwds {
+                if spent_alloc(m, std::mem::size_of::<PathBuf>()) {
+                    return out;
+                }
                 out.push(lexical_resolve(word, c, self.home(), m));
+                if word.starts_with('/') {
+                    break;
+                }
             }
         }
         out
@@ -4754,7 +4932,7 @@ impl Ctx<'_> {
         if !relative && !literal_tilde && !own_literal {
             return hits.ids;
         }
-        for r in real {
+        for r in real.iter() {
             // (word, pattern) pairs: the home reading, then the `./~…` one
             let mut names: Vec<(PathBuf, Option<PathBuf>)> = vec![];
             for lit in [false, true] {
@@ -5781,37 +5959,133 @@ pub(super) fn raw_words(t: &str, m: &mut ComputeBudget) -> Vec<String> {
     out
 }
 
-/// `curl … | sh` as text, for lines the lexer got wrong.
-fn raw_pipe_to_shell(t: &str, m: &mut ComputeBudget) -> bool {
+/// `curl … | sh` as text, for lines the lexer got wrong: the text after the
+/// first pipe that follows a downloader's name, up to a `;`, `&` or newline.
+///
+/// The text is read once for all the names in it (issue 48): names before
+/// the same pipe share it, and a pipe into a command that its name settles
+/// ([`stdin_is_data`]) reads no further than the name. A pipe into any other
+/// command reads the rest of its segment, charged each time.
+pub(super) fn raw_pipe_to_shell(t: &str, m: &mut ComputeBudget) -> bool {
     if spent(m, t.len()) || spent_alloc(m, t.len().saturating_mul(3)) {
         return false;
     }
     let l = t.to_lowercase();
     for dl in ["curl", "wget"] {
-        let mut rest = l.as_str();
-        loop {
-            if spent(m, rest.len()) {
-                return false;
+        if spent(m, l.len()) {
+            return false;
+        }
+        let Some(i) = l.find(dl) else { continue };
+        // `i` starts the ASCII `dl`, so it is a char boundary
+        let rest = &l[i..];
+        // the separators after that name, the names between them and the
+        // ends of the segments, each read once
+        if spent(m, 2 * rest.len()) {
+            return false;
+        }
+        let mut piece = 0;
+        let mut end = 0;
+        let mut run = Run::default();
+        for (at, sep) in rest.match_indices([';', '\n', '&', '|']) {
+            let named = rest[piece..at].contains(dl);
+            piece = at + 1;
+            if sep != "|" || !named {
+                continue;
             }
-            let Some(i) = rest.find(dl) else { break };
-            // `i` starts the ASCII `dl`, so `i + dl.len()` is a char boundary
-            rest = &rest[i + dl.len()..];
-            // §8: `dev` splits the rest of the text at every downloader
-            // name; charged as it is (see the handoff)
-            if spent(m, rest.len()) {
-                return false;
+            if end < at {
+                end = rest[at..]
+                    .find([';', '\n', '&'])
+                    .map_or(rest.len(), |k| at + k);
             }
-            let seg: &str = rest.split([';', '\n', '&']).next().unwrap_or("");
-            if let Some((_, after)) = seg.split_once('|') {
-                let w = raw_words(after, m);
-                let eff: Vec<String> = shell::unwrap(&w, m);
-                if reads_stdin_as_code(&eff, m) {
-                    return true;
-                }
+            let segment = &rest[..end];
+            if run.settles(segment, at + 1, m) {
+                continue;
+            }
+            let w = raw_words(&segment[at + 1..], m);
+            let eff: Vec<String> = shell::unwrap(&w, m);
+            if reads_stdin_as_code(&eff, m) {
+                return true;
             }
         }
     }
     false
+}
+
+/// The text without blanks that [`Run::settles`] read last, kept so that the
+/// pipes inside it (`curl|curl|…`) don't read it again.
+#[derive(Default)]
+struct Run {
+    end: usize,
+    /// After its last `/`, or its start.
+    name: usize,
+    /// After its last character that a plain name doesn't hold.
+    odd: usize,
+}
+
+impl Run {
+    /// Whether the command that starts at `from` in `t` never runs its stdin
+    /// as code, whatever its arguments: `raw_words`, `shell::unwrap` and
+    /// `reads_stdin_as_code` would read `t[from..]` and answer no. Called in
+    /// the order of the text; charged as it reads.
+    fn settles(&mut self, t: &str, from: usize, m: &mut ComputeBudget) -> bool {
+        let mut start = from;
+        for c in t[from..].chars() {
+            if spent(m, 1) {
+                return false;
+            }
+            if !c.is_whitespace() {
+                break;
+            }
+            start += c.len_utf8();
+        }
+        if start == t.len() {
+            // no command at all
+            return true;
+        }
+        if self.end <= start {
+            *self = Self {
+                end: t.len(),
+                name: start,
+                odd: 0,
+            };
+            for (k, c) in t[start..].char_indices() {
+                if spent(m, 1) {
+                    return false;
+                }
+                let next = start + k + c.len_utf8();
+                if c.is_whitespace() {
+                    self.end = start + k;
+                    break;
+                } else if c == '/' {
+                    self.name = next;
+                } else if matches!(c, '\'' | '"' | '`' | '$') || !c.is_ascii() {
+                    self.odd = next;
+                }
+            }
+        }
+        // a quote or a `$(` may carry the word past a blank, and only an
+        // ASCII name (lowercase already) is its own fold
+        if self.odd > start {
+            return false;
+        }
+        // the word is `t[start..self.end]`, all ASCII. Every name the checks
+        // know is shorter than this, and so is every prefix they look for.
+        const LONGEST: usize = 32;
+        let name = &t[self.name.max(start)..self.end];
+        let name = &name[..name.len().min(LONGEST)];
+        !spent(m, 2 * LONGEST) && stdin_is_data(name, m)
+    }
+}
+
+/// Whether a command with this plain name (no path, no `$`, no `` ` ``)
+/// never runs its stdin as code, whatever its arguments: no wrapper or
+/// reserved word that [`shell::unwrap`] reads through, and none of the names
+/// [`reads_stdin_as_code`] asks about.
+fn stdin_is_data(name: &str, m: &mut ComputeBudget) -> bool {
+    !(shell::unwraps(name)
+        || shell::STDIN_SCRIPTS.contains(&name)
+        || matches!(name, "source" | ".")
+        || is_interpreter(name, m))
 }
 
 /// Every `HARD_DENY_DEFAULTS` entry (in list order) the call hits, by
@@ -5840,6 +6114,7 @@ pub(super) fn hard_deny(
         linked: std::cell::RefCell::new([HashMap::new(), HashMap::new()]),
         no_links: Rc::from(Vec::new()),
         moves: std::cell::OnceCell::new(),
+        positions: std::cell::RefCell::default(),
     };
     let hits = ctx.check(m);
     HARD_DENY_DEFAULTS

@@ -25,8 +25,9 @@ const RESTARTED: &str = "the daemon restarted";
 /// 1. every recorded process is checked and its group killed
 ///    (`supervise::kill_recorded`);
 /// 2. every unfinished current incarnation reported by
-///    `Store::unfinished_incarnations` (archived threads included), plus every
-///    remaining listed thread with `incarnation > 0` (the zero-event fallback),
+///    `Store::unfinished_incarnations` (archived threads included, with or
+///    without events), plus every remaining listed thread with
+///    `incarnation > 0` (the zero-event fallback),
 ///    is closed from the store's projections, whatever its state says (a
 ///    user's stop or full storage settles the state before the closing
 ///    events are stored). It becomes `Interrupted` with the cleanup's
@@ -54,6 +55,8 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
         let cleanup = match cleanups.get(&(thread.clone(), incarnation)).copied() {
             Some(cleanup) => cleanup,
             None => match inner.store.thread(&thread).await? {
+                // The same rule as for listed threads below: an archived
+                // thread without events comes through here.
                 Some(summary) => match summary.state {
                     // Nothing was killed and an earlier failed recovery may have
                     // already recorded `Unverified`.
@@ -74,9 +77,9 @@ pub(crate) async fn recover(inner: &Arc<Inner>) -> Result<(), StartError> {
         }
     }
 
-    // Threads that started an incarnation with zero events (e.g. hung while
-    // `Starting`, or stopped while `Starting`) do not appear in
-    // `unfinished_incarnations`.
+    // Listed threads that started an incarnation with zero events (e.g. hung
+    // while `Starting`, or stopped while `Starting`) do not appear in
+    // `unfinished_incarnations`; archived ones do, and were closed above.
     for summary in inner.store.threads().await? {
         if summary.incarnation == 0 || handled.contains(&summary.thread_id) {
             continue;

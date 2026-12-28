@@ -335,6 +335,43 @@ S14 requires a test that builds "the largest legal instance of every new respons
 
 **Affected:** `crates/atrium-host/src/supervise.rs`, its tests, contract §2, §3.5 and M2S1-03's requirement 7.
 
+## CR-32 — M2S1-02-git — 2026-12-13 — filesystem safety boundary and temporary-index dependency
+
+**Accepted by the orchestrator under D-226 (D-251): use rustix 1.1.5 (fs/process) and tempfile; no unsafe in atrium-git, including tests.**
+
+1. `crates/atrium-git/src/worktree.rs` implements S7's descriptor-relative `openat(O_NOFOLLOW)`/`mkdirat` walk and owner checks using narrowly scoped, SAFETY-commented unsafe libc calls. §2 permits unsafe only in `atrium-host` and the named macOS app module. CR-29 removes the need for the git runner's private unsafe wait probe (now removed), but provides no filesystem primitives. The Linux-only descendant test also uses unsafe `prctl`/`waitpid` to adopt and reap exactly its orphaned grandchild; it restores its subreaper flag.
+   **Requested:** move these filesystem primitives and the test-only adoption helper behind safe `atrium-host` APIs, with orchestrator-owned declarations and host-task ownership of implementations. Alternatively, explicitly approve the existing worktree module and this one Linux test as narrow exceptions to §2 after security review. Do not broadly allow unsafe in atrium-git. Until the decision, work on this boundary stops; the existing implementation is retained for review, not claimed compliant.
+2. `atrium-git` already uses `tempfile = "3"` for private temporary indexes and isolated repository tests. It is already locked, but is not in §2's explicit dependency allowlist for the new crates. No package was downloaded and Cargo.lock was not changed.
+   **Requested:** permit the existing locked `tempfile` dependency for atrium-git (production snapshot lifetime and dev fixtures). Removing it requires a replacement secure temporary-directory lifetime implementation; substituting predictable shared filenames would weaken S5 and requirement 5.
+
+All work independent of these decisions continues under the frozen interfaces: CR-29 group shutdown with grace; missing rename validation; bounded push outcomes; complete runtime worktree/conflict lists for the daemon's wire omission counters; tests and the complete audit handoff. S7's stored LeafId, ownership classification, write locks, and crash-recovery journal remain the daemon's responsibility under its existing frozen API, not a proposed transfer to this crate.
+
+## CR-30 — M2S1-04-pty — 2026-12-13 — the daemon can't see a terminal's shell exit, nor find the login shell
+
+**Accepted by the orchestrator under D-226 (D-248).** Implemented in M2S1-04 round 2. Two things that S10 and §3.3 ask of the daemon need code that §2 allows only in `atrium-host`, and §3.5 doesn't offer them:
+
+1. **The shell's exit and its code.** S10 runs `Pty::close` on "a natural shell exit", and `TerminalState::Exited` carries `code`. `Pty` has only `resize` and `close`, and `close` returns only a `Cleanup`.
+   - The reader's end of file isn't the shell's exit: a background job keeps the terminal open after the shell has gone.
+   - Polling `supervise::identify(pid)` until it answers `None` would show the exit, but not the code.
+   - **Proposal:** `pub fn wait_exited(&self) -> BoxFuture<'static, io::Result<LeaderExit>>` on `Pty`, CR-29's `wait_exited` for a terminal: it doesn't reap the shell, can be dropped at any point, and doesn't borrow the `Pty`, so `close(&mut self)` can be called while it is pending. `close` must still follow.
+2. **The login shell.** S10 wants "the login shell from the passwd entry". Nothing in the workspace reads it (M1 uses `$SHELL`), and `getpwuid_r` needs `unsafe`. Parsing `/etc/passwd` doesn't work on macOS, where accounts are in Open Directory.
+   - **Proposal:** `pub fn login_shell() -> io::Result<PathBuf>` in `atrium_host::pty`.
+
+**Affected:** contract §3.5, `crates/atrium-host/src/pty.rs` and its tests; used by M2S1-07b.
+
+## CR-31 — M2S1-04-pty — 2026-12-13 — `portable-pty` isn't used
+
+**Accepted by the orchestrator under D-226 (D-248).** Applied in M2S1-04 round 2. Contract §2 adds `portable-pty` for this task and PLAN's diagram names it. `atrium_host::pty` calls the system directly instead, for these reasons, from reading version 0.9.0's `unix.rs`:
+
+- **It can leak the user's terminal.** `openpty` opens both descriptors and only then sets close-on-exec. A process that another thread starts in between (an agent, a check) inherits the terminal and can read it and type into it. Atrium's own code opens them with `O_CLOEXEC`.
+- **A failed start looks like a success.** Its child closes every descriptor above 2, the standard library's error pipe included, so `spawn` returns `Ok` when `exec` fails (a missing interpreter, the wrong architecture; it does look for the program itself first). For the same reason `spawn` can return before `exec`, when the recorded identity (S13) would be the daemon's own executable.
+- **A missing folder is replaced silently** by the home folder, where S10 says cwd = the worktree.
+- **It allocates between `fork` and `exec`** to list the descriptors, in a multithreaded daemon.
+
+**Proposal:** drop `portable-pty` from the root `Cargo.toml`, `crates/atrium-host/Cargo.toml` and `Cargo.lock`, and from contract §2 and PLAN's diagram.
+
+**Affected:** the files named above.
+
 ## CR-33 — orchestrator, from M2S1-03's review — 2026-12-13 — a failed spawn doesn't say whether a process is left
 
 **Accepted by the orchestrator under D-226 (D-251).** `spawn_group` can fail after the process exists (its identity can't be read, or Tokio can't register its pipes). The caller can't tell this from a process that never started, so it clears the record of S13 although something may still run.
@@ -349,6 +386,25 @@ S14 requires a test that builds "the largest legal instance of every new respons
 
 **Affected:** `schema/0002_workspaces.sql`, contract §3.6's list of new `threads` columns, `store/writer.rs`.
 
+## CR-35 — M2S1-04-pty — 2026-12-14 — what macOS can't guarantee when a terminal is closed
+
+**Decided by the driver: 1A, 2A (D-256).** The code described under 1 as "now" is the one before that decision. From Codex's review of M2S1-04, round 1 (findings 3 and 4). S10 lets nothing outside the terminal's session be signalled, and S13 wants `Verified` only for an empty session. On Linux both hold. On macOS two gaps are left. The first has a safe default that costs something; the second is a very rare wrong answer. Everything here comes from reading XNU's source; none of it has run on a Mac.
+
+**1. macOS before 14.2 can't signal a process that was checked.** Between "this pid is a job of the terminal" and `kill(pid)`, the job can exit and another process can get its pid. macOS 14.2 and later have `proc_signal_with_audittoken`, which names a pid together with its version. The kernel compares the version and signals while it holds the process, so there is no gap. It is in xnu-10002.61.3 (macOS 14.2 by Apple's release manifest), 10002.81.5, 10063, 11215 and 12377, and not in 7195, 8019, 8792, 8796, 10002.1.13 and 10002.41.9 (macOS 11 to 14.1). The code looks it up at run time.
+
+- **What the code does before 14.2 now, without an exception:** it signals only the shell's own process group, whose number the unreaped shell keeps. An interactive shell gives every job a group of its own. Jobs that don't end by themselves with the terminal (the shell and the system send them `SIGHUP`) are **left running**, and the close answers `Unverified`, which blocks the worktree. Recovery after a daemon crash ends nobody and answers `Unverified`, unless the session is already empty.
+- **Options:**
+  - **A. Raise the minimum to macOS 14.2** (proposed). It closes the gap. The minimum of 11 was set in M1 for peer verification.
+  - **B. Allow `kill(pid)` before 14.2.** The remaining window is the few instructions between the last check and `kill`. To be hit, another process must get that very pid within it. macOS hands pids out in order up to 99,999, so nearly all of them would have to be used in that window, or the daemon suspended exactly there for long enough.
+  - **C. Keep it as it is.** Safe, but terminals with stubborn background jobs block their worktree on those versions.
+
+**2. `Verified` has one uncovered case, on every macOS version.** The proof is a list of all processes, each of which had been found outside the session before the list was made. A new process gets its parent's session early in `fork` but appears in the list only at the end. So `Verified` is wrong if all of this happens together: a process of the terminal has several threads; one of them is inside `fork` while another calls `setsid` or exits; we look at the process in between; and that `fork` still lasts until after our next list. The child then lives on in a session that was declared empty. Nothing is signalled wrongly, but the worktree's record is cleared while a process is left.
+
+- I found no question that XNU answers about this: whether a session id is in use is asked only inside the kernel, when it gives out pids.
+- **Options:** accept it as a documented limit (proposed), or never answer `Verified` on macOS while any process exists that can't be proven never to have been in the session. The second would make closes `Unverified` as soon as someone has started a `tmux` server or another daemon from a terminal.
+
+**Affected:** the macOS parts of `crates/atrium-host/src/pty.rs` (A and B each change a few lines), contract S10/S13 and the stated minimum macOS version.
+
 ## CR-36 — orchestrator, from M2S1-02's review — 2026-12-13 — git: the push's target, hooks' environment, and the worktree's folder
 
 (CR-35 is kept for M2S1-04.) **Accepted by the orchestrator under D-226 (D-252).** The Claude review of M2S1-02 (round 1) found five places where the contract can't be followed as written, or where following it breaks one of its own promises:
@@ -361,6 +417,16 @@ S14 requires a test that builds "the largest legal instance of every new respons
 **Change:** S4, S5, S7, S9, S13 and requirement 2 of M2S1-02 say so; two new functions, `create_leaf` and `remove_empty_leaf`, in `atrium-git`. `WorktreeEntry.branch` is `None` for a name that isn't UTF-8.
 
 **Affected:** contract §3.5, §4 and §8; `atrium-git` (M2S1-02); the daemon's worktree creation and recovery (M2S1-07a), which calls the two functions.
+
+## CR-37 — M2S1-02 worker, round 2 — 2026-12-13 — pairing unstaged renames without hashing unselected content
+
+**Settled by the orchestrator under D-226 (D-253): the first of the two options below. The contract's S5 says so.** S5 says a rename requires both ids. The round-2 instruction for findings 6/7 says commit must not snapshot or hash files that are not selected. Those rules conflict when an unstaged rename is represented by a tracked deletion plus an unselected untracked destination: Git's rename classification depends on the destination's content, which is outside the selection.
+
+Concrete case: commit `old`; copy its bytes to untracked `new` and remove `old`, without staging either. A full Changes snapshot classifies this as a rename. A commit request selecting only `old` has no rename metadata in CommitRequest. Its selected-only snapshot sees a deletion, while detecting that `new` is a rename requires inspecting/hashing that unselected content. Git status does not pair this untracked destination with the deletion. An inode comparison cannot settle it: copy-and-delete, or a similar-content rename, has different inodes.
+
+**Requested decision:** either define S5's server-side pairing as renames present in the real index or detected from selected destinations against tracked deletions, or extend the validated commit input/preview with rename-pair metadata so the server can enforce the full Changes selection without hashing unselected content. Restoring a whole-worktree snapshot in commit would reintroduce finding 6 and is not proposed.
+
+The implementation enforces indexed rename pairs and pairs found in the selected-only snapshot. Work on the unresolved unstaged/unselected-destination case stops here, as instructed; other round-2 changes and verification continue. A complete S5 conformance claim is blocked on this decision.
 
 ## CR-38 — orchestrator, from M2S1-02's review — 2026-12-14 — git: what a success has to prove
 

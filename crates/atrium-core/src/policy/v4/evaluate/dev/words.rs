@@ -8,6 +8,7 @@
 //! and `WalkOpts::fixed_cwd`, the wiring for P1's units (see [`walk`]).
 
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use crate::policy::RedirectOp;
 use crate::policy::model::{ComputeBudget, TildeAt, TildeLit};
@@ -27,21 +28,21 @@ pub(super) enum Role {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CwdState {
-    Known(Vec<PathBuf>),
+    Known(Rc<DirList>),
     /// After a `cd` the gate can't follow: every directory the command could
     /// be in (home, the start, every directory seen so far).
-    Unknown(Vec<PathBuf>),
+    Unknown(Rc<DirList>),
 }
 
 impl CwdState {
-    pub(super) fn candidates(&self) -> Vec<&PathBuf> {
-        match self {
-            CwdState::Known(v) | CwdState::Unknown(v) => v.iter().collect(),
-        }
-    }
     /// The candidates in place, with no allocation (§8; Neon round 23,
     /// finding 5).
     pub(super) fn as_slice(&self) -> &[PathBuf] {
+        &self.list().dirs
+    }
+    /// The list itself: units that run in the same directories share one
+    /// (M1-67), so what is derived from it is derived once.
+    pub(super) const fn list(&self) -> &Rc<DirList> {
         match self {
             CwdState::Known(v) | CwdState::Unknown(v) => v,
         }
@@ -112,6 +113,22 @@ pub(super) struct WalkOpts {
     /// units carry no marks and this is `false`: `dev` adds no literal
     /// reading of its own there.
     pub(super) literal_tilde: bool,
+    /// Which words are read as paths (M1-67).
+    pub(super) words: Words,
+}
+
+/// Which of a unit's words [`walk`] reads as paths. Everything, except on
+/// the hard-deny reserve (M1-67, `check_on_reserve`), where a word's cost
+/// must not hide the commands after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Words {
+    #[default]
+    All,
+    /// Not the values a short-option cluster may hold (up to 64 suffixes of
+    /// one word, each up to `SUFFIX_MAX_BYTES`).
+    NoClusters,
+    /// None: only where each unit runs.
+    Skip,
 }
 
 pub(super) const MAX_USES: usize = 4096;
@@ -640,17 +657,22 @@ fn brace_sequence(inner: &str, m: &mut ComputeBudget) -> Option<Vec<String>> {
 type PathWord = (String, Role, Src, Option<TildeLit>);
 
 /// Words that name paths, in the order the gate and the engine both use.
-/// With `literal` (D-212: a call not read in full), a word or value
+/// With `opts.literal_tilde` (D-212: a call not read in full), a word or value
 /// that may hold a literal `~` keeps its mark on each brace branch that
 /// starts with a `~`; otherwise no word has one.
 fn words_of(
     unit: &Unit,
-    literal: bool,
+    opts: WalkOpts,
     overflow: &mut bool,
     m: &mut ComputeBudget,
 ) -> Vec<PathWord> {
     let mut out = vec![];
-    for (w, role, src, tilde) in raw_words_of(unit, literal, m) {
+    if opts.words == Words::Skip {
+        return out;
+    }
+    let literal = opts.literal_tilde;
+    let clusters = opts.words == Words::All;
+    for (w, role, src, tilde) in raw_words_of(unit, literal, clusters, m) {
         // M1-57 round 3 (review round 2, finding 3): a word whose brace
         // expansion is over `dev`'s limit (`{1..20}{1..20}`, `{1..1000}`)
         // is read as written (one word) and the walk goes on: ending it
@@ -885,8 +907,14 @@ fn split_tilde(v: &str, literal: bool, m: &mut ComputeBudget) -> Option<TildeLit
 }
 
 /// `words_of`'s words of `unit` before brace expansion; `literal` is
-/// `words_of`'s (`split_tilde`).
-fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWord> {
+/// `words_of`'s (`split_tilde`). Without `clusters`, the values a
+/// short-option word may hold are left out (`Words::NoClusters`).
+fn raw_words_of(
+    unit: &Unit,
+    literal: bool,
+    clusters: bool,
+    m: &mut ComputeBudget,
+) -> Vec<PathWord> {
     let mut out = vec![];
     // each mark is passed once by each cursor below (round 19)
     if spent(m, unit.tilde.len().saturating_mul(2)) {
@@ -949,6 +977,9 @@ fn raw_words_of(unit: &Unit, literal: bool, m: &mut ComputeBudget) -> Vec<PathWo
                 }
             }
         } else if w.starts_with('-') && w.len() > 1 {
+            if !clusters {
+                continue;
+            }
             // every suffix after a flag letter: `-uf.npmrc` is `-u -f .npmrc`
             // (§8: `dev` copies every suffix of the cluster, up to 64 of
             // them; charged as it is, see the handoff)
@@ -1370,12 +1401,151 @@ fn paths_bytes(v: &[PathBuf]) -> usize {
         .sum()
 }
 
-/// Charges and copies `v` (§8). Empty when the budget is spent.
-fn own_paths(v: &[PathBuf], m: &mut ComputeBudget) -> Vec<PathBuf> {
-    if spent(m, v.len()) || spent_alloc(m, paths_bytes(v)) {
-        return vec![];
+/// Directories a shell may be in, shared by every unit that runs there
+/// (M1-67: a copy per unit let a line of long `cd`s spend any budget).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct DirList {
+    dirs: Vec<PathBuf>,
+    /// No directory is in it twice (D-208).
+    once: bool,
+}
+
+impl DirList {
+    fn new(dirs: Vec<PathBuf>) -> Rc<Self> {
+        let once = dirs.len() < 2;
+        Rc::new(Self { dirs, once })
     }
-    v.to_vec()
+}
+
+/// Lists of directories one after the other, joined without copying them
+/// (M1-67): [`Dirs::settle`] makes them one list, each directory once.
+#[derive(Debug, Default, Clone)]
+struct Dirs(Vec<Rc<DirList>>);
+
+impl Dirs {
+    fn of(dirs: Vec<PathBuf>) -> Self {
+        Self(vec![DirList::new(dirs)])
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|l| l.dirs.is_empty())
+    }
+
+    /// The lists, shared: a pointer each, charged first (§8).
+    fn share(&self, m: &mut ComputeBudget) -> Self {
+        if spent(m, self.0.len())
+            || spent_alloc(m, self.0.len() * std::mem::size_of::<Rc<DirList>>())
+        {
+            return Self::default();
+        }
+        self.clone()
+    }
+
+    /// Adds `more`'s lists after these.
+    fn join(&mut self, more: Self, m: &mut ComputeBudget) {
+        for l in more.0 {
+            if super::grow(&mut self.0, m) {
+                return;
+            }
+            self.0.push(l);
+        }
+    }
+
+    /// D-208: one list, without the later copies of a directory, keeping
+    /// the order. A `cd` that may fail keeps both where it went and where
+    /// the shell was, so `cd a; cat x; cd a; …` made `2^k` candidates
+    /// holding only `k + 1` folders (`S`, `S/a`, `S/a/a`, …), each read again
+    /// for every word of every later unit. The same folder twice resolves a
+    /// word to the same path twice, so nothing is lost. A list here twice is
+    /// dropped whole; then each path is hashed once and each one kept is
+    /// copied once, charged first (§8). A settled list costs nothing more.
+    fn settle(&mut self, m: &mut ComputeBudget) {
+        if matches!(self.0.as_slice(), [l] if l.once) {
+            return;
+        }
+        if spent(m, self.0.len())
+            || spent_alloc(
+                m,
+                self.0.len() * (2 * std::mem::size_of::<*const DirList>() + 1),
+            )
+        {
+            return;
+        }
+        let mut lists = std::collections::HashSet::with_capacity(self.0.len());
+        self.0.retain(|l| lists.insert(Rc::as_ptr(l)));
+        if matches!(self.0.as_slice(), [l] if l.once) {
+            return;
+        }
+        let n: usize = self.0.iter().map(|l| l.dirs.len()).sum();
+        let bytes: usize = self.0.iter().map(|l| paths_bytes(&l.dirs)).sum();
+        if spent(m, bytes) || spent_alloc(m, n * (3 * std::mem::size_of::<&PathBuf>() + 1)) {
+            return;
+        }
+        let mut set: std::collections::HashSet<&PathBuf> =
+            std::collections::HashSet::with_capacity(n);
+        let mut kept: Vec<&PathBuf> = Vec::with_capacity(n);
+        for p in self.0.iter().flat_map(|l| &l.dirs) {
+            if set.insert(p) {
+                kept.push(p);
+            }
+        }
+        let bytes: usize = kept
+            .iter()
+            .map(|p| p.as_os_str().len() + std::mem::size_of::<PathBuf>())
+            .sum();
+        if spent_alloc(m, bytes) {
+            return;
+        }
+        let dirs = kept.into_iter().cloned().collect();
+        self.0 = vec![Rc::new(DirList { dirs, once: true })];
+    }
+
+    /// The one list of a settled `Dirs`.
+    fn list(&self) -> Rc<DirList> {
+        self.0.first().map(Rc::clone).unwrap_or_default()
+    }
+
+    /// The directories of a settled `Dirs`.
+    fn as_slice(&self) -> &[PathBuf] {
+        self.0.first().map_or(&[], |l| &l.dirs)
+    }
+}
+
+/// The directories a line named, for when the shell's is lost.
+#[derive(Default)]
+struct Seen {
+    dirs: Vec<PathBuf>,
+    /// `lost`'s answer for this many of them.
+    lost: Option<(usize, Rc<DirList>)>,
+}
+
+impl Seen {
+    fn is_full(&self) -> bool {
+        self.dirs.len() >= MAX_SEEN
+    }
+
+    fn push_all(&mut self, more: &Dirs, m: &mut ComputeBudget) {
+        for l in &more.0 {
+            if self.is_full() || spent(m, 1) {
+                return;
+            }
+            push_seen(&mut self.dirs, &l.dirs, m);
+        }
+    }
+
+    /// An unknown directory: home, the start and every directory the line
+    /// named. Made again only when the line named another since.
+    fn lost(&mut self, home: &Path, start: &Path, m: &mut ComputeBudget) -> Dirs {
+        if let Some((n, l)) = &self.lost
+            && *n == self.dirs.len()
+        {
+            return Dirs(vec![Rc::clone(l)]);
+        }
+        let mut d = Dirs::of(lost_cands(home, start, &self.dirs, m));
+        d.settle(m);
+        self.lost = Some((self.dirs.len(), d.list()));
+        d
+    }
 }
 
 /// Appends up to `MAX_SEEN` directories. No two candidates are compared by
@@ -1393,7 +1563,7 @@ fn push_seen(seen: &mut Vec<PathBuf>, more: &[PathBuf], m: &mut ComputeBudget) {
     }
 }
 
-/// An unknown directory: home, the start and every directory the line named.
+/// `Seen::lost`'s directories, as they come.
 fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf], m: &mut ComputeBudget) -> Vec<PathBuf> {
     if spent_alloc(
         m,
@@ -1403,36 +1573,7 @@ fn lost_cands(home: &Path, start: &Path, seen: &[PathBuf], m: &mut ComputeBudget
     }
     let mut v = vec![home.to_path_buf(), start.to_path_buf()];
     v.extend(seen.iter().cloned());
-    dedup_paths(&mut v, m);
     v
-}
-
-/// D-208: drops the later copies of a directory already in `v`, keeping
-/// the order. A `cd` that may fail keeps both where it went and where the
-/// shell was, so `cd a; cat x; cd a; …` made `2^k` candidates holding only
-/// `k + 1` folders (`S`, `S/a`, `S/a/a`, …), each read again for every word
-/// of every later unit. The same folder twice resolves a word to the same
-/// path twice, so nothing is lost. Each path is hashed once, charged first
-/// with the set (§8).
-fn dedup_paths(v: &mut Vec<PathBuf>, m: &mut ComputeBudget) {
-    if v.len() < 2 {
-        return;
-    }
-    if spent(m, paths_bytes(v))
-        || spent_alloc(m, v.len() * (2 * std::mem::size_of::<&PathBuf>() + 1))
-    {
-        return;
-    }
-    let keep: Vec<bool> = {
-        let mut set: std::collections::HashSet<&PathBuf> =
-            std::collections::HashSet::with_capacity(v.len());
-        v.iter().map(|p| set.insert(p)).collect()
-    };
-    if keep.iter().all(|&k| k) {
-        return;
-    }
-    let mut it = keep.into_iter();
-    v.retain(|_| it.next().unwrap_or(true));
 }
 
 /// Whether the command after unit `i` in the same text is an `exit` that
@@ -1464,9 +1605,10 @@ struct Level {
     /// `Unit::ctx` of the text; `None` for the line itself.
     ctx: Option<u32>,
     depth: u8,
-    cands: Vec<PathBuf>,
+    /// Settled (one list) while a unit is read (`too_many`).
+    cands: Dirs,
     /// where the shell is when an `&&` chain stopped early
-    pool: Vec<PathBuf>,
+    pool: Dirs,
     unknown: bool,
     /// The text runs in the shell of the one around it (`eval`, `source`).
     same_shell: bool,
@@ -1496,9 +1638,9 @@ struct Frame {
     id: u32,
     kind: Compound,
     /// Where the shell was when the compound started.
-    entry: Vec<PathBuf>,
+    entry: Dirs,
     /// The chain around it, put aside.
-    saved_pool: Vec<PathBuf>,
+    saved_pool: Dirs,
     saved_last_join: Join,
 }
 
@@ -1509,13 +1651,10 @@ struct Frame {
 fn close_frame(lv: &mut Level, m: &mut ComputeBudget) {
     let Some(f) = lv.frames.pop() else { return };
     let inner = std::mem::take(&mut lv.pool);
-    if spent(m, inner.len() + f.entry.len()) {
-        return;
-    }
     lv.pool = f.saved_pool;
-    lv.pool.extend(inner);
+    lv.pool.join(inner, m);
     if f.kind != Compound::Brace && !lv.unknown {
-        lv.cands.extend(f.entry);
+        lv.cands.join(f.entry, m);
     }
     lv.last_join = f.saved_last_join;
     lv.pending = false;
@@ -1524,7 +1663,7 @@ fn close_frame(lv: &mut Level, m: &mut ComputeBudget) {
 /// Ends a stopped `&&` chain: where it may have stopped becomes a candidate.
 fn flush_pool(
     lv: &mut Level,
-    seen: &mut Vec<PathBuf>,
+    seen: &mut Seen,
     home: &Path,
     start: &Path,
     w: &mut Walk,
@@ -1535,14 +1674,12 @@ fn flush_pool(
         return;
     }
     if lv.unknown {
-        push_seen(seen, &lv.pool, m);
-        lv.pool.clear();
-        lv.cands = lost_cands(home, start, seen, m);
+        seen.push_all(&lv.pool, m);
+        lv.pool = Dirs::default();
+        lv.cands = seen.lost(home, start, m);
     } else {
-        if spent(m, lv.pool.len()) {
-            return;
-        }
-        lv.cands.append(&mut lv.pool);
+        let pool = std::mem::take(&mut lv.pool);
+        lv.cands.join(pool, m);
     }
     too_many(lv, seen, home, start, w, m);
 }
@@ -1550,7 +1687,7 @@ fn flush_pool(
 /// Too many candidates to follow: the directory becomes unknown (asks).
 fn too_many(
     lv: &mut Level,
-    seen: &mut Vec<PathBuf>,
+    seen: &mut Seen,
     home: &Path,
     start: &Path,
     w: &mut Walk,
@@ -1561,15 +1698,74 @@ fn too_many(
     // command and is read again here on every command, so it is
     // deduplicated as it joins the candidates (`flush_pool`, then here),
     // once per chain (M1-57 round 2, review round 1, finding 5).
-    dedup_paths(&mut lv.cands, m);
-    if !lv.unknown && lv.cands.len() > MAX_CANDIDATES {
-        push_seen(seen, &lv.cands, m);
-        push_seen(seen, &lv.pool, m);
-        lv.pool.clear();
+    lv.cands.settle(m);
+    if !lv.unknown && lv.cands.as_slice().len() > MAX_CANDIDATES {
+        seen.push_all(&lv.cands, m);
+        seen.push_all(&lv.pool, m);
+        lv.pool = Dirs::default();
         lv.unknown = true;
         w.unknown = true;
-        lv.cands = lost_cands(home, start, seen, m);
+        lv.cands = seen.lost(home, start, m);
     }
+}
+
+/// Adds unit `i`'s words to `w`, each resolved against each of `cands`.
+/// `false` when the walk ends there: too much for `dev`, or no budget left.
+#[allow(clippy::too_many_arguments)]
+fn read_words(
+    w: &mut Walk,
+    i: usize,
+    unit: &Unit,
+    cands: &[PathBuf],
+    home: &Path,
+    resolve: Resolver<'_>,
+    opts: WalkOpts,
+    m: &mut ComputeBudget,
+) -> bool {
+    for (word, role, src, tilde) in words_of(unit, opts, &mut w.overflow, m) {
+        let paths = resolutions(&word, tilde, cands, home, resolve, m);
+        w.total += paths.len();
+        if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
+            w.overflow = true;
+            w.structural = true;
+            return false;
+        }
+        if super::grow(&mut w.uses, m) {
+            return false;
+        }
+        w.uses.push(Use {
+            src,
+            word,
+            role,
+            unit: i,
+            paths,
+        });
+    }
+    !(w.overflow || m.is_exhausted())
+}
+
+/// The words of units whose directories an earlier [`walk`] found (M1-67):
+/// the words never move the shell, so that part isn't done again.
+pub(super) fn walk_words(
+    units: &[Unit],
+    unit_cwd: Vec<CwdState>,
+    unknown: bool,
+    home: &Path,
+    resolve: Resolver<'_>,
+    opts: WalkOpts,
+    m: &mut ComputeBudget,
+) -> Walk {
+    let mut w = Walk {
+        unknown,
+        ..Walk::default()
+    };
+    for (i, (unit, c)) in units.iter().zip(&unit_cwd).enumerate() {
+        if spent(m, 1) || !read_words(&mut w, i, unit, c.as_slice(), home, resolve, opts, m) {
+            break;
+        }
+    }
+    w.unit_cwd = unit_cwd;
+    w
 }
 
 /// Resolves every word against every directory the shell may be in.
@@ -1599,12 +1795,12 @@ pub(super) fn walk(
     m: &mut ComputeBudget,
 ) -> Walk {
     let mut w = Walk::default();
-    let mut seen: Vec<PathBuf> = vec![];
+    let mut seen = Seen::default();
     let mut stack: Vec<Level> = vec![Level {
         ctx: None,
         depth: 0,
-        cands: vec![start.to_path_buf()],
-        pool: vec![],
+        cands: Dirs::of(vec![start.to_path_buf()]),
+        pool: Dirs::default(),
         unknown: false,
         same_shell: false,
         pending: false,
@@ -1615,15 +1811,19 @@ pub(super) fn walk(
         frames: vec![],
     }];
     if opts.fixed_cwd {
+        if spent_alloc(m, start.as_os_str().len() + 64) {
+            return w;
+        }
+        let at_start = DirList::new(vec![start.to_path_buf()]);
         for (i, unit) in units.iter().enumerate() {
-            if spent(m, 1) || spent_alloc(m, start.as_os_str().len() + 64) {
+            if spent(m, 1) {
                 return w;
             }
             if super::grow(&mut w.unit_cwd, m) {
                 return w;
             }
-            w.unit_cwd.push(CwdState::Known(vec![start.to_path_buf()]));
-            for (word, role, src, _) in words_of(unit, opts.literal_tilde, &mut w.overflow, m) {
+            w.unit_cwd.push(CwdState::Known(Rc::clone(&at_start)));
+            for (word, role, src, _) in words_of(unit, opts, &mut w.overflow, m) {
                 // a literal `~` names `./~…`, which depends on the folder
                 // (round 19): only the home reading is read here
                 if !fixed_cwd_word(&word, home, start, m) {
@@ -1680,23 +1880,20 @@ pub(super) fn walk(
                 // pool (it counts once this text's own chain is over). When
                 // it may have run in a child, the shell may also still be
                 // where it was (round 6 item 7).
-                if spent(m, done.cands.len() + done.pool.len()) {
-                    return w;
-                }
                 if done.unknown && !parent.unknown {
-                    push_seen(&mut seen, &parent.cands, m);
-                    push_seen(&mut seen, &parent.pool, m);
-                    parent.pool.clear();
+                    seen.push_all(&parent.cands, m);
+                    seen.push_all(&parent.pool, m);
+                    parent.pool = Dirs::default();
                     parent.unknown = true;
                     w.unknown = true;
-                    parent.cands = lost_cands(home, start, &seen, m);
+                    parent.cands = seen.lost(home, start, m);
                 } else if done.union {
-                    parent.cands.extend(done.cands);
+                    parent.cands.join(done.cands, m);
                 } else {
                     parent.cands = done.cands;
                 }
                 if !done.pool.is_empty() && !parent.unknown {
-                    parent.pool.extend(done.pool);
+                    parent.pool.join(done.pool, m);
                     parent.pending |= parent.last_join != Join::And;
                 }
             }
@@ -1708,8 +1905,8 @@ pub(super) fn walk(
             let entered = Level {
                 ctx: Some(unit.ctx),
                 depth: unit.level,
-                cands: own_paths(&top.cands, m),
-                pool: vec![],
+                cands: top.cands.share(m),
+                pool: Dirs::default(),
                 unknown: top.unknown,
                 same_shell: unit.same_shell,
                 pending: false,
@@ -1751,8 +1948,8 @@ pub(super) fn walk(
                 // written after it (none read: a `;`)
                 let j = lv.last_close.unwrap_or(Join::Seq);
                 if j == Join::And {
-                    let c = own_paths(&lv.cands, m);
-                    lv.pool.extend(c);
+                    let c = lv.cands.share(m);
+                    lv.pool.join(c, m);
                 }
                 lv.last_join = j;
                 lv.pending = j != Join::And && !lv.pool.is_empty();
@@ -1768,7 +1965,7 @@ pub(super) fn walk(
             } else {
                 kind
             };
-            let entry = own_paths(&lv.cands, m);
+            let entry = lv.cands.share(m);
             if spent_alloc(m, std::mem::size_of::<Frame>()) {
                 return w;
             }
@@ -1785,7 +1982,7 @@ pub(super) fn walk(
         if lv.pending {
             flush_pool(lv, &mut seen, home, start, &mut w, m);
         }
-        let c = own_paths(&lv.cands, m);
+        let c = lv.cands.list();
         if super::grow(&mut w.unit_cwd, m) {
             return w;
         }
@@ -1794,26 +1991,7 @@ pub(super) fn walk(
         } else {
             CwdState::Known(c)
         });
-        for (word, role, src, tilde) in words_of(unit, opts.literal_tilde, &mut w.overflow, m) {
-            let paths = resolutions(&word, tilde, &lv.cands, home, resolve, m);
-            w.total += paths.len();
-            if w.uses.len() >= MAX_USES || w.total > MAX_PATHS {
-                w.overflow = true;
-                w.structural = true;
-                return w;
-            }
-            if super::grow(&mut w.uses, m) {
-                return w;
-            }
-            w.uses.push(Use {
-                src,
-                word,
-                role,
-                unit: i,
-                paths,
-            });
-        }
-        if w.overflow || m.is_exhausted() {
+        if !read_words(&mut w, i, unit, lv.cands.as_slice(), home, resolve, opts, m) {
             return w;
         }
         // a command piped into the next one doesn't end a chain: the
@@ -1832,9 +2010,9 @@ pub(super) fn walk(
         let skipped_from = lv.last_join == Join::Or && !lv.unknown;
         let lv_skippable = lv.last_join == Join::Or;
         let entry = if skipped_from {
-            own_paths(&lv.cands, m)
+            lv.cands.share(m)
         } else {
-            vec![]
+            Dirs::default()
         };
         // a `cd` in a loop or a function body may run any number of times
         let repeats = lv
@@ -1849,7 +2027,14 @@ pub(super) fn walk(
             && !unit.seg.piped
             && !unit.background;
         let followed = !unit.grouped || in_paren;
-        let effect = match cd_effect(unit, followed, &lv.cands, start, home, resolve, m) {
+        // (once the directory is lost and the list of those named is full,
+        // where this one goes adds nothing: only that it is a `cd` counts)
+        let from = if lv.unknown && seen.is_full() {
+            &[]
+        } else {
+            lv.cands.as_slice()
+        };
+        let effect = match cd_effect(unit, followed, from, start, home, resolve, m) {
             Some(Cd::Moved(t)) if repeats => Some(Cd::Lost(t)),
             e => e,
         };
@@ -1857,39 +2042,37 @@ pub(super) fn walk(
         match effect {
             None => {
                 if join == Join::And {
-                    let c = own_paths(&lv.cands, m);
-                    lv.pool.extend(c);
+                    let c = lv.cands.share(m);
+                    lv.pool.join(c, m);
                 }
             }
             Some(Cd::Moved(targets)) => {
-                push_seen(&mut seen, &targets, m);
+                push_seen(&mut seen.dirs, &targets, m);
                 if lv.unknown {
-                    lv.cands = lost_cands(home, start, &seen, m);
-                } else if join == Join::And {
-                    lv.pool.append(&mut lv.cands);
-                    lv.cands = targets;
-                } else if join == Join::Or && exits_after(units, i, m) {
-                    lv.cands = targets;
+                    lv.cands = seen.lost(home, start, m);
                 } else {
-                    let mut next = targets;
-                    next.append(&mut lv.cands);
-                    lv.cands = next;
+                    let from = std::mem::replace(&mut lv.cands, Dirs::of(targets));
+                    if join == Join::And {
+                        lv.pool.join(from, m);
+                    } else if !(join == Join::Or && exits_after(units, i, m)) {
+                        lv.cands.join(from, m);
+                    }
                 }
             }
             Some(Cd::Lost(targets)) => {
-                push_seen(&mut seen, &targets, m);
+                push_seen(&mut seen.dirs, &targets, m);
                 if !lv.unknown {
-                    push_seen(&mut seen, &lv.cands, m);
-                    push_seen(&mut seen, &lv.pool, m);
+                    seen.push_all(&lv.cands, m);
+                    seen.push_all(&lv.pool, m);
                 }
-                lv.pool.clear();
+                lv.pool = Dirs::default();
                 lv.unknown = true;
                 w.unknown = true;
-                lv.cands = lost_cands(home, start, &seen, m);
+                lv.cands = seen.lost(home, start, m);
             }
         }
         if skipped_from && moved && !lv.unknown {
-            lv.cands.extend(entry);
+            lv.cands.join(entry, m);
         }
         lv.last_join = join;
         lv.last_close = unit.close_join;

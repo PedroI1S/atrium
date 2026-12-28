@@ -569,7 +569,6 @@ pub fn json_persister<T: Serialize + Send + 'static>(path: PathBuf) -> Persister
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
 
@@ -864,29 +863,55 @@ mod tests {
     fn the_persister_writes_a_burst_once_and_the_last_value_on_shutdown() {
         let writes = Arc::new(Mutex::new(Vec::<u32>::new()));
         let sink = writes.clone();
-        let persister = Persister::spawn(Duration::from_millis(200), move |value: &u32| {
+        // No threshold at all: std's `recv_timeout` has no deadline when
+        // `Instant::now() + Duration::MAX` overflows, so the quiet period
+        // never ends, however long the producer is paused, and only
+        // `shutdown` writes.
+        let persister = Arc::new(Persister::spawn(Duration::MAX, move |value: &u32| {
             sink.lock().unwrap().push(*value);
-        });
+        }));
         for value in 0..100 {
             persister.save(value);
         }
-        persister.shutdown();
+        shutdown_within_limit(&persister);
         assert_eq!(*writes.lock().unwrap(), vec![99]);
-        persister.shutdown();
+        shutdown_within_limit(&persister);
+    }
+
+    /// `shutdown` on a helper thread, so that a persister that hangs fails
+    /// the test (after 30 s) instead of hanging it. When it returns, the
+    /// helper thread is gone.
+    fn shutdown_within_limit<T: Send + 'static>(persister: &Arc<Persister<T>>) {
+        let persister = persister.clone();
+        let helper = std::thread::spawn(move || persister.shutdown());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !helper.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(helper.is_finished(), "shutdown did not return within 30 s");
+        helper.join().expect("the shutdown thread panicked");
     }
 
     #[test]
     fn the_persister_writes_again_after_a_quiet_period() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let counter = count.clone();
-        let persister = Persister::spawn(Duration::from_millis(20), move |_: &u32| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
+        let limit = Duration::from_secs(30);
+        let (written, writes) = mpsc::channel::<u32>();
+        let written = Mutex::new(written);
+        let persister = Arc::new(Persister::spawn(
+            Duration::from_millis(20),
+            move |value: &u32| {
+                let _ = written.lock().unwrap().send(*value);
+            },
+        ));
         persister.save(1);
-        std::thread::sleep(Duration::from_millis(150));
+        // Wait for the first write, however busy the machine is, so that the
+        // second save really comes after a quiet period.
+        assert_eq!(writes.recv_timeout(limit), Ok(1));
         persister.save(2);
-        persister.shutdown();
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // The second write must come from the quiet period, not from shutdown.
+        assert_eq!(writes.recv_timeout(limit), Ok(2));
+        shutdown_within_limit(&persister);
+        assert!(writes.try_recv().is_err(), "nothing is written twice");
     }
 
     #[test]
@@ -917,14 +942,20 @@ mod tests {
         state
             .patch_view(MAIN, "t1", &json!({"draft": "not sent yet"}))
             .unwrap();
-        let persister = json_persister::<Session>(path.clone());
+        let persister = Arc::new(json_persister::<Session>(path.clone()));
         persister.save(state.session());
-        std::thread::sleep(PERSIST_DEBOUNCE * 3);
-        // The crash: no shutdown, nothing flushed.
-        std::mem::forget(persister);
+        // Wait for the write itself (files are renamed into place whole).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The crash: no shutdown has happened, nothing was flushed, and the
+        // file is read before the worker is reclaimed.
         let session = Session::from_bytes(&std::fs::read(&path).unwrap());
         let restored = ShellState::restore(Settings::default(), &session);
         assert_eq!(restored.views["t1"].draft, "not sent yet");
+        // Only now stop the worker, so the test doesn't leak its thread.
+        shutdown_within_limit(&persister);
     }
 
     #[test]

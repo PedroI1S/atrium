@@ -1,8 +1,11 @@
 //! Peer verification for the daemon socket (contract §4, D-045).
 //!
 //! `App` authority is granted only when the connecting process is the Atrium
-//! app. The check is done once per connection, at `Hello`, and pins the
-//! process (audit token on macOS, pidfd on Linux) so pid reuse can't swap it.
+//! app. [`verify_app_connection`] checks that at `Hello`, and pins the process
+//! (audit token on macOS, pidfd on Linux) so pid reuse can't swap it. On macOS
+//! it also checks that the app holds the connection, and
+//! [`VerifiedApp::still_holds`] checks that again for each later message. On
+//! Linux that is a stated limit (D-P014).
 //!
 //! Platform minimums:
 //! - **macOS 11+**: requires `LOCAL_PEERTOKEN`, `SecCodeCopyGuestWithAttributes`
@@ -88,7 +91,63 @@ pub fn verify_app_peer(
     if ucred.uid() != my_uid {
         return Err(PeerError::OtherUser(ucred.uid()));
     }
-    platform::verify_peer(stream, my_uid, ucred.pid(), expected)
+    platform::verify_peer(stream, my_uid, ucred.pid(), expected).map(|(peer, _)| peer)
+}
+
+/// The app, verified on one connection, kept for that connection.
+///
+/// On macOS the kernel names the process that last used the app's end, and
+/// says so when it is asked. [`verify_app_peer`] therefore shows which
+/// process that is, not that it holds the connection: a stranger can leave
+/// the connection to a child, or send its commands at once, and then become
+/// the app by `exec` (contract §4, rev 3.2). On Linux that stays a limit
+/// (D-P014), and the two checks here add nothing.
+#[derive(Debug)]
+pub struct VerifiedApp {
+    pub peer: PeerInfo,
+    #[cfg(target_os = "macos")]
+    pin: platform::Pin,
+}
+
+/// [`verify_app_peer`] for a connection that said `Hello { role: App }`, to
+/// be called once `Hello` is read whole and before `Welcome` is written. On
+/// macOS it also refuses a connection on which more already waits, or which
+/// is one of the app's standard streams.
+pub fn verify_app_connection(
+    stream: &tokio::net::UnixStream,
+    expected: &AppIdentity,
+) -> Result<VerifiedApp, PeerError> {
+    let my_uid = crate::current_euid();
+    let ucred = stream
+        .peer_cred()
+        .map_err(|e| PeerError::Inspect(format!("peer_cred failed: {e}")))?;
+    if ucred.uid() != my_uid {
+        return Err(PeerError::OtherUser(ucred.uid()));
+    }
+    let (peer, _pin) = platform::verify_peer(stream, my_uid, ucred.pid(), expected)?;
+    #[cfg(target_os = "macos")]
+    platform::before_welcome(stream, peer.pid, &_pin)?;
+    Ok(VerifiedApp {
+        peer,
+        #[cfg(target_os = "macos")]
+        pin: _pin,
+    })
+}
+
+impl VerifiedApp {
+    /// Whether the app is still the last process that used its end. To be
+    /// called once a message is read whole, before anything in it is acted
+    /// on. An app that closed the connection can't be named any more, and
+    /// that is an error too.
+    pub fn still_holds(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError> {
+        #[cfg(target_os = "macos")]
+        return platform::same_user(stream, &self.pin);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = stream;
+            Ok(())
+        }
+    }
 }
 
 /// The identity of the running executable, for the app to write at install.
@@ -104,7 +163,7 @@ pub fn current_app_identity() -> std::io::Result<AppIdentity> {
 /// Whether [`verify_daemon_peer`] checks the daemon on Linux. M2S1-09 sets it.
 /// `scripts/install-stable` reads this line at the commit it installs (S17):
 /// keep it on one line, in this form.
-pub const LINUX_DAEMON_CHECK: bool = false;
+pub const LINUX_DAEMON_CHECK: bool = true;
 /// The same for macOS. M2S1-18 sets it; until then S16's interim rule applies
 /// (D-245).
 pub const MACOS_DAEMON_CHECK: bool = false;
@@ -141,15 +200,33 @@ pub struct VerifiedDaemon {
 
 /// The pidfd (Linux) or audit token (macOS). M2S1-09 defines it.
 #[derive(Debug)]
-struct DaemonPin;
+struct DaemonPin {
+    #[cfg(target_os = "linux")]
+    pidfd: std::os::fd::OwnedFd,
+}
 
 #[cfg(target_os = "linux")]
 impl VerifiedDaemon {
     /// `pidfd_send_signal` only; `ESRCH` once it has exited. There is no
     /// macOS signal (S16).
     pub fn signal(&self, sig: i32) -> std::io::Result<()> {
-        let _ = (sig, &self.pin);
-        unimplemented!("M2S1-09")
+        use std::os::fd::AsRawFd;
+        // SAFETY: the peer pidfd remains owned throughout this syscall.
+        // With flags zero the kernel supplies the signal information.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pin.pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::c_void>(),
+                0u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 }
 
@@ -191,15 +268,60 @@ pub fn verify_daemon_peer(
     stream: &tokio::net::UnixStream,
     install: &DaemonInstall,
 ) -> Result<VerifiedDaemon, PeerError> {
-    let _ = (stream, install);
-    unimplemented!("M2S1-09")
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (stream, install);
+        Err(PeerError::Unsupported)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::verify_daemon(stream, install)
+    }
 }
 
 /// This app's own install. On Linux, from its executable's canonical path; on
 /// macOS, from the path `proc_pidpath` gives for the app's own pid, read once at
 /// start and kept (not `realpath`'s; S16).
 pub fn own_install() -> std::io::Result<DaemonInstall> {
-    unimplemented!("M2S1-09")
+    let exe = std::env::current_exe()?.canonicalize()?;
+    install_for(&exe)
+}
+
+fn commit_folder(dir: &std::path::Path) -> bool {
+    dir.file_name().is_some_and(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.len() == 40 && bytes.iter().all(u8::is_ascii_hexdigit)
+    })
+}
+
+fn install_for(exe: &std::path::Path) -> std::io::Result<DaemonInstall> {
+    let dir = exe
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no executable directory"))?;
+    #[cfg(target_os = "linux")]
+    let version = Some(dir);
+    #[cfg(target_os = "macos")]
+    let version = dir
+        .ends_with("Atrium.app/Contents/MacOS")
+        .then(|| dir.ancestors().nth(3))
+        .flatten();
+    if let Some(version) = version
+        && let Some(root) = version.parent()
+    {
+        match root.join(".atrium-install-root").symlink_metadata() {
+            Ok(meta) if meta.is_file() && commit_folder(version) => {
+                return Ok(DaemonInstall::Stable {
+                    root: root.to_owned(),
+                });
+            }
+            Ok(_) => return Err(std::io::Error::other("invalid stable installation")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(DaemonInstall::Dev {
+        dir: dir.to_owned(),
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -236,10 +358,38 @@ mod platform {
     const ERR_SEC_CS_UNSIGNED: OSStatus = -67062;
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct AuditToken {
         val: [u32; 8],
     }
+
+    /// The whole token that the app was verified by.
+    #[derive(Debug)]
+    pub(super) struct Pin(AuditToken);
+
+    /// The start of `struct socket_fdinfo` (`<sys/proc_info.h>`), up to the
+    /// Unix socket's `unsi_conn_so`. The asserts hold the layout that a C
+    /// program built against the SDK prints.
+    #[repr(C)]
+    struct SocketFdInfo {
+        file_and_stat: [u64; 20],
+        /// The kernel's name for this socket, the same for every copy of it.
+        soi_so: u64,
+        /// `soi_pcb` to the second `sockbuf_info`, which the check ignores.
+        middle: [u64; 11],
+        soi_kind: i32,
+        rfu_1: u32,
+        /// The name of the socket this one is connected to; 0 without one.
+        unsi_conn_so: u64,
+        rest: [u64; 65],
+    }
+
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const SOCKINFO_UN: i32 = 3;
+    const _: () = assert!(size_of::<SocketFdInfo>() == 792);
+    const _: () = assert!(std::mem::offset_of!(SocketFdInfo, soi_so) == 160);
+    const _: () = assert!(std::mem::offset_of!(SocketFdInfo, soi_kind) == 256);
+    const _: () = assert!(std::mem::offset_of!(SocketFdInfo, unsi_conn_so) == 264);
 
     #[repr(C)]
     struct CFDictionaryKeyCallBacks {
@@ -426,6 +576,101 @@ mod platform {
             .filter(|&p| p > 0)
             .ok_or_else(|| PeerError::Inspect(format!("invalid peer pid {pid}")))?;
         Ok((token, euid, pid_u32))
+    }
+
+    /// The Unix socket that descriptor `fd` of process `pid` is. `None`: it
+    /// isn't open, or it is something else.
+    fn unix_socket(pid: u32, fd: libc::c_int) -> Result<Option<SocketFdInfo>, PeerError> {
+        let failed = |why: String| PeerError::Inspect(format!("descriptor {fd} of {pid}: {why}"));
+        let pid = libc::pid_t::try_from(pid).map_err(|_| failed("an invalid pid".into()))?;
+        let size = size_of::<SocketFdInfo>();
+        // SAFETY: the struct is plain integers, for which zero is valid;
+        // `__error` is this thread's own `errno`; and the kernel writes at
+        // most the length it is given.
+        let (info, got) = unsafe {
+            let mut info: SocketFdInfo = std::mem::zeroed();
+            *libc::__error() = 0;
+            let got = libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                (&raw mut info).cast(),
+                size as libc::c_int,
+            );
+            (info, got)
+        };
+        // A failure is 0 as well as -1.
+        if got <= 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::EBADF | libc::ENOTSOCK) => Ok(None),
+                _ => Err(failed(error.to_string())),
+            };
+        }
+        if usize::try_from(got) != Ok(size) {
+            return Err(failed(format!("an answer of {got} bytes")));
+        }
+        Ok((info.soi_kind == SOCKINFO_UN).then_some(info))
+    }
+
+    /// Contract §4, rev 3.2, rule 1: what must hold between `Hello` and
+    /// `Welcome`.
+    pub(super) fn before_welcome(
+        stream: &tokio::net::UnixStream,
+        app: u32,
+        pin: &Pin,
+    ) -> Result<(), PeerError> {
+        let mut byte = 0u8;
+        // SAFETY: the descriptor is live, and one byte may be written to
+        // `byte`. Nothing is taken out of the socket.
+        let waiting = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        match waiting {
+            0 => return Err(PeerError::Inspect("the peer closed".into())),
+            1.. => {
+                return Err(PeerError::NotApp(
+                    "the peer sent more before it was welcomed".into(),
+                ));
+            }
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    return Err(PeerError::Inspect(format!("recv failed: {error}")));
+                }
+            }
+        }
+
+        let own = unix_socket(std::process::id(), stream.as_raw_fd())?
+            .ok_or_else(|| PeerError::Inspect("the connection isn't a Unix socket".into()))?;
+        if own.unsi_conn_so == 0 {
+            return Err(PeerError::Inspect("the peer closed".into()));
+        }
+        for fd in 0..=2 {
+            if unix_socket(app, fd)?.is_some_and(|stream| stream.soi_so == own.unsi_conn_so) {
+                return Err(PeerError::NotApp(format!(
+                    "the connection is the app's descriptor {fd}"
+                )));
+            }
+        }
+        // Last, so that the bare pid above was the verified process's.
+        same_user(stream, pin)
+    }
+
+    /// Whether the kernel still names the process that was verified.
+    pub(super) fn same_user(stream: &tokio::net::UnixStream, pin: &Pin) -> Result<(), PeerError> {
+        let (token, _, pid) = peer_audit_token(stream.as_fd())?;
+        if token != pin.0 {
+            return Err(PeerError::NotApp(format!(
+                "another process used the connection (pid {pid})"
+            )));
+        }
+        Ok(())
     }
 
     fn sec_code_from_token(token: &AuditToken) -> Result<CfRef, PeerError> {
@@ -620,7 +865,7 @@ mod platform {
         my_uid: u32,
         _cred_pid: Option<libc::pid_t>,
         expected: &AppIdentity,
-    ) -> Result<PeerInfo, PeerError> {
+    ) -> Result<(PeerInfo, Pin), PeerError> {
         let (token, token_euid, pid) = peer_audit_token(stream.as_fd())?;
         if token_euid != my_uid {
             return Err(PeerError::OtherUser(token_euid));
@@ -639,11 +884,12 @@ mod platform {
                         .map(|i| i.executable)
                         .ok_or_else(|| PeerError::Inspect("peer executable unavailable".into()))?,
                 };
-                Ok(PeerInfo {
+                let peer = PeerInfo {
                     pid,
                     uid: my_uid,
                     executable,
-                })
+                };
+                Ok((peer, Pin(token)))
             }
             AppIdentity::MacUnsigned {
                 executable: expected_exe,
@@ -681,11 +927,12 @@ mod platform {
                         executable.display()
                     )));
                 }
-                Ok(PeerInfo {
+                let peer = PeerInfo {
                     pid,
                     uid: my_uid,
                     executable,
-                })
+                };
+                Ok((peer, Pin(token)))
             }
             AppIdentity::Linux { .. } => Err(PeerError::NotApp(
                 "Linux app identity cannot verify a macOS peer".into(),
@@ -797,6 +1044,255 @@ mod platform {
         }
     }
 
+    // S16. Share the socket pinning primitive with M1. A pathname, even
+    // if it still exists, cannot tell us the mode of a replaced binary.
+    fn trusted(owner: u32, mode: u32, uid: u32) -> bool {
+        (owner == 0 || owner == uid) && mode & 0o022 == 0
+    }
+
+    fn inspect(e: io::Error) -> PeerError {
+        PeerError::Inspect(e.to_string())
+    }
+
+    /// The reason the app logs. A umask of 002 makes Cargo's folders
+    /// group-writable, so it says what it found.
+    fn unsafe_file(what: &str, meta: &std::fs::Metadata) -> PeerError {
+        PeerError::Inspect(format!(
+            "{what} must belong to you or root and be writable only by its owner, \
+             but it has uid {} and mode {:04o}",
+            meta.uid(),
+            meta.mode() & 0o7777
+        ))
+    }
+
+    /// `path` is opened, `shown` is what the reason calls it.
+    fn directory(path: &Path, shown: &Path, uid: u32) -> Result<std::fs::File, PeerError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)
+            .map_err(inspect)?;
+        let meta = file.metadata().map_err(inspect)?;
+        if !trusted(meta.uid(), meta.mode(), uid) {
+            return Err(unsafe_file(
+                &format!("the daemon's folder {}", shown.display()),
+                &meta,
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn verify_daemon(
+        stream: &tokio::net::UnixStream,
+        install: &super::DaemonInstall,
+    ) -> Result<super::VerifiedDaemon, PeerError> {
+        let cred = stream.peer_cred().map_err(inspect)?;
+        check_socket(stream, cred.uid(), cred.pid(), install)
+    }
+
+    fn check_socket(
+        stream: &tokio::net::UnixStream,
+        uid: u32,
+        pid: Option<i32>,
+        install: &super::DaemonInstall,
+    ) -> Result<super::VerifiedDaemon, PeerError> {
+        if uid != crate::current_euid() {
+            return Err(PeerError::OtherUser(uid));
+        }
+        let pid =
+            pid.filter(|p| *p > 0)
+                .ok_or_else(|| PeerError::Inspect("missing daemon pid".into()))? as u32;
+        // SO_PEERPIDFD binds the pin to this socket, even on PID reuse.
+        let pidfd = peer_pidfd(stream.as_fd())?;
+        inspect_daemon(pidfd, pid, install)
+    }
+
+    fn inspect_daemon(
+        pidfd: OwnedFd,
+        pid: u32,
+        install: &super::DaemonInstall,
+    ) -> Result<super::VerifiedDaemon, PeerError> {
+        use super::DaemonInstall;
+        use std::os::unix::fs::OpenOptionsExt;
+        let uid = crate::current_euid();
+
+        let proc_exe = format!("/proc/{pid}/exe");
+        let binary = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&proc_exe)
+            .map_err(inspect)?;
+        let meta = binary.metadata().map_err(inspect)?;
+        if !meta.is_file() || !trusted(meta.uid(), meta.mode(), uid) {
+            return Err(unsafe_file("the daemon's executable", &meta));
+        }
+        let pinned = format!("/proc/self/fd/{}", binary.as_raw_fd());
+        let reported = std::fs::read_link(&pinned).map_err(inspect)?;
+        let mut identity = crate::supervise::identify(pid)
+            .map_err(inspect)?
+            .ok_or_else(|| PeerError::Inspect("daemon exited".into()))?;
+        if identity.executable != reported {
+            return Err(PeerError::Inspect("daemon changed executable".into()));
+        }
+        let dir = reported
+            .parent()
+            .ok_or_else(|| PeerError::Inspect("missing daemon directory".into()))?;
+        let executable = dir.join("atriumd");
+        if reported != executable && reported != dir.join("atriumd (deleted)") {
+            return Err(PeerError::Inspect("unexpected daemon name".into()));
+        }
+        let folder = match install {
+            DaemonInstall::Dev { dir: expected } if dir == expected => directory(dir, dir, uid)?,
+            DaemonInstall::Stable { root }
+                if dir.parent() == Some(root) && super::commit_folder(dir) =>
+            {
+                let base = directory(root, root, uid)?;
+                let relative = Path::new(&format!("/proc/self/fd/{}", base.as_raw_fd()))
+                    .join(dir.file_name().unwrap());
+                directory(&relative, dir, uid)?
+            }
+            _ => {
+                return Err(PeerError::Inspect(format!(
+                    "it runs from {}, which isn't this app's install",
+                    dir.display()
+                )));
+            }
+        };
+        let at = format!("/proc/self/fd/{}", folder.as_raw_fd());
+        if std::fs::read_link(&at).map_err(inspect)? != dir {
+            return Err(PeerError::Inspect("daemon directory changed".into()));
+        }
+        if reported != executable && meta.nlink() != 0 {
+            // A rebuild can unlink this dentry but leave a hard link in
+            // Cargo's deps folder. Rule out a literal suffixed filename
+            // relative to the checked directory. The process path and
+            // inode must still agree below, after the lookup.
+            match std::fs::symlink_metadata(Path::new(&at).join("atriumd (deleted)")) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(PeerError::Inspect("ambiguous deleted executable".into())),
+            }
+        }
+        if reported == executable {
+            let disk =
+                std::fs::symlink_metadata(Path::new(&at).join("atriumd")).map_err(inspect)?;
+            if (disk.dev(), disk.ino()) != (meta.dev(), meta.ino()) {
+                return Err(PeerError::Inspect("daemon file changed".into()));
+            }
+        }
+        let current = std::fs::metadata(&proc_exe).map_err(inspect)?;
+        if (current.dev(), current.ino()) != (meta.dev(), meta.ino())
+            || std::fs::read_link(&proc_exe).map_err(inspect)? != reported
+        {
+            return Err(PeerError::Inspect(
+                "daemon changed during verification".into(),
+            ));
+        }
+        verify_pidfd_alive(pidfd.as_fd())?;
+        // The lock was written before a possible unlink.
+        identity.executable = executable.clone();
+        Ok(super::VerifiedDaemon {
+            pid,
+            executable,
+            identity,
+            pin: super::DaemonPin { pidfd },
+        })
+    }
+
+    #[cfg(test)]
+    mod daemon_tests {
+        use super::super::DaemonInstall;
+        use super::*;
+        use std::{
+            fs,
+            os::unix::fs::{DirBuilderExt, PermissionsExt},
+            time::Duration,
+        };
+        use tokio::net::UnixListener;
+
+        #[test]
+        fn fixture() {
+            use std::io::Read;
+            if let Some(socket) = std::env::var_os("ATRIUM_PIN_TEST_SOCKET") {
+                let mut s = std::os::unix::net::UnixStream::connect(socket).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                let _ = s.read(&mut [0]);
+            }
+        }
+
+        struct Folder(std::path::PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[tokio::test]
+        async fn socket_pin_outlives_the_pid_and_rejects_a_valid_substitute() {
+            let dir = std::env::temp_dir().join(format!("atrium-pin-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let _cleanup = Folder(dir.clone());
+            let dir = dir.canonicalize().unwrap();
+            let exe = dir.join("atriumd");
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let socket = dir.join("sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let spawn = || {
+                let mut command = tokio::process::Command::new(&exe);
+                command
+                    .args(["--exact", "peer::platform::daemon_tests::fixture"])
+                    .env_clear()
+                    .env("ATRIUM_PIN_TEST_SOCKET", &socket)
+                    .kill_on_drop(true);
+                // Another test's fork may hold the copy's writable descriptor
+                // until its own exec (ETXTBSY).
+                for _ in 0..500 {
+                    match command.spawn() {
+                        Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        child => return child.unwrap(),
+                    }
+                }
+                panic!("the fixture's executable stayed busy");
+            };
+            let install = DaemonInstall::Dev { dir: dir.clone() };
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut old = spawn();
+                let (stale, _) = listener.accept().await.unwrap();
+                let pin = peer_pidfd(stale.as_fd()).unwrap();
+                old.kill().await.unwrap();
+                let mut next = spawn();
+                let (live, _) = listener.accept().await.unwrap();
+                let valid = super::super::verify_daemon_peer(&live, &install).unwrap();
+                assert_eq!(Some(valid.pid), next.id());
+                let uid = crate::current_euid();
+                // As if the kernel had given the dead peer's pid to `next`,
+                // whose /proc entry, executable and folder all pass. Only
+                // the pin can tell: its liveness (H1), and that it comes
+                // from the socket and not from the pid (H2).
+                assert!(matches!(inspect_daemon(pin,valid.pid,&install),
+                    Err(PeerError::Inspect(reason)) if reason.contains("pidfd_send_signal")));
+                assert!(check_socket(&stale, uid, Some(valid.pid as i32), &install).is_err());
+                assert!(matches!(
+                    check_socket(&live, uid.wrapping_add(1), Some(valid.pid as i32), &install),
+                    Err(PeerError::OtherUser(_))
+                ));
+                next.kill().await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_foreign_owner_is_refused_even_with_safe_mode() {
+        assert!(!trusted(1234, 0o755, 1235));
+        assert!(trusted(0, 0o755, 1235));
+        assert!(trusted(1235, 0o755, 1235));
+    }
+
     fn check_root_owned_tree(
         expected_exe: &Path,
         proc_dev_ino: (u64, u64),
@@ -873,7 +1369,7 @@ mod platform {
         my_uid: u32,
         cred_pid: Option<libc::pid_t>,
         expected: &AppIdentity,
-    ) -> Result<PeerInfo, PeerError> {
+    ) -> Result<(PeerInfo, ()), PeerError> {
         let raw_pid = cred_pid
             .filter(|&p| p > 0)
             .ok_or_else(|| PeerError::Inspect("SO_PEERCRED returned no pid".into()))?;
@@ -924,11 +1420,12 @@ mod platform {
         // exact process pinned by `SO_PEERPIDFD` at connect time.
         verify_pidfd_alive(pidfd.as_fd())?;
 
-        Ok(PeerInfo {
+        let peer = PeerInfo {
             pid,
             uid: my_uid,
             executable: actual_exe,
-        })
+        };
+        Ok((peer, ()))
     }
 
     pub(super) fn current_identity() -> io::Result<AppIdentity> {
