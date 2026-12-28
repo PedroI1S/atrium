@@ -63,6 +63,11 @@ pub enum PeerError {
     /// (contract S16's interim rule). A failure anywhere else.
     #[error("this system can't verify the daemon yet")]
     Unsupported,
+    /// Only from `VerifiedDaemon::after_reply` on macOS: the system names no
+    /// peer any more (`ENOTCONN`). A failed check like the others; the window
+    /// adds a sentence (contract S16).
+    #[error("the peer closed the connection before it could be checked again")]
+    Closed,
 }
 
 /// Verifies the peer of a connected unix socket against `expected`. Any
@@ -230,6 +235,54 @@ impl VerifiedDaemon {
     }
 }
 
+/// What [`VerifiedDaemon::before_hello`] found (S16, step 7).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforeHello {
+    /// Nothing waits, and none of the process's standard streams is the
+    /// connection. `Hello` may be sent, at once.
+    Ready,
+    /// The peer closed first, and nothing waits: the daemon is unreachable,
+    /// which says nothing about its identity.
+    Closed,
+}
+
+/// S16, step 7: the handshake must come from the verified process. The kernel
+/// makes the audit token when it is asked, for the process that last used the
+/// daemon's end, so [`verify_daemon_peer`] alone doesn't show who holds the
+/// connection.
+///
+/// Both together show that the same program of the same process was the last to
+/// use the daemon's end, before and after. They don't show that nobody else
+/// has a copy of the connection (S16, "What stays open").
+#[cfg(target_os = "macos")]
+impl VerifiedDaemon {
+    /// The last thing before `Hello` is written, with no wait in between and
+    /// nothing read from `stream` yet. First the process's descriptors 0, 1
+    /// and 2, then the look at what waits: a reply that somebody queues while
+    /// the descriptors are read is still seen.
+    pub fn before_hello(&self, stream: &tokio::net::UnixStream) -> Result<BeforeHello, PeerError> {
+        let _ = (stream, &self.pin);
+        unimplemented!("M2S1-18")
+    }
+
+    /// Once the first frame is read whole from the same `stream`, before it is
+    /// parsed or used in any other way. Every error is a failure,
+    /// [`PeerError::Closed`] (`ENOTCONN`) included.
+    pub fn after_reply(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError> {
+        let _ = (stream, &self.pin);
+        unimplemented!("M2S1-18")
+    }
+
+    /// Whether `other` is the same process, with no `exec` in between: the
+    /// audit tokens are equal. `identity` doesn't show an `exec` of the same
+    /// file. For a replacement, which uses a fresh connection (S16).
+    pub fn is_same_process(&self, other: &VerifiedDaemon) -> bool {
+        let _ = (&self.pin, &other.pin);
+        unimplemented!("M2S1-18")
+    }
+}
+
 /// S16: pins the connected process exactly as [`verify_app_peer`] does, then
 /// checks the executable path's shape, its folders and the executable itself
 /// through the pin. Any failure is an error. On macOS it answers
@@ -249,7 +302,25 @@ pub fn verify_daemon_peer(
     }
 }
 
-/// This app's own install, from its executable's canonical path.
+/// This app's own daemon, both parts from one look at the app's own path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDaemon {
+    /// What [`verify_daemon_peer`] checks against.
+    pub install: DaemonInstall,
+    /// `atriumd` next to the app's file, in every kind of install: the daemon
+    /// that this app starts.
+    pub executable: PathBuf,
+}
+
+/// The app calls this once, when it starts, and keeps the answer (S16). On
+/// macOS the app's own path is the one `proc_pidpath` gives for its pid, which
+/// isn't always `realpath`'s; on Linux it is the canonical one.
+pub fn own_daemon() -> std::io::Result<OwnDaemon> {
+    unimplemented!("M2S1-18")
+}
+
+/// This app's own install, from its executable's canonical path. M2S1-18
+/// replaces it by [`own_daemon`].
 pub fn own_install() -> std::io::Result<DaemonInstall> {
     let exe = std::env::current_exe()?.canonicalize()?;
     install_for(&exe)
