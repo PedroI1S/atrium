@@ -9,7 +9,7 @@ use crate::policy::model::{
 };
 use crate::policy::tools::ALLOW_HOME_FOLLOWED_SEARCH;
 
-use super::{check_git_selection, classify_unit};
+use super::{SearchDoubt, check_git_selection, classify_unit, read_search_in_doubt};
 
 fn w(s: &str) -> Word {
     Word::from_parts(
@@ -67,6 +67,47 @@ fn git_sel(words: Vec<Word>) -> (ToolEffects, Vec<crate::policy::model::PartResu
         out.exhausted
     );
     (eff, out.results)
+}
+
+fn search_doubt(args: &[&str]) -> Option<SearchDoubt> {
+    let u = unit_strs(args);
+    let mut budget = ComputeBudget::with_default_limits();
+    let eff = classify_unit(&u, &FoldRules::REV4, &mut budget).expect("classify");
+    read_search_in_doubt(&u, &eff, &mut budget).expect("default budget")
+}
+
+/// Issue 122: only a search with an unknown or late option is read again.
+#[test]
+fn a_search_is_read_in_doubt_only_with_an_unknown_option() {
+    for known in [
+        &["rg", "-L", "-g", "*.rs", "foo", "src"][..],
+        &["rg", "foo", "src", "-g", "*.rs"][..],
+        &["grep", "-rn", "--include=*.rs", "foo", "."][..],
+        &["git", "grep", "-n", "foo"][..],
+        &["cat", "--zz", "README.md"][..],
+    ] {
+        assert_eq!(search_doubt(known), None, "{known:?}");
+    }
+    assert!(search_doubt(&["git", "grep", "--zz", "foo"]).is_some());
+
+    // the filters after the option, names before patterns; the one before
+    // it stays among the effects
+    let doubt = search_doubt(&["rg", "-g", "a", "--zz", "-g", "*.rs", "-g", "b", "foo"]).unwrap();
+    let words = |at: usize| -> Vec<Option<usize>> {
+        doubt.filters[at].iter().map(|f| f.argv_index).collect()
+    };
+    assert_eq!((words(0), words(1)), (vec![Some(7)], vec![Some(5)]));
+
+    // whether every reading names a tree
+    for (args, none) in [
+        (&["rg", "--zz", "foo", "src"][..], true),
+        (&["rg", "--zz=x", "foo", "src"][..], false),
+        (&["rg", "--zz", "-e", "foo", "src"][..], false),
+        (&["rg", "--zz", "x", "foo", "src"][..], false),
+    ] {
+        let doubt = search_doubt(args).unwrap();
+        assert_eq!(doubt.may_name_no_tree, none, "{args:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

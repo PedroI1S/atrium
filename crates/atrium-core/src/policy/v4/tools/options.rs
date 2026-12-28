@@ -516,6 +516,62 @@ pub(crate) fn read_unit<V: ArgvBytes + ?Sized>(
     Ok(out)
 }
 
+/// Where `grep` may be git's subcommand though `read` took another word for
+/// it: an unlisted global option may take the word after it (`git --zz x
+/// grep`; issue 122). One pass over the words: after an unlisted option, both
+/// the next word and the one after it may be the command line going on.
+pub(crate) fn git_grep_in_doubt<V: ArgvBytes + ?Sized>(
+    argv: &V,
+    read: &UnitOptions,
+    budget: &mut ComputeBudget,
+) -> Result<Option<usize>, Exhausted> {
+    let Some(unknown) = read.unknown else {
+        return Ok(None);
+    };
+    // an unlisted option of the subcommand itself, or `git grep` as read
+    if read.git_sub.is_some_and(|at| at < unknown)
+        || matches!(
+            read.git_row.map(|r| r.model),
+            Some(GitSubModel::TreeReader(_))
+        )
+    {
+        return Ok(None);
+    }
+    // whether some reading goes on at word `i`, and at the one after it
+    let (mut here, mut next) = (true, false);
+    for i in unknown..argv.argc() {
+        let mut after = false;
+        if here {
+            match read_token(&GIT_GLOBAL_OPTIONS, argv.word(i), &mut |_| {}, budget)? {
+                TokenRead::Operand => {
+                    let word = argv.word(i);
+                    budget.charge(
+                        (word.len() as u64 + 1).saturating_mul(tools::GIT_SUB_ROWS.len() as u64),
+                    )?;
+                    if let Some(GitSubModel::TreeReader(_)) =
+                        tools::lookup_git_sub(word).map(|r| r.model)
+                    {
+                        return Ok(Some(i));
+                    }
+                }
+                TokenRead::EndOfOptions => {}
+                TokenRead::Unknown => (next, after) = (true, true),
+                TokenRead::Options {
+                    next: None,
+                    doubt_next,
+                    ..
+                } => (next, after) = (true, doubt_next),
+                TokenRead::Options { next: Some(_), .. } => after = true,
+            }
+        }
+        if !next && !after {
+            break;
+        }
+        (here, next) = (next, after);
+    }
+    Ok(None)
+}
+
 /// D-230's reading of a unit's argv for P2: `None` for a tool without a
 /// list (no allocation then).
 pub(crate) fn read_words_of(
