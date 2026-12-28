@@ -132,14 +132,17 @@ async fn a_stop_waits_for_the_git_of_a_dropped_fingerprint() {
     until(async || fingerprints(&bench) == 1).await;
     let inner = bench.inner().clone();
     let held = bench.gates.before("process_clear");
-    bench.daemon.stop(true);
-    let mut stopped = std::pin::pin!(bench.daemon.stopped());
+    let mut daemon = bench.daemon;
+    daemon.stop(true);
     held.reached().await;
-    let early = tokio::time::timeout(Duration::from_secs(2), &mut stopped).await;
+    // Not `stopped`: that waits for `inner` too, which this test holds.
+    let early = tokio::time::timeout(Duration::from_secs(2), daemon.served()).await;
     assert!(early.is_err(), "git still has its row");
     drop(held);
-    tokio::time::timeout(STOPS, stopped).await.unwrap();
+    tokio::time::timeout(STOPS, daemon.served()).await.unwrap();
     assert!(inner.ws.store.processes().await.unwrap().is_empty());
+    drop(inner);
+    stop(daemon).await;
 }
 
 /// Pauses the runner: a run in the linked worktree can't store its start.
