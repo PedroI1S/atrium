@@ -1,6 +1,6 @@
 # M2S1-07a-daemon-workspaces · issue #9
 
-2026-12-20. This handoff covers the three stages of issue #9. The fourth review of A and B read `076c06e2`. This rework starts at `bb5aa96b`, which includes stage C's revised session recovery. [Stage B's handoff](M2S1-07a-b.md) explains the admission decision, the store limits, the tests and what still needs work in `atrium-git` before merge.
+2026-12-28. This handoff covers the three stages of issue #9. The last round is the rework of [stage C's third review](#third-review-of-stage-c). It starts at `283e2973`, where `dev` is merged at `bc0fc0c6`. [Stage B's handoff](M2S1-07a-b.md) explains the admission decision, the store limits, the tests and what needed work in `atrium-git` before merge.
 
 No contract, schema, dependency or other crate was changed.
 
@@ -23,6 +23,65 @@ No contract, schema, dependency or other crate was changed.
 | `M2S1-07a-ab-astra-design.md` | The design for the two rounds after it | Its daemon part is followed, with the differences that stage B's handoff lists |
 | `M2S1-07a-c-neon-r2.md` | C | Stage C reworked the session and check paths. Its handoff describes those changes. |
 | `M2S1-07a-ab-neon-r4.md` | A and B | All nine findings addressed in this tree. The previously deferred findings remain open. |
+| `M2S1-07a-c-opus-r3.md` | C | All six findings done, see the next section. |
+
+## Third review of stage C
+
+Each test below was seen to fail with its fix taken out, unless it says otherwise. They are in `sessions/tests.rs` and `checks/tests/starts.rs`.
+
+| Finding | What holds now | Test |
+|---|---|---|
+| 1. A full disk kept the daemon from starting | If a full disk refuses to archive a failed start, the daemon starts. The thread stays hidden, in the hub too, and is archived when there is space. Any other store error still fails the start. | `a_restart_on_a_full_disk_takes_a_failed_start_back_later` |
+| 2. A Home resume started an agent after the stop | `reserve` asks for the phase under the sessions lock, right before the session gets its place. Once the daemon is stopping, the answer is `Invalid` "the daemon is stopping". | `a_home_resume_starts_nothing_once_the_daemon_stops` |
+| 3. A second resume left an incarnation open | `ResumeThread` closes the incarnation that the store has, not the one in the list. | `a_second_resume_closes_what_a_failed_one_began` |
+| 4. No check ran if a folder above could be entered but not listed | `checks::files::folder_at` walks from `/`, follows no link, and opens the folders on the way only to enter them. Only the last one must be readable. The slots and `config::Checkout::open` both use it. | `a_folder_on_the_way_needs_only_to_be_entered`. `a_walk_from_the_root_follows_no_link` guards what it refuses; I didn't see that one fail. |
+| 5. A superseded run took its closing fingerprint | A run that is replaced during its first fingerprint ends at once: the runner does that since #103. The case left was a run whose first fingerprint is done and whose start waits for `Edit`. The book marks it when the newer run is accepted, so it never starts, and no fingerprint is taken for it. | `a_run_replaced_before_its_start_is_stored_never_starts`. `a_run_replaced_during_its_first_fingerprint_takes_no_other` covers the runner's part. I didn't see that one fail, because `atrium-checks` was not mine to change. |
+| 6. No test proved the cleanup after a restart | The restart test also looks at the store and at `SubscribeInbox`. | `a_restart_finishes_taking_back_a_failed_start` |
+
+**Changed order on one connection.** A `ResumeThread` no longer blocks the connection it came on. A `Shutdown` that is sent right after it, without waiting for its answer, used to stop the new session. Now it can get `NotRunning`, and the session goes on. The contract promises no order here, and the app waits for the answer.
+
+### CI's failure
+
+`an_overdue_cleanup_is_ended` failed on both systems. The test was wrong. Its fake git holds the deletion of a branch by the text `update-ref -d`. #70 changed that call to `update-ref --no-deref -d`. CI builds the merge with `dev`, so nothing was held there, and the creation ended before the test could cancel its cleanup. The fake git now accepts options in between. With the old text the test fails here too.
+
+### What #99 and #103 changed for the daemon
+
+- **A stop waits for the git of a dropped fingerprint.** The runner now drops the call when a run is cancelled. Git goes on in a task of its own, which ends it and clears its row. `checks::stop_all` waits for these tasks. Test: `a_stop_waits_for_the_git_of_a_dropped_fingerprint`.
+- **`Recorder::confirm`** no longer looks at the cancel, because the runner does. Its comment says what is left: a stop, and 8 s.
+- **A pause during the first fingerprint** sends the run back to the queue. It starts over in another task, so the book forgets the old one. Otherwise the run's own fingerprint would be refused. Test: `a_run_paused_during_its_first_fingerprint_starts_over`.
+- **`may_start` is asked again for a running run** after a pause. Draining no longer holds such a run, or it would never end. Test: `a_started_run_goes_on_after_a_pause_while_the_daemon_drains`.
+
+### Git after a crash on macOS
+
+`s13_killed_during_check_commit_and_terminal` failed every time on a Mac whose `git` is Apple's `/usr/bin/git`. The test was right. That program replaces itself with the git of the developer tools right after its start, so its row named a program that no longer ran. After a crash the next start would not have ended that git, and would have blocked the worktree and its root.
+
+Checks already had the answer: the row follows the process. This is now in `blocks/follow.rs`, and `blocks::Recorder` does it for git and for checks. Git gets its first look after 100 ms, so most calls of git cost nothing more. Tests: `the_row_of_git_names_the_program_it_runs_now` (written for both systems, run on macOS), and the one above. Both fail when git isn't followed.
+
+What stays:
+- If the daemon dies before the first look, the row still names the old program. The next start then blocks, as it does for any process it can't be sure of. It never kills a wrong one.
+- Terminals are not followed. A shell would be looked at once a second for as long as it is open.
+- The full answer is `KernelId` in `atrium-host` (contract §3.5, #69, PR 108), which has no code yet. When it comes, `follow` must copy `kernel_id` from the old record, or it can go. The two tests that compare a row with `identify` must then leave that field out.
+
+### Time limits in the tests
+
+The library tests now wait as long as those of `tests/common` (`SOON`, 60 s). A stop gets 30 s (`STOPS`). That has to stay well below the daemon's own 60 s, or a stop that only ends by its limit would pass.
+
+### What I ran
+
+macOS 27, Apple's git 2.54.0, on a busy machine, one test file at a time. The code is that of `a8c8b371`.
+
+- `cargo fmt -p atrium-daemon -- --check`, `git diff --check`, and clippy `-p atrium-daemon --all-targets --locked -- -D warnings`: clean.
+- The library's modules `blocks`, `checks`, `sessions`, `workspaces`, `git_ops`, `worktrees`: 88 passed, 0 failed.
+- `m2s1_recovery` 20, `m2s1_checks` 26, `m2s1_sessions` 10, `m2s1_git` 34: all passed.
+- `m2s1_workspaces` 26 and `m2s1_worktrees` 27: all pass, but not every time, see below.
+
+**Open: two tests with about 1,000 worktrees can fail on a slow disk.** They are `discovery_counts_overflow_and_oversize_without_truncation` and `req2_discovery_up_to_cap_with_default_base`. `AddWorkspace` stores each worktree by itself and has 8 s for everything. When the disk is slow it answers `DeadlineExceeded`. I ran `m2s1_worktrees` five times with and five times without the change to git's rows, in turns. The second test failed in 3 and in 2 of them, in the same few minutes, so that change is not the cause. A user with that many worktrees could see it too. To store them together, `atrium-core` needs a new call, so I changed neither the code nor the limit.
+
+**Not checked:**
+- Linux. There the walk opens folders with `O_PATH`, on macOS with `O_SEARCH`. I only read the Linux line.
+- git 2.39, and the full suites, which a later task runs.
+
+**Next round:** issue #68 (the marks, and `ProcessRecorder::start`). Its code is in PR 137, in review. The brief for the daemon is the section "What the daemon must do" of its handoff, `issue68-ownership-marks.md` on `agent/opus/issue68-ownership-marks`. Nothing here builds on it or stands in for it.
 
 ## Fourth review of A and B
 
@@ -74,7 +133,7 @@ No contract, schema, dependency or other crate was changed.
 Sessions, workspaces and terminals are told at the same time, so the whole stop takes as long as the slowest one.
 
 1. As soon as the phase is Stopping (`request_stop` calls `workspaces::stop_now`), the stop token ends every wait, disk look and short read of a command. The answer is `Busy` "Daemon stopping". Every operation is cancelled at the same moment, because closing the connections can take 2 s more.
-2. Each operation cleans up and stores its outcome. Checks are interrupted.
+2. Each operation cleans up and stores its outcome. Checks are interrupted, and the git of their fingerprints is waited for.
 3. When all have ended, or the time is over, `closed` is set. No process is recorded after it, also not one whose recording is under way: each asks for it last.
 4. At the same moment `cleanup_token()` is cancelled. It ends the daemon's own overdue cleanups. Then the stop waits for Edit, at most 1 s, so that a refused record is gone.
 
