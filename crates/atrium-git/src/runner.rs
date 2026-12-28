@@ -66,7 +66,10 @@ async fn drain(
     }
 }
 
-/// What a process is given to read.
+/// What must still hold when a process starts.
+type Check = Box<dyn FnOnce() -> Result<(), GitError> + Send>;
+
+/// What a process is given to read, and what it needs to start.
 #[derive(Default)]
 pub(crate) struct Input {
     pub stdin: Option<Vec<u8>>,
@@ -74,10 +77,16 @@ pub(crate) struct Input {
     /// (`inherited_path`). For a file without a name: nothing of it is left,
     /// however either process ends.
     pub file: Option<std::fs::File>,
+    /// Asked after the process was recorded, which can take a while, and right
+    /// before it starts. Its error is the answer, and nothing starts.
+    pub check: Option<Check>,
 }
 impl From<Option<Vec<u8>>> for Input {
     fn from(stdin: Option<Vec<u8>>) -> Self {
-        Self { stdin, file: None }
+        Self {
+            stdin,
+            ..Self::default()
+        }
     }
 }
 /// The path under which a process opens the `Input::file` it was given.
@@ -168,7 +177,8 @@ impl Git {
         self.execute(ctx, cwd, command, Input::default(), &env, None)
             .await
     }
-    /// How it ended is known even if the answer is an error.
+    /// How it ended is known even if its answer is an error. The outer error
+    /// says that nothing was started: this changed nothing.
     pub(crate) async fn run_write(
         &self,
         ctx: &GitCtx,
@@ -176,20 +186,28 @@ impl Git {
         args: &[OsString],
         hooks: bool,
         input: Input,
-    ) -> (End, Result<Output, GitError>) {
+    ) -> Result<(End, Result<Output, GitError>), GitError> {
         let state = Arc::new(AtomicU8::new(0));
         let command = self.command(args, hooks);
         let env = variables(hooks, &[]);
         let result = self
             .execute(ctx, cwd, command, input, &env, Some(state.clone()))
             .await;
-        let end = match state.load(Ordering::SeqCst) {
-            0 => End::NotStarted,
-            2 => End::Zero,
-            3 => End::Nonzero,
+        let end = match (state.load(Ordering::SeqCst), &result) {
+            (0, Err(_)) => return Err(result.err().expect("an error")),
+            (2, _) => End::Zero,
+            (3, _) => End::Nonzero,
             _ => End::Interrupted,
         };
-        (end, result)
+        Ok((end, result))
+    }
+    /// For what undoes or verifies a write that this call has begun, and for
+    /// nothing else: its processes say so to `ProcessRecorder::start`, and it
+    /// has its own time, without the caller's cancel.
+    pub(crate) fn cleaning(&self, ctx: &GitCtx) -> (Self, GitCtx) {
+        let mut git = self.owned();
+        git.cleanup = true;
+        (git, crate::commit::cleanup_ctx(ctx))
     }
     fn command(&self, args: &[OsString], hooks: bool) -> tokio::process::Command {
         let mut command =
@@ -261,6 +279,14 @@ impl Git {
             ["merge", ..] => (GIT_MERGE_TIMEOUT, true),
             ["worktree", "add" | "remove", ..] => (GIT_WORKTREE_TIMEOUT, true),
             ["update-ref", ..] => (COMMAND_DEADLINE, true),
+            // Of a branch's mark.
+            [
+                "config",
+                "--local",
+                "--no-includes",
+                "--replace-all" | "--fixed-value",
+                ..,
+            ] => (COMMAND_DEADLINE, true),
             _ => (COMMAND_DEADLINE, false),
         };
         let push = verb.first() == Some(&"push");
@@ -312,36 +338,54 @@ impl Git {
                 return Err(refused);
             }
         };
-        if ctx.cancel.is_cancelled() || Instant::now() >= ctx.deadline {
-            self.clear_unstarted(std::future::ready(Some(id))).await;
-            return Err(if ctx.cancel.is_cancelled() {
-                GitError::Cancelled { cleaned: true }
-            } else {
-                GitError::Deadline
-            });
-        }
-        let child = match spawn_recorded(command) {
-            Ok(c) => c,
-            Err(failure) => {
-                let uncertain = failure.cleanup == Cleanup::Unverified;
-                match failure.cleanup {
-                    Cleanup::Verified => self.recorder.clear(id).await,
-                    Cleanup::Unverified => {
-                        self.recorder
-                            .unverified(id, "the process could not be identified after it started")
-                            .await;
-                    }
-                }
-                if push && uncertain {
-                    return Err(GitError::Unknown("push may have started".into()));
-                }
-                return Err(GitError::Spawn(failure.error));
-            }
+        let refused = match input.check.map(|check| check()) {
+            Some(Err(error)) => Some(error),
+            _ if ctx.cancel.is_cancelled() => Some(GitError::Cancelled { cleaned: true }),
+            _ if Instant::now() >= ctx.deadline => Some(GitError::Deadline),
+            _ => None,
         };
+        if let Some(refused) = refused {
+            self.clear_unstarted(std::future::ready(Some(id))).await;
+            return Err(refused);
+        }
+        let mut command = Some(command);
+        // Filled by the closure itself: a process that runs is never lost,
+        // whatever the recorder answers.
+        let mut guard = Guard(None);
+        let mut failure = None;
+        self.recorder.start(id, self.cleanup, &mut || {
+            if let Some(command) = command.take() {
+                match spawn_recorded(command) {
+                    Ok(child) => guard.0 = Some(child),
+                    Err(error) => failure = Some(error),
+                }
+            }
+        });
+        if let Some(failure) = failure {
+            let uncertain = failure.cleanup == Cleanup::Unverified;
+            match failure.cleanup {
+                Cleanup::Verified => self.recorder.clear(id).await,
+                Cleanup::Unverified => {
+                    if let Some(state) = &state {
+                        state.store(1, Ordering::SeqCst);
+                    }
+                    self.recorder
+                        .unverified(id, "the process could not be identified after it started")
+                        .await;
+                }
+            }
+            if push && uncertain {
+                return Err(GitError::Unknown("push may have started".into()));
+            }
+            return Err(GitError::Spawn(failure.error));
+        }
+        if guard.0.is_none() {
+            self.clear_unstarted(std::future::ready(Some(id))).await;
+            return Err(GitError::Cancelled { cleaned: true });
+        }
         if let Some(state) = &state {
             state.store(1, Ordering::SeqCst);
         }
-        let mut guard = Guard(Some(child));
         let stdout = Arc::new(Mutex::new(C::default()));
         let stderr = Arc::new(Mutex::new(Tail::default()));
         enum DrainEnd {
@@ -610,6 +654,9 @@ mod tests {
                 Ok(ProcessId(1))
             })
         }
+        fn start(&self, id: ProcessId, cleanup: bool, spawn: &mut dyn FnMut()) -> bool {
+            self.log.start(id, cleanup, spawn)
+        }
         fn confirm(
             &self,
             id: ProcessId,
@@ -732,6 +779,9 @@ mod tests {
             self.cancel.cancel();
             self.log.intent(owner)
         }
+        fn start(&self, id: ProcessId, cleanup: bool, spawn: &mut dyn FnMut()) -> bool {
+            self.log.start(id, cleanup, spawn)
+        }
         fn confirm(
             &self,
             id: ProcessId,
@@ -804,6 +854,10 @@ mod tests {
                 self.0.lock().unwrap().push("intent");
                 Ok(ProcessId(1))
             })
+        }
+        fn start(&self, _: ProcessId, _: bool, spawn: &mut dyn FnMut()) -> bool {
+            spawn();
+            true
         }
         fn confirm(
             &self,

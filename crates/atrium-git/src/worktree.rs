@@ -1,4 +1,10 @@
-use crate::{Git, GitCtx, GitError, Repo, WorktreeEntry, outcome::End, runner::args};
+use crate::{
+    Git, GitCtx, GitError, OwnedTree, Repo, WorktreeEntry,
+    commit::cleaned,
+    marks::is_owned,
+    outcome::End,
+    runner::{Input, args},
+};
 use rustix::fs::{Mode, OFlags, mkdirat, openat};
 use std::{
     ffi::CString,
@@ -7,7 +13,7 @@ use std::{
     path::{Component, Path},
 };
 
-fn refuse(message: &str) -> GitError {
+pub(crate) fn refuse(message: &str) -> GitError {
     GitError::Precondition(message.into())
 }
 
@@ -27,7 +33,7 @@ pub(crate) fn safe_walk(path: &Path, create: bool) -> Result<Vec<File>, GitError
     validate_path(path)?;
     walk_from(File::open("/").map_err(GitError::Spawn)?, path, create)
 }
-fn validate_path(path: &Path) -> Result<(), GitError> {
+pub(crate) fn validate_path(path: &Path) -> Result<(), GitError> {
     if path.as_os_str().len() > atrium_protocol::limits::MAX_PATH_BYTES {
         return Err(GitError::Invalid("worktree path too large".into()));
     }
@@ -223,22 +229,22 @@ impl Git {
         let mut argv = args(&["worktree", "add", "--no-guess-remote", "--"]);
         argv.push(path.into());
         argv.push(branch.into());
-        let (ending, result) = self
+        let (_, result) = self
             .run_write(ctx, &repo.main, &argv, true, Default::default())
-            .await;
-        let cleanup = crate::commit::cleanup_ctx(ctx);
+            .await?;
+        let (git, cleanup) = self.cleaning(ctx);
         // The leaf was empty and not registered, so a complete worktree is
         // this call's, however git ended: it also passes on the status of a
         // failing post-checkout hook, which runs last.
-        if !matches!(ending, End::NotStarted)
-            && let Some(entry) = self
-                .complete_worktree(&cleanup, repo, path, branch)
-                .await
-                .unwrap_or(None)
-        {
+        let complete = git.complete_worktree(&cleanup, repo, path, branch).await;
+        if let Ok(Some(entry)) = complete {
             return Ok(entry);
         }
         result?;
+        // Nothing cancels a look but the recorder's refusal.
+        if let Err(refused @ GitError::Cancelled { .. }) = complete {
+            return Err(cleaned(refused, false));
+        }
         Err(GitError::Unknown("created worktree isn't complete".into()))
     }
     /// The registered worktree, if it is this repository's, on this branch,
@@ -269,29 +275,61 @@ impl Git {
         ctx: &GitCtx,
         repo: &Repo,
         path: &Path,
+        owned: OwnedTree<'_>,
         discard: bool,
     ) -> Result<(), GitError> {
-        let _opened = safe_walk(path, false)?;
-        let entry = self
-            .worktrees(ctx, repo)
-            .await?
-            .into_iter()
-            .find(|w| w.path == path)
-            .ok_or_else(|| refuse("not a registered worktree"))?;
-        if path == repo.main || entry.bare || entry.locked {
-            return Err(refuse("not a removable linked worktree"));
+        // Without git, and before it: nothing at the path is nothing to do.
+        if !is_owned(repo, path, owned.ino, owned.mark)? {
+            return Ok(());
         }
-        if self.common_dir(ctx, path).await? != repo.common_dir {
-            return Err(refuse("worktree registration mismatch"));
-        }
+        let checks = async {
+            let opened = safe_walk(path, false)?;
+            let entry = self
+                .worktrees(ctx, repo)
+                .await?
+                .into_iter()
+                .find(|w| w.path == path)
+                .ok_or_else(|| refuse("not a registered worktree"))?;
+            if path == repo.main || entry.bare || entry.locked {
+                return Err(refuse("not a removable linked worktree"));
+            }
+            if self.common_dir(ctx, path).await? != repo.common_dir {
+                return Err(refuse("worktree registration mismatch"));
+            }
+            Ok(opened)
+        };
+        let _opened = checks.await.map_err(|e| cleaned(e, true))?;
         let mut argv = args(&["worktree", "remove"]);
         if discard {
             argv.push("--force".into());
         }
         argv.push("--".into());
         argv.push(path.into());
-        self.run(ctx, &repo.main, &argv, false, None, &[]).await?;
-        Ok(())
+        // The folder can be replaced during all of the above, and while the
+        // process is recorded.
+        let (at, there, mark) = (repo.clone(), path.to_owned(), owned.mark.to_owned());
+        let ino = owned.ino;
+        let input = Input {
+            check: Some(Box::new(move || {
+                if is_owned(&at, &there, ino, &mark)? {
+                    return Ok(());
+                }
+                Err(refuse("the worktree's folder is gone"))
+            })),
+            ..Input::default()
+        };
+        let error = match self.run_write(ctx, &repo.main, &argv, false, input).await {
+            Ok((End::Zero, _)) | Ok((_, Ok(_))) => return Ok(()),
+            Ok((_, Err(error))) | Err(error) => error,
+        };
+        // Gone by now, by git or somebody else: then this step is done. Not if a
+        // git may still be at work there.
+        if !matches!(error, GitError::Unknown(_))
+            && matches!(is_owned(repo, path, owned.ino, owned.mark), Ok(false))
+        {
+            return Ok(());
+        }
+        Err(error)
     }
 }
 
@@ -324,6 +362,15 @@ mod tests {
             _: &atrium_host::supervise::ProcessOwner,
         ) -> atrium_host::BoxFuture<'_, Result<atrium_host::supervise::ProcessId, String>> {
             Box::pin(async { Ok(atrium_host::supervise::ProcessId(1)) })
+        }
+        fn start(
+            &self,
+            _: atrium_host::supervise::ProcessId,
+            _: bool,
+            spawn: &mut dyn FnMut(),
+        ) -> bool {
+            spawn();
+            true
         }
         fn confirm(
             &self,

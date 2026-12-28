@@ -288,7 +288,11 @@ impl Git {
         wt: &Path,
         spec: &PushSpec,
     ) -> Result<bool, GitError> {
-        if self.push_spec(ctx, wt, Some(&spec.remote)).await? != *spec {
+        let current = self
+            .push_spec(ctx, wt, Some(&spec.remote))
+            .await
+            .map_err(|e| crate::commit::cleaned(e, true))?;
+        if current != *spec {
             return Err(GitError::Changed("push"));
         }
         let argv = args(&[
@@ -314,6 +318,8 @@ impl Git {
             }
             Err(e) => return Err(e),
         }
+        // Its own time, but no cleanup (`cleaning`): setting the upstream undoes
+        // and verifies nothing. A daemon that is stopping skips it.
         let cleanup = crate::commit::cleanup_ctx(ctx);
         if !self
             .branch(&cleanup, wt)

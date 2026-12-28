@@ -4,8 +4,9 @@
 //! **Declarations are the contract's; bodies (and private fields) are
 //! M2S1-02's.** Changes go through `docs/agents/change-requests.md`.
 //!
-//! - Every process: `ProcessRecorder::intent(ctx.owner)` → `spawn_recorded` →
-//!   `confirm` → `terminate` (S13); never a direct reap.
+//! - Every process: `ProcessRecorder::intent(ctx.owner)` →
+//!   `start(spawn_recorded)` → `confirm` → `terminate` (S13); never a direct
+//!   reap. `start` answering false is `Cancelled { cleaned }`.
 //! - The caller (the daemon) holds the root write lock (S3) for every method
 //!   marked **W**.
 //! - Methods marked **automatic-safe** may run without a user action (S9).
@@ -26,8 +27,10 @@ use atrium_protocol::git::{
     MergeMode, PullRequestRequest,
 };
 
+mod branch;
 mod changes;
 mod commit;
+mod marks;
 mod merge;
 mod outcome;
 mod patch;
@@ -65,6 +68,24 @@ pub struct RepoInfo {
     pub version: (u32, u32, u32),
     pub head: Option<String>,
     pub branch: Option<String>,
+}
+
+/// What a folder must show before Atrium deletes it (S7): the inode of its
+/// stored `LeafId`, and the mark. The device number isn't compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnedTree<'a> {
+    pub ino: u64,
+    pub mark: &'a str,
+}
+
+/// What became of a branch that was to be deleted (S7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchDelete {
+    Deleted,
+    /// No ref has this name.
+    Missing,
+    /// `if_merged` was asked and doesn't hold.
+    NotMerged,
 }
 
 /// One entry of `git worktree list --porcelain`.
@@ -151,16 +172,20 @@ pub struct Git {
     empty_hooks: PathBuf,
     #[allow(dead_code)]
     recorder: Arc<dyn ProcessRecorder>,
+    /// What `ProcessRecorder::start` is told of every process: set only in the
+    /// copy that `cleaning` makes.
+    cleanup: bool,
 }
 
 impl Git {
     fn owned(&self) -> Self {
-        Self::new(
-            self.program.clone(),
-            self.base_env.clone(),
-            self.empty_hooks.clone(),
-            self.recorder.clone(),
-        )
+        Self {
+            program: self.program.clone(),
+            base_env: self.base_env.clone(),
+            empty_hooks: self.empty_hooks.clone(),
+            recorder: self.recorder.clone(),
+            cleanup: self.cleanup,
+        }
     }
     /// `program`: `None` finds `git` on the daemon's `PATH`. `empty_hooks`:
     /// `<data_dir>/empty-hooks`, created 0700 and checked empty at start.
@@ -175,6 +200,7 @@ impl Git {
             base_env,
             empty_hooks,
             recorder,
+            cleanup: false,
         }
     }
 
@@ -198,135 +224,64 @@ impl Git {
     }
 
     /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
-    /// **W**, automatic-safe. Fails if the branch exists.
+    /// **W**, automatic-safe. Fails if the branch exists; `Invalid` for a name
+    /// with `]`. Ok only once the branch is marked as Atrium's (S7); if it can't
+    /// be, it is taken back, or the error says that it is still there.
     pub async fn create_branch(
         &self,
         ctx: &GitCtx,
         repo: &Repo,
         branch: &str,
         at: &str,
+        mark: &str,
     ) -> Result<(), GitError> {
-        self.check_branch(ctx, &repo.main, branch).await?;
-        let commit = self.resolve(ctx, repo, at).await?;
-        let reference = format!("refs/heads/{branch}");
-        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
-        if self
-            .optional(
-                ctx,
-                &repo.main,
-                &["rev-parse", "--verify", "--end-of-options", &reference],
-            )
-            .await?
-            .is_some()
-        {
-            return Err(GitError::Precondition("branch already exists".into()));
-        }
-        // `git branch` would create the branch that a dangling symbolic ref
-        // points to. The empty old value: the ref must not exist. (Git 2.39
-        // replaces a dangling one that appeared since the check, and only it.)
-        let message = format!("branch: Created from {commit}");
-        let argv = [
-            "update-ref",
-            "--no-deref",
-            "-m",
-            &message,
-            &reference,
-            &commit,
-            "",
-        ];
-        let (ending, result) = self
-            .run_write(
-                ctx,
-                &repo.main,
-                &runner::args(&argv),
-                false,
-                Default::default(),
-            )
-            .await;
-        let cleanup = commit::cleanup_ctx(ctx);
-        if outcome::proven(
-            ending,
-            self.branch_tip(&cleanup, &repo.main, branch)
+        let git = self.owned();
+        let repo = repo.clone();
+        let [branch, at, mark] = [branch, at, mark].map(str::to_owned);
+        runner::operation(ctx, move |ctx| async move {
+            git.create_branch_impl(&ctx, &repo, &branch, &at, &mark)
                 .await
-                .is_ok_and(|tip| tip == commit),
-            false,
-        ) {
-            return Ok(());
-        }
-        result?;
-        Err(GitError::Unknown("created branch not verified".into()))
+        })
+        .await
     }
 
     /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
-    /// **W**, automatic-safe. Bound to `expected_tip` (S7).
+    /// **W**, automatic-safe. Every condition of S7, in its order: the branch
+    /// has this mark, is checked out nowhere, is at `expected_tip`, and is merged
+    /// into the main checkout's branch if `if_merged`. Nothing is changed unless
+    /// `Deleted` or an error says so (`cleaned: false`, or `Unknown`): then the
+    /// mark is gone, and a branch that is still there is the user's. Without
+    /// `expected_tip` nothing is deleted: `Missing`, or an error.
     pub async fn delete_branch(
         &self,
         ctx: &GitCtx,
         repo: &Repo,
         branch: &str,
-        expected_tip: &str,
-        merged_into: Option<&str>,
+        expected_tip: Option<&str>,
+        if_merged: bool,
+        mark: &str,
+    ) -> Result<BranchDelete, GitError> {
+        let git = self.owned();
+        let repo = repo.clone();
+        let [branch, mark] = [branch, mark].map(str::to_owned);
+        let tip = expected_tip.map(str::to_owned);
+        runner::operation(ctx, move |ctx| async move {
+            git.delete_branch_impl(&ctx, &repo, &branch, tip.as_deref(), if_merged, &mark)
+                .await
+        })
+        .await
+    }
+
+    /// Automatic-safe (S7). `Precondition`, and why, unless the branch exists,
+    /// isn't symbolic and has this mark exactly once.
+    pub async fn verify_branch(
+        &self,
+        ctx: &GitCtx,
+        repo: &Repo,
+        branch: &str,
+        mark: &str,
     ) -> Result<(), GitError> {
-        self.check_branch(ctx, &repo.main, branch).await?;
-        repository::semantic(expected_tip)?;
-        let reference = format!("refs/heads/{branch}");
-        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
-        if self.branch_tip(ctx, &repo.main, branch).await? != expected_tip {
-            return Err(GitError::Changed("branch"));
-        }
-        if self
-            .worktrees(ctx, repo)
-            .await?
-            .iter()
-            .any(|w| w.branch.as_deref() == Some(branch))
-        {
-            return Err(GitError::Precondition("branch is checked out".into()));
-        }
-        if let Some(into) = merged_into {
-            let into = self.resolve(ctx, repo, into).await?;
-            let merged = self
-                .text(
-                    ctx,
-                    &repo.main,
-                    &[
-                        "branch",
-                        "--format=%(refname)",
-                        "--merged",
-                        &into,
-                        "--list",
-                        branch,
-                    ],
-                )
-                .await?;
-            if !merged.lines().any(|line| line == reference) {
-                return Err(GitError::Precondition("branch is not merged".into()));
-            }
-        }
-        // If the ref turned symbolic since the check, only that ref goes.
-        let argv = ["update-ref", "--no-deref", "-d", &reference, expected_tip];
-        let (ending, result) = self
-            .run_write(
-                ctx,
-                &repo.main,
-                &runner::args(&argv),
-                false,
-                Default::default(),
-            )
-            .await;
-        if !matches!(ending, outcome::End::Zero) {
-            result?;
-            return Err(GitError::Unknown("branch deletion not verified".into()));
-        }
-        let cleanup = commit::cleanup_ctx(ctx);
-        self.prove_absent(&cleanup, &repo.main, &reference)
-            .await
-            .map_err(|e| {
-                GitError::Unknown(format!(
-                    "git deleted {reference}, but couldn't confirm that it is gone; check it \
-                     with `git show-ref`: {}",
-                    repository::reason(&e)
-                ))
-            })
+        self.verify_branch_impl(ctx, repo, branch, mark).await
     }
 
     /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
@@ -342,15 +297,17 @@ impl Git {
     }
 
     /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
-    /// **W**.
+    /// **W**. Compares `owned` last, right before git starts (S7). Ok, and no
+    /// git, if nothing is at `path`, as `verify_worktree` has it.
     pub async fn remove_worktree(
         &self,
         ctx: &GitCtx,
         repo: &Repo,
         path: &Path,
+        owned: OwnedTree<'_>,
         discard_changes: bool,
     ) -> Result<(), GitError> {
-        self.remove_worktree_impl(ctx, repo, path, discard_changes)
+        self.remove_worktree_impl(ctx, repo, path, owned, discard_changes)
             .await
     }
 

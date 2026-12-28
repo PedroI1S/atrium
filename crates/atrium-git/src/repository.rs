@@ -13,7 +13,7 @@ use std::{
 /// A ref's name in a message. At most two of them and a `reason`'s worth of
 /// text fit into `MAX_TEXT_BYTES` (S14), so that a message is never cut at its
 /// end, where it says what to do.
-fn shown(name: &[u8]) -> String {
+pub(crate) fn shown(name: &[u8]) -> String {
     let name = String::from_utf8_lossy(name);
     cut(name.trim_end_matches('\n'), MAX_TEXT_BYTES / 4)
 }
