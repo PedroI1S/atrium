@@ -3,9 +3,9 @@
 //! The orchestrator wrote these stubs; their bodies are M2S1-02's, which
 //! un-ignores each one as it implements it (contract §8).
 mod support;
-use atrium_git::GitError;
+use atrium_git::{BranchDelete, GitError};
 use atrium_protocol::{git::*, limits::*};
-use support::Fixture;
+use support::{Fixture, MARK, owned, tree};
 /// Makes a read that has a lot to go through, again while it ends at the
 /// product's own limit for one git command (`COMMAND_DEADLINE`), which a busy
 /// machine can use up. For tests of what is answered, not of how fast: the
@@ -516,7 +516,7 @@ async fn s7_unsafe_ancestors_are_refused() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     f.git
-        .create_branch(&f.ctx, &repo, "free-worker", "HEAD")
+        .create_branch(&f.ctx, &repo, "free-worker", "HEAD", MARK)
         .await
         .unwrap();
     let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -540,26 +540,26 @@ async fn s7_unsafe_ancestors_are_refused() {
     assert!(!parent.path().join("leaf").exists());
 }
 
-/// S7: `remove_worktree` refuses a path that isn't a registered linked worktree of the repository, or has an unsafe ancestor. (The stored-`LeafId` comparison is the daemon's: `m2s1_worktrees.rs`.)
+/// S7: `remove_worktree` refuses a path that isn't a registered linked worktree of the repository, or has an unsafe ancestor. (Inode and mark: `issue68.rs`.)
 #[tokio::test]
 async fn s7_remove_worktree_validates_path_and_ancestors() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     assert!(
         f.git
-            .remove_worktree(&f.ctx, &repo, f.path(), true)
+            .remove_worktree(&f.ctx, &repo, f.path(), tree(f.path()), true)
             .await
             .is_err()
     );
     let parent = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     assert!(
         f.git
-            .remove_worktree(&f.ctx, &repo, parent.path(), true)
+            .remove_worktree(&f.ctx, &repo, parent.path(), tree(parent.path()), true)
             .await
             .is_err()
     );
     f.git
-        .create_branch(&f.ctx, &repo, "worker", "HEAD")
+        .create_branch(&f.ctx, &repo, "worker", "HEAD", MARK)
         .await
         .unwrap();
     let unsafe_path = parent.path().join("unsafe-leaf");
@@ -570,11 +570,12 @@ async fn s7_remove_worktree_validates_path_and_ancestors() {
         unsafe_path.to_str().unwrap(),
         "worker",
     ]);
+    let tree = owned(&f.git, &repo, &unsafe_path);
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
     let unsafe_result = f
         .git
-        .remove_worktree(&f.ctx, &repo, &unsafe_path, true)
+        .remove_worktree(&f.ctx, &repo, &unsafe_path, tree, true)
         .await;
     std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(unsafe_result, Err(GitError::Precondition(_))));
@@ -601,8 +602,9 @@ async fn s7_remove_worktree_validates_path_and_ancestors() {
     }
     let entry = result.unwrap();
     assert_eq!(entry.branch.as_deref(), Some("worker"));
+    let tree = owned(&f.git, &repo, &path);
     f.git
-        .remove_worktree(&f.ctx, &repo, &path, false)
+        .remove_worktree(&f.ctx, &repo, &path, tree, false)
         .await
         .unwrap();
     assert!(!path.exists());
@@ -614,12 +616,12 @@ async fn s7_create_branch_fails_if_it_exists() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     f.git
-        .create_branch(&f.ctx, &repo, "worker", "HEAD")
+        .create_branch(&f.ctx, &repo, "worker", "HEAD", MARK)
         .await
         .unwrap();
     assert!(
         f.git
-            .create_branch(&f.ctx, &repo, "worker", "HEAD")
+            .create_branch(&f.ctx, &repo, "worker", "HEAD", MARK)
             .await
             .is_err()
     );
@@ -631,20 +633,23 @@ async fn s7_delete_branch_is_bound_to_tip() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     f.git
-        .create_branch(&f.ctx, &repo, "worker", "HEAD")
+        .create_branch(&f.ctx, &repo, "worker", "HEAD", MARK)
         .await
         .unwrap();
+    let other = "0".repeat(40);
     assert!(matches!(
         f.git
-            .delete_branch(&f.ctx, &repo, "worker", &"0".repeat(40), None)
+            .delete_branch(&f.ctx, &repo, "worker", Some(&other), false, MARK)
             .await,
         Err(GitError::Changed(_))
     ));
     let tip = f.cmd(&["rev-parse", "HEAD"]);
-    f.git
-        .delete_branch(&f.ctx, &repo, "worker", &tip, Some("main"))
+    let deleted = f
+        .git
+        .delete_branch(&f.ctx, &repo, "worker", Some(&tip), true, MARK)
         .await
         .unwrap();
+    assert_eq!(deleted, BranchDelete::Deleted);
     assert!(!f.cmd(&["branch", "--list", "worker"]).contains("worker"));
 }
 
@@ -666,7 +671,7 @@ async fn s7_never_prunes() {
             .any(|e| e.path == path)
     );
     f.git
-        .create_branch(&f.ctx, &repo, "other", "HEAD")
+        .create_branch(&f.ctx, &repo, "other", "HEAD", MARK)
         .await
         .unwrap();
     assert!(
@@ -728,11 +733,15 @@ async fn s9_automatic_safe_methods_run_no_program() {
     f.git.worktrees(&f.ctx, &repo).await.unwrap();
     let head = f.git.resolve(&f.ctx, &repo, "HEAD").await.unwrap();
     f.git
-        .create_branch(&f.ctx, &repo, "worker", &head)
+        .create_branch(&f.ctx, &repo, "worker", &head, MARK)
         .await
         .unwrap();
     f.git
-        .delete_branch(&f.ctx, &repo, "worker", &head, None)
+        .verify_branch(&f.ctx, &repo, "worker", MARK)
+        .await
+        .unwrap();
+    f.git
+        .delete_branch(&f.ctx, &repo, "worker", Some(&head), true, MARK)
         .await
         .unwrap();
     assert!(!marker.exists());

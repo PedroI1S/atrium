@@ -483,7 +483,13 @@ async fn over_limit_refs_remotes_paths_and_pr_bases_are_invalid() {
     ));
     assert!(matches!(
         f.git
-            .create_branch(&f.ctx, &repo, &"r".repeat(MAX_REF_BYTES + 1), "HEAD")
+            .create_branch(
+                &f.ctx,
+                &repo,
+                &"r".repeat(MAX_REF_BYTES + 1),
+                "HEAD",
+                support::MARK
+            )
             .await,
         Err(GitError::Invalid(_))
     ));

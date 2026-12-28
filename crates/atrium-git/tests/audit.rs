@@ -186,12 +186,13 @@ async fn branch_delete_refuses_checked_out_or_unmerged_tip() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     let head = f.cmd(&["rev-parse", "HEAD"]);
+    f.mark("main");
     let res = f
         .git
-        .delete_branch(&f.ctx, &repo, "main", &head, None)
+        .delete_branch(&f.ctx, &repo, "main", Some(&head), false, support::MARK)
         .await;
     assert!(
-        matches!(res, Err(GitError::Precondition(_))),
+        matches!(&res, Err(GitError::Precondition(why)) if why.contains("checked out")),
         "expected Precondition deleting checked-out main, got {res:?}"
     );
     f.cmd(&["checkout", "-b", "worker"]);
@@ -199,13 +200,14 @@ async fn branch_delete_refuses_checked_out_or_unmerged_tip() {
     f.cmd(&["commit", "-am", "worker"]);
     let worker = f.cmd(&["rev-parse", "HEAD"]);
     f.cmd(&["checkout", "main"]);
+    f.mark("worker");
     let res = f
         .git
-        .delete_branch(&f.ctx, &repo, "worker", &worker, Some("main"))
+        .delete_branch(&f.ctx, &repo, "worker", Some(&worker), true, support::MARK)
         .await;
     assert!(
-        matches!(res, Err(GitError::Precondition(_))),
-        "expected Precondition deleting unmerged worker, got {res:?}"
+        matches!(res, Ok(atrium_git::BranchDelete::NotMerged)),
+        "expected NotMerged deleting unmerged worker, got {res:?}"
     );
     assert_eq!(worker, f.cmd(&["rev-parse", "worker"]));
 }

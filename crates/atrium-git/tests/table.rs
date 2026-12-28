@@ -19,7 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use support::{Fixture, executable};
+use support::{Fixture, MARK, executable, owned};
 
 const NAMES: &[&[u8]] = &[
     b"plain%",
@@ -661,7 +661,7 @@ async fn configured(
         let branch = format!("work-{n}");
         let leaf = beside_dir.join(&branch);
         f.git
-            .create_branch(&f.ctx, &repo, &branch, "HEAD")
+            .create_branch(&f.ctx, &repo, &branch, "HEAD", MARK)
             .await
             .unwrap();
         let file = format!("from {branch}");
@@ -704,14 +704,16 @@ async fn configured(
         assert_eq!(merged == made, mode == MergeMode::FfOnly);
         if used_worktree {
             f.git
-                .remove_worktree(&f.ctx, &repo, &leaf, false)
+                .remove_worktree(&f.ctx, &repo, &leaf, owned(&f.git, &repo, &leaf), false)
                 .await
                 .unwrap();
         }
-        f.git
-            .delete_branch(&f.ctx, &repo, &branch, &made, Some("main"))
+        let deleted = f
+            .git
+            .delete_branch(&f.ctx, &repo, &branch, Some(&made), true, MARK)
             .await
             .unwrap();
+        assert_eq!(deleted, atrium_git::BranchDelete::Deleted);
     }
     assert!(f.cmd(&["status", "--porcelain"]).is_empty());
     phase

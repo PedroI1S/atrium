@@ -14,6 +14,15 @@ impl atrium_host::supervise::ProcessRecorder for CancelAfterClear {
     ) -> atrium_host::BoxFuture<'_, Result<atrium_host::supervise::ProcessId, String>> {
         Box::pin(async { Ok(atrium_host::supervise::ProcessId(1)) })
     }
+    fn start(
+        &self,
+        _: atrium_host::supervise::ProcessId,
+        _: bool,
+        spawn: &mut dyn FnMut(),
+    ) -> bool {
+        spawn();
+        true
+    }
     fn confirm(
         &self,
         _: atrium_host::supervise::ProcessId,
@@ -554,7 +563,13 @@ async fn worktree_leaf_api_and_exact_branch() {
         .unwrap();
     assert_eq!(entry.branch.as_deref(), Some("worker"));
     f.git
-        .remove_worktree(&f.ctx, &repo, &path, true)
+        .remove_worktree(
+            &f.ctx,
+            &repo,
+            &path,
+            support::owned(&f.git, &repo, &path),
+            true,
+        )
         .await
         .unwrap();
 }
