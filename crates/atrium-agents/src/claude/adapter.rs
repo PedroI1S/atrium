@@ -29,6 +29,19 @@
 //! else, and every other decision, answers deny. An approval whose request
 //! was cancelled or whose turn ended is gone: a late `Allow` changes nothing.
 //!
+//! # A request is always answered (M2S1-16)
+//!
+//! Claude Code waits for the answer to a hook call or `can_use_tool` without a
+//! time limit of its own that we could rely on, so a request the adapter gives
+//! up is answered `deny` ([`Actor::give_up`]): at the end of its turn, when its
+//! subagent ends, when the CLI withdraws it, and, before stdin closes, when the
+//! session ends.
+//!
+//! A background subagent's request belongs to no turn: it stays open when one
+//! ends, and its [`ToolCheck::turn`] is [`NO_TURN`], so what a gate does at the
+//! end of a turn doesn't touch it either. The normalizer knows which subagents
+//! those are.
+//!
 //! # Interrupts and shutdown
 //!
 //! `SessionCommand::Interrupt` sends the `interrupt` control request. Claude
@@ -40,7 +53,7 @@
 //! kills the process group. The closing events go through a bounded tail and
 //! are delivered when the receiver drains.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -67,9 +80,11 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout, timeout_at};
 
-use super::normalizer::{ClaudeNormalizer, DEADLINE_INTERRUPT, DEADLINE_RECORD_TOO_LARGE};
+use super::normalizer::{
+    ClaudeNormalizer, DEADLINE_INTERRUPT, DEADLINE_RECORD_TOO_LARGE, NO_TURN, outlives_turn,
+};
 use super::settings::{InspectInput, Inspection, inspect};
-use super::tools::{gate_key, tool_check};
+use super::tools::{UNKNOWN_CWD, command_cwd, gate_key, tool_check_in};
 use crate::fixture::FixtureLine;
 use crate::{
     AdapterError, AdapterInput, AgentAdapter, ApprovalTicket, BoxFuture, COMMAND_BUFFER,
@@ -80,6 +95,8 @@ use crate::{
 const INIT_REQUEST_ID: &str = "atrium-init";
 const HOOK_CALLBACK_ID: &str = "atrium-pre-tool-use";
 const ASK_USER_QUESTION: &str = "AskUserQuestion";
+/// Why a subagent's request is refused without asking the gate.
+const REFUSED: &str = "no running subagent and call belong to the request";
 /// Events held back when the client is not reading, before the adapter stops
 /// reading the provider (the pipe then applies backpressure to Claude Code).
 const PENDING_LIMIT: usize = 4096;
@@ -504,10 +521,25 @@ impl Reply {
 /// A request of the provider. A hook call and a `can_use_tool` request are
 /// two requests even when the CLI gives them the same id: answering one
 /// must not retire the other.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Req {
     Hook(String),
     CanUse(String),
+}
+
+/// Who asked, and the turn the request was bound to when it arrived
+/// ([`ClaudeNormalizer::request_turn`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Origin {
+    /// The subagent's `agent_id`; `None` for the main thread.
+    agent: Option<String>,
+    turn: u32,
+}
+
+impl Origin {
+    fn outlives_turn(&self) -> bool {
+        outlives_turn(self.agent.as_deref(), self.turn)
+    }
 }
 
 /// A `can_use_tool` approval waiting for the client, by ticket id.
@@ -518,6 +550,8 @@ struct PendingApproval {
     tool_use_id: Option<String>,
     name: String,
     input: Value,
+    /// The folder a command runs in, as [`command_cwd`] gives it.
+    cwd: Option<String>,
 }
 
 struct AbortOnDrop(AbortHandle);
@@ -576,8 +610,13 @@ fn terminate_now(mut child: SupervisedChild) {
     let _ = supervise::terminate_blocking(&mut child, Duration::ZERO);
 }
 
-/// A hook `ask`: `(tool_use_id, ticket, permit)`.
-type HookAsked = (Option<String>, ApprovalTicket, Option<OwnedSemaphorePermit>);
+/// A hook `ask`: its ticket waits for the `can_use_tool` that follows.
+struct HookAsked {
+    call_id: Option<String>,
+    ticket: ApprovalTicket,
+    permit: Option<OwnedSemaphorePermit>,
+    origin: Origin,
+}
 
 struct Actor {
     config: SessionConfig,
@@ -616,12 +655,17 @@ struct Actor {
     gate_in_flight: Arc<AtomicUsize>,
     gate_settled: Arc<Notify>,
 
-    /// Gate keys the hook answered `ask` for, with `(tool_use_id, ticket, permit)`.
+    /// The spellings of the session's folder: as configured, and resolved.
+    session_dirs: Vec<PathBuf>,
+    /// The folder the hook named for a call, by `tool_use_id`, until the call
+    /// is over: `can_use_tool` doesn't carry it.
+    cwds: HashMap<String, (Origin, Option<String>)>,
+    /// Gate keys the hook answered `ask` for.
     hook_asked: HashMap<String, VecDeque<HookAsked>>,
     /// Requests of the provider (hook calls and `can_use_tool`, by its own
     /// ids) not answered yet. An answer for one that is not here is never
-    /// sent: it was withdrawn, or its turn ended.
-    live: HashSet<Req>,
+    /// sent: it has had its answer already.
+    live: HashMap<Req, Origin>,
     /// The gate tasks in flight, by request.
     inflight: HashMap<Req, AbortHandle>,
     approvals: HashMap<String, PendingApproval>,
@@ -670,6 +714,8 @@ impl Actor {
         write_private(&mcp_path, mcp_config(&config).to_string().as_bytes())?;
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let (withdraw_tx, withdraw_rx) = mpsc::unbounded_channel();
+        let mut session_dirs = vec![config.cwd.clone()];
+        session_dirs.extend(fs::canonicalize(&config.cwd));
         Ok(Self {
             gate: config.gate.clone(),
             config,
@@ -697,8 +743,10 @@ impl Actor {
             gate_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_GATE_CALLS)),
             gate_in_flight: Arc::new(AtomicUsize::new(0)),
             gate_settled: Arc::new(Notify::new()),
+            session_dirs,
+            cwds: HashMap::new(),
             hook_asked: HashMap::new(),
-            live: HashSet::new(),
+            live: HashMap::new(),
             inflight: HashMap::new(),
             approvals: HashMap::new(),
             redeeming: HashMap::new(),
@@ -1121,7 +1169,7 @@ impl Actor {
                 self.pending.clear();
             }
         }
-        self.clear_requests();
+        self.give_up_all();
         while self.gates.join_next().await.is_some() {}
         // Close `internal_rx` and `withdraw_rx` before the final drain so late
         // `OrphanGuard` drops after the shutdown wait take the direct withdrawal
@@ -1155,12 +1203,14 @@ impl Actor {
             });
         }
         self.interrupt_deadline = None;
+        // While the provider can still read an answer: stopping it closes its
+        // stdin.
+        self.give_up_all();
         let code = self.stop_process(grace).await;
         self.out_rx = None;
         // Only the closing tail counts against its bound: what the provider
         // wrote while winding down must not use it up.
         self.finishing = true;
-        self.clear_requests();
         while self.gates.join_next().await.is_some() {}
         self.wait_for_in_flight_gates().await;
         self.internal_rx.close();
@@ -1241,7 +1291,7 @@ impl Actor {
                     ..
                 } => self.queue_withdraw(ticket, permit),
                 Internal::Redeem { .. } => {
-                    // `clear_requests()` already drained `self.redeeming` with its permit.
+                    // `give_up_all()` already drained `self.redeeming` with its permit.
                 }
                 _ => {}
             }
@@ -1249,44 +1299,62 @@ impl Actor {
     }
 
     fn withdraw_hook_for_call(&mut self, call_id: &str) {
+        self.withdraw_hooks(|asked| asked.call_id.as_deref() == Some(call_id));
+    }
+
+    /// Withdraws the hook tickets that `over` picks.
+    fn withdraw_hooks(&mut self, over: impl Fn(&HookAsked) -> bool) {
         let mut withdrawn = Vec::new();
         self.hook_asked.retain(|_, queue| {
-            let mut i = 0;
-            while i < queue.len() {
-                if queue[i].0.as_deref() == Some(call_id) {
-                    if let Some((_, ticket, permit)) = queue.remove(i) {
-                        withdrawn.push((ticket, permit));
-                    }
-                } else {
-                    i += 1;
-                }
-            }
+            let (gone, kept) = std::mem::take(queue).into_iter().partition(|a| over(a));
+            *queue = kept;
+            withdrawn.extend::<VecDeque<HookAsked>>(gone);
             !queue.is_empty()
         });
-        for (ticket, permit) in withdrawn {
-            self.queue_withdraw(ticket, permit);
+        for asked in withdrawn {
+            self.queue_withdraw(asked.ticket, asked.permit);
         }
     }
 
-    fn clear_requests(&mut self) {
-        // Nothing in flight can still be answered.
-        self.gates.abort_all();
-        self.inflight.clear();
-        for (_, queue) in self.hook_asked.drain() {
-            for (_, ticket, permit) in queue {
-                self.pending_withdrawals.push((ticket, permit));
-            }
+    /// Gives up the requests that `over` picks: nobody decides them any more,
+    /// their tickets are withdrawn, and the provider, if it still runs, is
+    /// told `deny`. The others stay as they are.
+    fn give_up(&mut self, over: impl Fn(&Origin) -> bool, why: &str) {
+        self.withdraw_hooks(|asked| over(&asked.origin));
+        self.cwds.retain(|_, (origin, _)| !over(origin));
+        let mut gone: Vec<Req> = self
+            .live
+            .iter()
+            .filter(|(_, origin)| over(origin))
+            .map(|(req, _)| req.clone())
+            .collect();
+        gone.sort();
+        for req in gone {
+            self.give_up_one(&req, why);
         }
-        self.live.clear();
-        for (_, a) in self.approvals.drain() {
-            self.pending_withdrawals.push((a.ticket, a.permit));
+    }
+
+    fn give_up_all(&mut self) {
+        self.give_up(|_| true, "the session is ending");
+    }
+
+    fn give_up_one(&mut self, req: &Req, why: &str) {
+        if self.live.remove(req).is_none() {
+            return;
         }
-        for (_, (ticket, permit)) in self.redeeming.drain() {
-            self.pending_withdrawals.push((ticket, permit));
+        if let Some(task) = self.inflight.remove(req) {
+            task.abort();
         }
-        for (request_id, (_, _, permit)) in self.questions.drain() {
-            self.pending_withdrawals
-                .push((ApprovalTicket::new(request_id, false), permit));
+        if let Req::CanUse(native) = req {
+            self.withdraw_native(native);
+        }
+        if self.proc.is_none() {
+            return;
+        }
+        let message = deny_text(why);
+        match req {
+            Req::Hook(id) => self.respond_hook(id, "deny", Some(&message)),
+            Req::CanUse(id) => self.deny_can_use(id, &message),
         }
     }
 
@@ -1313,12 +1381,22 @@ impl Actor {
     fn on_stdout(&mut self, line: String, active: bool) {
         let parsed: Option<Value> = serde_json::from_str(&line).ok();
         let big = line.len() > MAX_PARTIAL_ARGS_BYTES;
+        // Before the normalizer sees the record, which may open a turn: both
+        // must bind the request to the same one.
+        let origin = parsed.as_ref().and_then(|v| self.origin(v));
         self.feed(AdapterInput::Stdout { line });
+        let ended = self.norm.take_ended_agents();
         let Some(v) = parsed.filter(|_| active) else {
             return;
         };
+        for agent in ended {
+            self.give_up(
+                |o| o.agent.as_ref() == Some(&agent),
+                "the subagent that asked has ended",
+            );
+        }
         match v.get("type").and_then(Value::as_str) {
-            Some("control_request") => self.on_control_request(&v, big),
+            Some("control_request") => self.on_control_request(&v, big, origin),
             Some("control_cancel_request") => {
                 if let Some(rid) = v.get("request_id").and_then(Value::as_str) {
                     self.forget_native(rid);
@@ -1326,9 +1404,10 @@ impl Actor {
             }
             Some("user") => self.on_user(&v),
             Some("result") => {
-                // The turn is over: nothing it was waiting for can run.
+                // The turn is over: nothing it was waiting for can run. The
+                // background subagents go on.
                 self.interrupt_deadline = None;
-                self.clear_requests();
+                self.give_up(|o| !o.outlives_turn(), "the turn it was asked in has ended");
                 self.dispatch_next();
             }
             _ => {}
@@ -1344,6 +1423,7 @@ impl Actor {
                 && let Some(id) = item.get("tool_use_id").and_then(Value::as_str)
             {
                 self.withdraw_hook_for_call(id);
+                self.cwds.remove(id);
             }
         }
     }
@@ -1352,11 +1432,12 @@ impl Actor {
     fn forget_native(&mut self, native: &str) {
         // The cancellation names no kind: both are withdrawn.
         for req in [Req::Hook(native.to_owned()), Req::CanUse(native.to_owned())] {
-            if let Some(task) = self.inflight.remove(&req) {
-                task.abort();
-            }
-            self.live.remove(&req);
+            self.give_up_one(&req, "Claude Code withdrew the request");
         }
+    }
+
+    /// Withdraws the tickets of a `can_use_tool` request.
+    fn withdraw_native(&mut self, native: &str) {
         let mut withdrawn = Vec::new();
         self.approvals.retain(|_, a| {
             if a.native == native {
@@ -1385,7 +1466,34 @@ impl Actor {
         }
     }
 
-    fn on_control_request(&mut self, v: &Value, big: bool) {
+    /// Who sends a hook call or `can_use_tool`, or `None` for a request that is
+    /// refused without asking anyone ([`ClaudeNormalizer::refuses`]).
+    fn origin(&self, record: &Value) -> Option<Origin> {
+        let request = record.get("request")?;
+        // A hook call's `input` is the hook's; that of `can_use_tool` is the
+        // tool's, written by the model, and says nothing about who asks.
+        let from = match request.get("subtype").and_then(Value::as_str)? {
+            "hook_callback" => request.get("input")?,
+            _ => request,
+        };
+        let get = |key: &str| from.get(key).and_then(Value::as_str);
+        let agent = get("agent_id");
+        (!self.norm.refuses(agent, get("tool_use_id"))).then(|| Origin {
+            agent: agent.map(str::to_owned),
+            turn: self.norm.request_turn(agent),
+        })
+    }
+
+    /// The turn a gate is asked with for a request from `origin`.
+    fn turn_of(&self, origin: &Origin) -> u32 {
+        if origin.outlives_turn() {
+            NO_TURN
+        } else {
+            self.norm.turn_number()
+        }
+    }
+
+    fn on_control_request(&mut self, v: &Value, big: bool, origin: Option<Origin>) {
         let Some(request_id) = v
             .get("request_id")
             .and_then(Value::as_str)
@@ -1395,8 +1503,8 @@ impl Actor {
         };
         let req = v.get("request").cloned().unwrap_or(Value::Null);
         match req.get("subtype").and_then(Value::as_str) {
-            Some("hook_callback") => self.on_hook(request_id, &req, big),
-            Some("can_use_tool") => self.on_can_use(request_id, &req, big),
+            Some("hook_callback") => self.on_hook(request_id, &req, big, origin),
+            Some("can_use_tool") => self.on_can_use(request_id, &req, big, origin),
             _ => {
                 // Unknown request: tell Claude Code we don't handle it.
                 self.write_value(&json!({
@@ -1411,7 +1519,7 @@ impl Actor {
         }
     }
 
-    fn on_hook(&mut self, request_id: String, req: &Value, big: bool) {
+    fn on_hook(&mut self, request_id: String, req: &Value, big: bool, origin: Option<Origin>) {
         let input = req.get("input").cloned().unwrap_or(Value::Null);
         let name = input.get("tool_name").and_then(Value::as_str);
         let callback = req.get("callback_id").and_then(Value::as_str);
@@ -1433,6 +1541,10 @@ impl Actor {
             );
             return;
         }
+        let Some(origin) = origin else {
+            self.respond_hook(&request_id, "deny", Some(&deny_text(REFUSED)));
+            return;
+        };
         if name == ASK_USER_QUESTION {
             // The question is the interaction: its ticket comes with the
             // `can_use_tool` request that follows, and the user answers it.
@@ -1440,12 +1552,26 @@ impl Actor {
             return;
         }
         let call_id = input.get("tool_use_id").and_then(Value::as_str);
-        let check = tool_check(call_id, name, &tool_input, self.norm.turn_number());
-        self.live.insert(Req::Hook(request_id.clone()));
+        let cwd = command_cwd(&self.session_dirs, input.get("cwd").and_then(Value::as_str));
+        if let Some(id) = call_id {
+            self.cwds
+                .insert(id.to_owned(), (origin.clone(), cwd.clone()));
+        }
+        let check = tool_check_in(call_id, name, &tool_input, self.turn_of(&origin), cwd);
+        self.live.insert(Req::Hook(request_id.clone()), origin);
         self.spawn_gate(Reply::Hook { request_id }, check);
     }
 
-    fn on_can_use(&mut self, request_id: String, req: &Value, big: bool) {
+    /// The folder the hook named for this call, as [`command_cwd`] gives it.
+    /// A call no hook told us about runs in an unknown one.
+    fn cwd_of(&self, call_id: Option<&str>) -> Option<String> {
+        match call_id.and_then(|id| self.cwds.get(id)) {
+            Some((_, cwd)) => cwd.clone(),
+            None => Some(UNKNOWN_CWD.to_owned()),
+        }
+    }
+
+    fn on_can_use(&mut self, request_id: String, req: &Value, big: bool, origin: Option<Origin>) {
         let name = req.get("tool_name").and_then(Value::as_str).unwrap_or("");
         let input = req.get("input").cloned().unwrap_or(Value::Null);
         let tool_use_id = req
@@ -1463,13 +1589,23 @@ impl Actor {
             );
             return;
         }
-        self.live.insert(Req::CanUse(request_id.clone()));
+        let Some(origin) = origin else {
+            if let Some(id) = &tool_use_id {
+                self.withdraw_hook_for_call(id);
+            }
+            self.deny_can_use(&request_id, &deny_text(REFUSED));
+            return;
+        };
+        self.live
+            .insert(Req::CanUse(request_id.clone()), origin.clone());
         if name == ASK_USER_QUESTION {
-            self.spawn_question(request_id, input);
+            let turn = (!origin.outlives_turn()).then(|| self.norm.turn_number());
+            self.spawn_question(request_id, input, turn);
             return;
         }
+        let cwd = self.cwd_of(tool_use_id.as_deref());
         let key = gate_key(tool_use_id.as_deref(), name, &input);
-        if let Some((ticket, permit)) = self.take_hook_ticket(&key) {
+        if let Some((ticket, permit)) = self.take_hook_ticket(&key, origin.turn) {
             self.approvals.insert(
                 ticket.request_id.clone(),
                 PendingApproval {
@@ -1479,6 +1615,7 @@ impl Actor {
                     tool_use_id,
                     name: name.to_owned(),
                     input,
+                    cwd,
                 },
             );
             return;
@@ -1489,11 +1626,12 @@ impl Actor {
             self.withdraw_hook_for_call(id);
         }
         // Nobody asked the gate about this one: it does now.
-        let check = tool_check(
+        let check = tool_check_in(
             tool_use_id.as_deref(),
             name,
             &input,
-            self.norm.turn_number(),
+            self.turn_of(&origin),
+            cwd,
         );
         self.spawn_gate(Reply::CanUse { request_id, input }, check);
     }
@@ -1577,20 +1715,24 @@ impl Actor {
         self.inflight.insert(native, task);
     }
 
-    /// The oldest ticket the hook got for this call and input.
+    /// The oldest ticket the hook got for this call and input, bound to the
+    /// same turn: the gate would refuse to redeem another one. (The normalizer
+    /// picks the ticket it shows by the same rule.)
     fn take_hook_ticket(
         &mut self,
         key: &str,
+        turn: u32,
     ) -> Option<(ApprovalTicket, Option<OwnedSemaphorePermit>)> {
         let queue = self.hook_asked.get_mut(key)?;
-        let (_, ticket, permit) = queue.pop_front()?;
+        let at = queue.iter().position(|asked| asked.origin.turn == turn)?;
+        let asked = queue.remove(at)?;
         if queue.is_empty() {
             self.hook_asked.remove(key);
         }
-        Some((ticket, permit))
+        Some((asked.ticket, asked.permit))
     }
 
-    fn spawn_question(&mut self, native: String, input: Value) {
+    fn spawn_question(&mut self, native: String, input: Value, turn: Option<u32>) {
         let Some(in_flight) =
             InFlightCheck::try_enter(&self.gate_permits, &self.gate_in_flight, &self.gate_settled)
         else {
@@ -1608,7 +1750,6 @@ impl Actor {
         let tx = self.internal_tx.clone();
         let withdraw_tx = self.withdraw_tx.clone();
         let deadline = self.options.gate_deadline;
-        let turn = Some(self.norm.turn_number());
         let key = Req::CanUse(native.clone());
         let task = self.gates.spawn(async move {
             let gate_orphan = gate.clone();
@@ -1659,13 +1800,18 @@ impl Actor {
         let tx = self.internal_tx.clone();
         let deadline = self.options.gate_deadline;
         // Built from the provider's own approval request, now.
-        let check = tool_check(
+        let key = Req::CanUse(a.native.clone());
+        let turn = match self.live.get(&key) {
+            Some(origin) => self.turn_of(origin),
+            None => self.norm.turn_number(),
+        };
+        let check = tool_check_in(
             a.tool_use_id.as_deref(),
             &a.name,
             &a.input,
-            self.norm.turn_number(),
+            turn,
+            a.cwd.clone(),
         );
-        let key = Req::CanUse(a.native.clone());
         let task = self.gates.spawn(async move {
             let (for_gate, ticket) = (check.clone(), a.ticket.clone());
             let inner = tokio::spawn(async move { gate.redeem(&ticket, &for_gate).await });
@@ -1714,7 +1860,7 @@ impl Actor {
                 // The request may have been withdrawn, or its turn ended,
                 // while the gate decided: then nobody is waiting for the
                 // answer, and a ticket it opened must not outlive it.
-                if self.live.contains(&reply.key()) {
+                if self.live.contains_key(&reply.key()) {
                     self.feed(AdapterInput::Gate {
                         check: check.clone(),
                         decision: decision.clone(),
@@ -1738,14 +1884,14 @@ impl Actor {
                 // (a refused redeem would otherwise deny a call nobody asks
                 // about any more) and nothing is answered.
                 let req = Req::CanUse(native.clone());
-                if self.live.contains(&req) {
+                if self.live.contains_key(&req) {
                     self.feed(AdapterInput::Redeem {
                         ticket: ticket.clone(),
                         check,
                         decision: decision.clone(),
                     });
                     let permit = redeeming.and_then(|(_, p)| p);
-                    if self.live.remove(&req) && self.proc.is_some() {
+                    if self.live.remove(&req).is_some() && self.proc.is_some() {
                         let response = match &decision {
                             GateDecision::Allow => {
                                 json!({"behavior": "allow", "updatedInput": input})
@@ -1776,7 +1922,7 @@ impl Actor {
                 ..
             } => {
                 // As for a redeem: a question that is no longer asked is not shown.
-                if self.live.contains(&Req::CanUse(native.clone())) {
+                if self.live.contains_key(&Req::CanUse(native.clone())) {
                     self.feed(AdapterInput::QuestionTicket {
                         id: native.clone(),
                         ticket: ticket.clone(),
@@ -1818,7 +1964,10 @@ impl Actor {
         match reply {
             Reply::Hook { request_id } => {
                 // Answered now: the hook call is over.
-                self.live.remove(&Req::Hook(request_id.clone()));
+                let origin = self
+                    .live
+                    .remove(&Req::Hook(request_id.clone()))
+                    .unwrap_or_default();
                 match decision {
                     GateDecision::Allow => self.respond_hook(&request_id, "allow", None),
                     GateDecision::Deny { reason } => {
@@ -1826,11 +1975,15 @@ impl Actor {
                     }
                     GateDecision::Ask { ticket } => {
                         let key = gate_key(check.call_id.as_deref(), &check.name, &check.input);
-                        self.hook_asked.entry(key).or_default().push_back((
-                            check.call_id,
-                            ticket,
-                            permit,
-                        ));
+                        self.hook_asked
+                            .entry(key)
+                            .or_default()
+                            .push_back(HookAsked {
+                                call_id: check.call_id,
+                                ticket,
+                                permit,
+                                origin,
+                            });
                         self.respond_hook(&request_id, "ask", None);
                     }
                 }
@@ -1847,6 +2000,7 @@ impl Actor {
                     self.deny_can_use(&request_id, &deny_text(&reason));
                 }
                 GateDecision::Ask { ticket } => {
+                    let cwd = self.cwd_of(check.call_id.as_deref());
                     self.approvals.insert(
                         ticket.request_id.clone(),
                         PendingApproval {
@@ -1856,6 +2010,7 @@ impl Actor {
                             tool_use_id: check.call_id,
                             name: check.name,
                             input,
+                            cwd,
                         },
                     );
                 }
@@ -2255,6 +2410,7 @@ fn answered_input(input: &Value, answers: &[QuestionAnswer]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tools::tool_check;
     use super::*;
     use atrium_protocol::agent::ToolStatus;
 
@@ -2440,7 +2596,7 @@ mod tests {
         );
         // The same redeem for a live request is shown.
         let mut a = actor("redeem-live", &[init_line(), bash_call()]);
-        a.live.insert(Req::CanUse("c1".into()));
+        a.live.insert(Req::CanUse("c1".into()), Origin::default());
         a.on_internal(redeem_denied("c1"));
         assert!(shown(&a).iter().any(is_denied), "{:?}", shown(&a));
     }
@@ -2463,12 +2619,12 @@ mod tests {
             permit: None,
         };
         let mut a = actor("namespaces", &[init_line(), bash_call()]);
-        a.live.insert(Req::Hook("r1".into()));
+        a.live.insert(Req::Hook("r1".into()), Origin::default());
         a.on_internal(gate_for_can_use());
         assert!(shown(&a).is_empty(), "{:?}", shown(&a));
-        assert!(a.live.contains(&Req::Hook("r1".into())));
+        assert!(a.live.contains_key(&Req::Hook("r1".into())));
         // Withdrawing "r1" withdraws both.
-        a.live.insert(Req::CanUse("r1".into()));
+        a.live.insert(Req::CanUse("r1".into()), Origin::default());
         a.forget_native("r1");
         assert!(a.live.is_empty());
     }
@@ -2496,7 +2652,7 @@ mod tests {
             shown(&a)
         );
         let mut a = actor("question-live", &[init_line(), question]);
-        a.live.insert(Req::CanUse("c1".into()));
+        a.live.insert(Req::CanUse("c1".into()), Origin::default());
         ask(&mut a);
         assert!(
             shown(&a)
@@ -2515,11 +2671,12 @@ mod tests {
         let input = json!({"command": "ls"});
         let check = tool_check(Some("toolu_1"), "Bash", &input, 1);
         let key = gate_key(Some("toolu_1"), "Bash", &input);
-        a.hook_asked.entry(key).or_default().push_back((
-            Some("toolu_1".into()),
-            ApprovalTicket::new("H1".into(), false),
-            None,
-        ));
+        a.hook_asked.entry(key).or_default().push_back(HookAsked {
+            call_id: Some("toolu_1".into()),
+            ticket: ApprovalTicket::new("H1".into(), false),
+            permit: None,
+            origin: Origin::default(),
+        });
         let tool_result = json!({
             "type": "user",
             "message": {
@@ -2541,7 +2698,7 @@ mod tests {
         // 2. An approval currently redeeming that gets cancelled via control_cancel_request
         //    is queued for withdrawal.
         let mut a = actor("redeeming-cancel", &[init_line(), bash_call()]);
-        a.live.insert(Req::CanUse("c1".into()));
+        a.live.insert(Req::CanUse("c1".into()), Origin::default());
         a.redeeming
             .insert("c1".into(), (ApprovalTicket::new("R1".into(), false), None));
         a.forget_native("c1");

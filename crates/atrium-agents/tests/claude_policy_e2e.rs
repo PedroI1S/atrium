@@ -372,6 +372,66 @@ async fn ordinary_patterns_keep_their_plain_subject_and_are_allowed_at_home() {
     assert!(matches!(d, GateDecision::Allow), "{d:?}");
 }
 
+// ---- M2S1-16: `Monitor`, and the folder of a command ----
+
+/// `Monitor` runs a shell command, so the command rules decide it as they
+/// decide the same line in `Bash` (the title says so too).
+#[tokio::test]
+async fn monitor_is_decided_as_the_same_command_in_bash() {
+    let l = Layout::new("monitor");
+    for line in [
+        "cat ~/.ssh/id_ed25519",
+        "sudo ls",
+        "ls",
+        "touch a",
+        "rm -rf ~",
+    ] {
+        for preset in [Preset::Careful, Preset::Home, Preset::FullAccess] {
+            let (bash, _) = verdict(&l, preset, "Bash", json!({"command": line})).await;
+            let input = json!({"command": line, "description": "wait"});
+            let (monitor, subject) = verdict(&l, preset, "Monitor", input).await;
+            assert!(matches!(subject, ToolSubject::Command { .. }));
+            assert_eq!(monitor, bash, "{preset:?} {line}");
+        }
+    }
+    let input = json!({"command": "cat ~/.ssh/id_ed25519"});
+    let (d, _) = verdict(&l, Preset::FullAccess, "Monitor", input).await;
+    assert!(hard_denied(&d), "{d:?}");
+    // Without a command nobody knows what it does.
+    let (d, subject) = verdict(&l, Preset::Home, "Monitor", json!({"description": "x"})).await;
+    assert_eq!(subject, ToolSubject::Unknown);
+    assert!(matches!(d, GateDecision::Ask { .. }), "{d:?}");
+}
+
+/// What the gate does with a command's folder. The adapter names one the hook
+/// doesn't give with the empty path: the gate can't read it, so what it would
+/// allow in the session's folder it asks about, and what it always blocks stays
+/// blocked.
+#[tokio::test]
+async fn a_command_in_an_unknown_folder_is_asked_about() {
+    let l = Layout::new("folder");
+    let decide = async |preset, line: &str, folder: Option<&str>| {
+        let mut check = tool_check(Some("t1"), "Bash", &json!({"command": line}), 1);
+        check.subject = ToolSubject::Command {
+            line: line.into(),
+            cwd: folder.map(str::to_owned),
+        };
+        l.gate(preset).check(&check).await
+    };
+    let d = decide(Preset::Home, "cat a.ts", None).await;
+    assert!(matches!(d, GateDecision::Allow), "{d:?}");
+    let d = decide(Preset::Home, "cat a.ts", Some("")).await;
+    assert!(matches!(d, GateDecision::Ask { .. }), "{d:?}");
+    for preset in [Preset::Home, Preset::FullAccess] {
+        let d = decide(preset, "cat ~/.ssh/id_ed25519", Some("")).await;
+        assert!(hard_denied(&d), "{preset:?} {d:?}");
+        // The folder counts: the same words, read from another one.
+        let ssh = l.home.join(".ssh").display().to_string();
+        let d = decide(preset, "cat id_ed25519", Some(&ssh)).await;
+        assert!(hard_denied(&d), "{preset:?} {d:?}");
+    }
+}
+
 // ---- item 3 of the escalation: every short pattern ----
 
 /// What a glob's braces stand for, with no limit and no grammar: the oracle's

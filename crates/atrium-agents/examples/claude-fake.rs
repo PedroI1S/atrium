@@ -24,9 +24,15 @@
 //! logged to `responses.jsonl`), and the escalation's `leader-exits` (with
 //! `FAKE_GRANDCHILD`: the leader exits before the handshake, its child
 //! stays).
+//!
+//! `wire` (M2S1-16) has no script of its own: it answers `initialize`, and from
+//! then on the test, which listens at `FAKE_WIRE`, is the provider. Each line
+//! it sends goes to stdout, and each line of stdin goes to it, so the order of
+//! a scenario needs no sleeps.
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,6 +90,9 @@ fn main() {
         // its `FAKE_GRANDCHILD` (which holds stdout open) in the group.
         std::process::exit(0);
     }
+    if mode == "wire" {
+        return wire();
+    }
     let session_id = "fake-session-1";
     let flooding = Arc::new(AtomicBool::new(false));
     let mut asked = 0usize;
@@ -121,6 +130,10 @@ fn main() {
             }
             Some("control_response") => {
                 let id = v.pointer("/response/request_id").and_then(Value::as_str);
+                if mode == "eof-flood" {
+                    // Its turn is still open when stdin closes.
+                    continue;
+                }
                 if mode == "id-clash" {
                     // Round 2 mode: every answer, in order.
                     append(&dir, "responses.jsonl", &line);
@@ -289,7 +302,7 @@ fn main() {
                             &json!({"type":"assistant","message":{"model":"claude-fake","id":"msg_fake","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":input}]},"session_id":session_id}),
                         );
                         emit(
-                            &json!({"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"atrium-pre-tool-use","input":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":input,"tool_use_id":"toolu_1"}}}),
+                            &json!({"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"atrium-pre-tool-use","input":{"hook_event_name":"PreToolUse","cwd":here(),"tool_name":"Bash","tool_input":input,"tool_use_id":"toolu_1"}}}),
                         );
                     }
                     "oversize" => {
@@ -341,6 +354,37 @@ fn main() {
         // Ignores EOF on stdin: only a kill ends this process.
         loop {
             thread::sleep(Duration::from_secs(60));
+        }
+    }
+}
+
+/// The folder the CLI names in every hook call.
+fn here() -> PathBuf {
+    std::env::current_dir().expect("a working folder")
+}
+
+/// The `wire` mode: ends when stdin closes, or when the test goes away.
+fn wire() {
+    let at = std::env::var("FAKE_WIRE").expect("FAKE_WIRE");
+    let mut test = TcpStream::connect(at).expect("the test listens");
+    let from_test = BufReader::new(test.try_clone().expect("a second handle"));
+    thread::spawn(move || {
+        for line in from_test.lines().map_while(Result::ok) {
+            let mut out = std::io::stdout().lock();
+            if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+                break;
+            }
+        }
+        std::process::exit(0);
+    });
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let v: Value = serde_json::from_str(&line).unwrap_or_default();
+        if v.pointer("/request/subtype").and_then(Value::as_str) == Some("initialize") {
+            emit(
+                &json!({"type":"control_response","response":{"subtype":"success","request_id":v["request_id"],"response":{"commands":[]}}}),
+            );
+        } else if writeln!(test, "{line}").is_err() {
+            break;
         }
     }
 }
