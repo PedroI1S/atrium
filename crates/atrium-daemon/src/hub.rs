@@ -10,8 +10,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use atrium_core::attention;
+use atrium_protocol::git::{GitOpId, GitOpState, GitOpSummary};
+use atrium_protocol::limits::MAX_THREADS_LISTED_PER_WORKTREE;
+use atrium_protocol::terminal::TerminalSummary;
+use atrium_protocol::thread::Location;
 use atrium_protocol::thread::{InboxItem, ThreadId, ThreadState, ThreadSummary};
 use atrium_protocol::wire::{ServerMessage, StoredEvent};
+use atrium_protocol::workspace::*;
 use serde_json::{Value, json};
 
 use crate::codec;
@@ -74,6 +79,7 @@ impl NotifySwitches {
 
 #[derive(Default)]
 pub(crate) struct Hub {
+    pub(crate) ws: WorkspaceFeed,
     /// Connections that asked for the inbox.
     inbox: HashMap<ConnId, Arc<Conn>>,
     /// Live subscriptions by thread.
@@ -96,6 +102,9 @@ impl Hub {
             .map(|summary| (summary.thread_id.clone(), summary))
             .collect();
         self.ranked = self.rank();
+        for id in self.ws.trees.keys().cloned().collect::<Vec<_>>() {
+            self.refresh_members(&id);
+        }
     }
 
     pub(crate) fn load_notify_settings(&mut self, settings: &[(String, Value)]) {
@@ -132,6 +141,7 @@ impl Hub {
     pub(crate) fn remove_conn(&mut self, id: ConnId) {
         self.connections.remove(&id);
         self.inbox.remove(&id);
+        self.ws.followers.remove(&id);
         self.focus.remove(&id);
         self.live.retain(|_, subs| {
             subs.retain(|(conn, _)| conn.id != id);
@@ -189,6 +199,9 @@ impl Hub {
     pub(crate) fn thread_added(&mut self, summary: ThreadSummary) {
         self.threads
             .insert(summary.thread_id.clone(), summary.clone());
+        if let Location::Worktree { worktree_id, .. } = &summary.location {
+            self.refresh_members(worktree_id);
+        }
         self.to_inbox(
             &ServerMessage::ThreadUpdated {
                 summary: summary.clone(),
@@ -218,16 +231,28 @@ impl Hub {
             _ => None,
         };
         let focused = self.focus.values().any(|focused| *focused == id);
-        let notify = reason.filter(|r| {
-            self.notify.enabled(*r)
-                && attention::should_notify(
-                    &previous.state,
-                    &summary.state,
+        let notify = reason
+            .filter(|r| {
+                self.notify.enabled(*r)
+                    && attention::should_notify(
+                        &previous.state,
+                        &summary.state,
+                        focused,
+                        self.notified.get(&id).copied(),
+                        now_ms,
+                    )
+            })
+            .or_else(|| {
+                crate::checks::should_notify(
+                    &self.ws,
+                    previous,
+                    &summary,
                     focused,
                     self.notified.get(&id).copied(),
                     now_ms,
                 )
-        });
+                .then_some(NotifyReason::ChecksFailed)
+            });
         self.threads.insert(id.clone(), summary.clone());
         self.to_inbox(
             &ServerMessage::ThreadUpdated {
@@ -248,8 +273,11 @@ impl Hub {
 
     /// A thread was archived: it leaves the list for everyone.
     pub(crate) fn thread_removed(&mut self, thread: &ThreadId) {
-        if self.threads.remove(thread).is_none() {
+        let Some(removed) = self.threads.remove(thread) else {
             return;
+        };
+        if let Location::Worktree { worktree_id, .. } = removed.location {
+            self.refresh_members(&worktree_id);
         }
         self.notified.remove(thread);
         self.focus.retain(|_, focused| focused != thread);
@@ -370,4 +398,188 @@ pub(crate) fn encode_event(event: &StoredEvent) -> Option<codec::Frame> {
 /// The value of a `ListInbox` response.
 pub(crate) fn inbox_value(items: &[InboxItem]) -> Value {
     serde_json::to_value(items).unwrap_or(Value::Null)
+}
+
+/// The socket snapshot and live stream share one cut under the hub lock.
+/// Store writes are ordered by workspaces::Edit, never awaited here.
+#[derive(Default)]
+pub(crate) struct WorkspaceFeed {
+    followers: HashMap<ConnId, Arc<Conn>>,
+    pub(crate) spaces: BTreeMap<WorkspaceId, WorkspaceSummary>,
+    pub(crate) trees: BTreeMap<WorktreeId, WorktreeSummary>,
+    pub(crate) blocks: BTreeMap<BlockId, Block>,
+    // SQLite loads in (created_ms, rowid) order. Preserve insertion
+    // order within a timestamp, including across Running → Exited.
+    terminals: Vec<TerminalSummary>,
+    running: BTreeMap<GitOpId, GitOpSummary>,
+    latest: BTreeMap<WorktreeId, GitOpSummary>,
+    /// A worktree was posted or removed: for a session that waits for its
+    /// worktree to be created.
+    pub(crate) trees_changed: Arc<tokio::sync::Notify>,
+}
+
+impl Hub {
+    pub(crate) fn members(&self, id: &WorktreeId) -> Vec<ThreadId> {
+        let mut threads: Vec<_> = self
+            .threads
+            .values()
+            .filter(|t| matches!(&t.location,Location::Worktree{worktree_id,..} if worktree_id==id))
+            .collect();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.created_at_ms));
+        threads.into_iter().map(|t| t.thread_id.clone()).collect()
+    }
+
+    fn refresh_members(&mut self, id: &WorktreeId) {
+        let mut threads = self.members(id);
+        threads.truncate(MAX_THREADS_LISTED_PER_WORKTREE);
+        if let Some(mut worktree) = self.ws.trees.get(id).cloned()
+            && worktree.threads != threads
+        {
+            worktree.threads = threads;
+            self.ws.post(ServerMessage::WorktreeUpdated { worktree });
+        }
+    }
+}
+
+impl WorkspaceFeed {
+    pub(crate) fn subscribe(&mut self, conn: &Arc<Conn>, request_id: u64) {
+        use ServerMessage::*;
+        conn.ok(request_id, json!({}));
+        let send = |msg| conn.control(&msg, Coalesce::Keep);
+        for workspace in self.spaces.values().cloned() {
+            send(WorkspaceUpdated { workspace });
+        }
+        for worktree in self.trees.values().cloned() {
+            send(WorktreeUpdated { worktree });
+        }
+        for terminal in self.terminals.iter().cloned() {
+            send(TerminalUpdated { terminal });
+        }
+        for block in self.blocks.values().cloned() {
+            send(BlockUpdated { block });
+        }
+        for op in self.running.values().chain(self.latest.values()).cloned() {
+            send(GitOpUpdated { op });
+        }
+        send(WorkspacesSynced);
+        self.followers.insert(conn.id, conn.clone());
+    }
+
+    /// Call only after persistence, with the workspace edit guard still held.
+    pub(crate) fn post(&mut self, message: ServerMessage) {
+        use ServerMessage::*;
+        match &message {
+            WorkspaceUpdated { workspace: w } => {
+                self.spaces.insert(w.workspace_id.clone(), w.clone());
+            }
+            WorkspaceRemoved { workspace_id } => {
+                self.spaces.remove(workspace_id);
+            }
+            WorktreeUpdated { worktree: t } => {
+                self.trees.insert(t.worktree_id.clone(), t.clone());
+                self.trees_changed.notify_waiters();
+            }
+            WorktreeRemoved { worktree_id } => {
+                self.trees.remove(worktree_id);
+                self.trees_changed.notify_waiters();
+                self.terminals.retain(|t| &t.worktree_id != worktree_id);
+                self.latest.remove(worktree_id);
+                self.running.retain(|_, op| &op.worktree_id != worktree_id);
+            }
+            TerminalUpdated { terminal: t } => {
+                if let Some(old) = self
+                    .terminals
+                    .iter_mut()
+                    .find(|v| v.terminal_id == t.terminal_id)
+                {
+                    *old = t.clone();
+                } else {
+                    self.terminals.push(t.clone());
+                }
+                // Match the store's global exited-history bound. 07b can
+                // also post recovered summaries through this same feed.
+                let exited = || {
+                    self.terminals.iter().enumerate().filter(|(_, t)| {
+                        matches!(
+                            t.state,
+                            atrium_protocol::terminal::TerminalState::Exited { .. }
+                        )
+                    })
+                };
+                if exited().count() > atrium_protocol::limits::TERMINALS_EXITED_KEPT
+                    && let Some((old, _)) = exited().min_by_key(|(_, t)| t.created_at_ms)
+                {
+                    self.terminals.remove(old);
+                }
+            }
+            BlockUpdated { block: b } => {
+                self.blocks.insert(b.block_id.clone(), b.clone());
+            }
+            BlockRemoved { block_id } => {
+                self.blocks.remove(block_id);
+            }
+            GitOpUpdated { op } => {
+                if matches!(op.state, GitOpState::Running) {
+                    self.running.insert(op.op_id.clone(), op.clone());
+                } else {
+                    self.running.remove(&op.op_id);
+                    if self
+                        .latest
+                        .get(&op.worktree_id)
+                        .is_none_or(|old| old.started_at_ms <= op.started_at_ms)
+                    {
+                        self.latest.insert(op.worktree_id.clone(), op.clone());
+                    }
+                }
+            }
+            CheckRunUpdated { .. } => {}
+            _ => unreachable!("not a workspace update"),
+        }
+        self.broadcast(&message);
+    }
+
+    /// A failed write can end an already answered operation without
+    /// changing the durable snapshot.
+    pub(crate) fn broadcast(&self, message: &ServerMessage) {
+        if !self.followers.is_empty()
+            && let Some(frame) = codec::encode(message)
+        {
+            for conn in self.followers.values() {
+                conn.control_frame(frame.clone(), Coalesce::Keep);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exited_terminal_ties_use_insertion_order_even_after_updates() {
+    use atrium_protocol::terminal::{TerminalEnd, TerminalId, TerminalState};
+    use atrium_protocol::thread::Cleanup;
+    let mut feed = WorkspaceFeed::default();
+    let count = atrium_protocol::limits::TERMINALS_EXITED_KEPT;
+    let terminal = |n: usize| TerminalSummary {
+        terminal_id: TerminalId(format!("term_{n:016x}")),
+        worktree_id: WorktreeId("wt_0000000000000001".into()),
+        thread_id: None,
+        state: TerminalState::Running,
+        created_at_ms: 42,
+    };
+    for n in (0..=count).rev() {
+        feed.post(ServerMessage::TerminalUpdated {
+            terminal: terminal(n),
+        });
+    }
+    for n in 0..=count {
+        let mut terminal = terminal(n);
+        terminal.state = TerminalState::Exited {
+            code: Some(0),
+            end: TerminalEnd::Closed,
+            cleanup: Cleanup::Verified,
+        };
+        feed.post(ServerMessage::TerminalUpdated { terminal });
+    }
+    assert_eq!(feed.terminals.len(), count);
+    let oldest = terminal(count).terminal_id;
+    assert!(feed.terminals.iter().all(|t| t.terminal_id != oldest));
 }
