@@ -1,4 +1,4 @@
-# contract-s16-macos handoff (rounds 4 to 7)
+# contract-s16-macos handoff (rounds 4 to 8)
 
 Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written. `cargo fmt --all` and `cargo clippy -p atrium-host --all-targets -- -D warnings` pass on macOS. No test was run (D-123), and nothing ran on Linux.
 
@@ -10,8 +10,20 @@ Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written.
 
 `drop_inherited_sockets` and `without_sockets` are declared in §3.5 only. `process.rs` and `inherit.rs` aren't in this task's paths, so they have no stub.
 
+## Round 8's two findings
+Both are right.
+
+| # | What changed |
+|---|---|
+| 1 | The text names the process of the last `verify_daemon_peer` that passed on this connection. If a later one fails on the same connection, there is no pid: `LOCAL_PEERTOKEN` names whoever used the peer's end last, so on macOS it can be another process by then. On Linux it can't, but one rule for both is simpler |
+| 2 | The table is the whole list. New lines: what the interim rule lets pass on macOS, the check without a pid among it, and the same process after an `exec` |
+
+S16, its Test and M2S1-18's requirements were compared with the table, both ways. Every line of the table is in S16 or in a requirement. Found besides the two:
+- the rest of what the interim rule skips changes with `MACOS_DAEMON_CHECK`, `ATRIUM_DAEMON` included, because `chosen_daemon` in `bridge.rs` reads the constant. It is in the same line as the missing pid;
+- "the pinned process has exited" is a proof on Linux only: `exited` in `upgrade.rs` always answers no on macOS. No requirement changes that, so the definition now says "on Linux". The comment there ("before M2S1-18") suggests more than the contract asks.
+
 ## Round 7's five findings
-All five are right. Round 6's two tables retold what `connect`, `Upgrade` and the start of the daemon do, in another order. "Unreachable or refused" now says that every end stays as on `dev`, except for the eight lines of one table.
+All five are right. Round 6's two tables retold what `connect`, `Upgrade` and the start of the daemon do, in another order. "Unreachable or refused" now says that every end stays as on `dev`, except for the lines of one table.
 
 | # | Closed because |
 |---|---|
@@ -23,7 +35,7 @@ All five are right. Round 6's two tables retold what `connect`, `Upgrade` and th
 
 Each line that is gone was compared with the code. Most say what `dev` does, order aside. These didn't:
 - **Dropped, `dev` stays:** the texts for a replacement without an answer, for one that gets a valid `Welcome` or an `Incompatible` of another version, for a protocol below 3 on a stable Linux install, for a lock that fails during the wait, and for a request to replace a daemon of the app's own version. Nothing in S16 needs them.
-- **Kept as a change:** on macOS a check without a pid is refused once it is active, as on Linux today. It is in M2S1-18's requirement 2.
+- **Kept as a change:** on macOS a check without a pid is refused once it is active, as on Linux today. It is in M2S1-18's requirement 2 and, since round 8, in the table.
 
 M2S1-18 changes the tests on `dev` that compare a text or an outcome from the table, for example `a_full_daemon_is_never_reported_as_replaced` in `m2s1_client.rs`.
 
@@ -74,6 +86,8 @@ Each rule of S16's step 7, the four rules and "Unreachable or refused", with the
 | Every end that isn't named stays as on `dev` | the tests on `dev`, for example in `connection.rs`, `socket.rs`, `m2s1_client.rs` and `upgrade.rs` |
 | Table: `own_daemon()` failed | its file deleted before the call; the table's row |
 | Table: the pid in the text | **new** on Linux for the text: the table's row. The refusals themselves: the fabricated handshake, the lock file that names another process |
+| Table: what the interim rule lets pass | S16's rows for steps 1 to 6, the lock and the fabricated handshake, on macOS; no pid, no pinned process and `ATRIUM_DAEMON`: the table's row |
+| Table: the same process after an `exec` | the replacement row: it gets no `Hello` |
 | Table: `before_hello` gives `Closed` | the peer that closes before `Hello` |
 | Table: `before_hello` or `after_reply` fails, and the sentence after `Closed` | the rows of 7.1 to 7.3 above; the text: the table's row |
 | Table: not a control frame, over a limit, or not parsed | **new:** the refused reply; the text: the table's row |
@@ -159,9 +173,10 @@ Not tried: `drop_inherited_sockets`, `ECONNRESET`, and the cost of a start in a 
 4. **#11** also asks for macOS 14.2 as the minimum in the bundle and a README. §2 doesn't give M2S1-18 those paths. I left that alone.
 5. The two adapters are in M2S1-16's possible paths. §2 says that M2S1-20 doesn't touch them while 16 has them.
 
-**Already on `dev`, each needs an issue of its own (round 5):**
+**Already on `dev`, each needs an issue of its own (rounds 5 and 8):**
 - On macOS the app's own connection has the same gap when the app starts a program (`lifecycle.rs`, `links.rs`, `snapshot.rs`). The same mark would close it, but these places use the standard library's `Command`, so `without_sockets` needs a variant for that.
 - On Linux the client puts the parser's message of a bad first frame into the window's text (`connection.rs`).
+- A half-closed connection counts as an ended peer when a check has failed (`closes` in `upgrade.rs`). A process of the user that answers `Incompatible`, closes only its sending half and fails the second check is tried again for ever instead of refused. It gets nothing but `Hello`.
 
 No decision of the project owner is needed.
 
@@ -174,4 +189,4 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-45 CARGO_BUILD_JOBS=2 cargo clippy --locked
 git diff 0a4c1d5c --stat
 ```
 
-The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 to 7, nothing else.
+The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 to 8, nothing else.
