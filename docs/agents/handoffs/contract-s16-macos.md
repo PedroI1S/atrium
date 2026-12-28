@@ -1,74 +1,98 @@
-# contract-s16-macos handoff (round 4)
+# contract-s16-macos handoff (rounds 4 and 5)
 
 Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written. `cargo fmt --all` and `cargo clippy -p atrium-host --all-targets -- -D warnings` pass on macOS. No test was run (D-123), and nothing ran on Linux.
 
 ## Done
 - `docs/agents/reviews/contract-s16-macos-round4-astra.md`: Astra's review as posted on PR #45.
 - `docs/contracts/m2-stage1.md`: §2 (07b, 18, 19, new 20), §3.5, S16 with its Test, §5 (the handshake's limits), §8, Appendix C.
-- `crates/atrium-host/src/peer.rs`: comments, and the stub `VerifiedDaemon::is_same_process`. No behaviour.
+- `crates/atrium-host/src/peer.rs`: comments, and the stubs `VerifiedDaemon::is_same_process`, `OwnDaemon` and `own_daemon`. No behaviour.
 - `docs/contracts/m1.md` is unchanged: the two contracts don't contradict each other. M1 §4 already asks for rule 1 before `replace` is acted on; m2 named the wrong function.
 
-`drop_inherited_sockets`, `spawning` and `making_socket` are declared in §3.5 only. `process.rs` isn't in this task's paths, so they have no stub.
+`drop_inherited_sockets` and `without_sockets` are declared in §3.5 only. `process.rs` and `inherit.rs` aren't in this task's paths, so they have no stub.
 
-## The ten findings
+## Round 5's nine findings
+All nine are right. 3 is answered in another way than proposed.
+
+| # | What changed |
+|---|---|
+| 1 | M2S1-18 owns `m2s1_client.rs` and `m2s1_bridge.rs` on both systems, fixtures included |
+| 2 | `own_daemon()` gives the install and the daemon's path from one look at the app's path. Owner: M2S1-18, which removes `own_install()`. `DaemonInstall` is unchanged |
+| 3 | No lock any more, so nobody waits. See below |
+| 4 | The row holds `before_hello` between its two reads |
+| 5 | Rows for a waiting byte and for descriptor 2, which `verify_app_peer` alone accepts, and one for binary frames. For other messages `m1_65_app_peer_holder.rs` has the row already |
+| 6 | One row for each place that starts a program, both adapters named. `bind` needs none now |
+| 7 | A hook makes `drop_inherited_sockets` fail; `atriumd` must exit without output |
+| 8 | Two texts, word for word: the path always, the pid once `verify_daemon_peer` passed. After `ENOTCONN` one sentence more |
+| 9 | The sentence as proposed |
+
+**Finding 3, why no lock.** With a lock, some runtime worker always waits. Put `accept` on its own thread and let a waiting accept go first: the next start on a worker then waits behind it for the slow one. So the child does the work instead. Between `fork` and `exec` it marks every socket it got close-on-exec, as `Pty::spawn`'s child already does for all descriptors. A socket that was half made at the `fork` is one of them. Only sockets, because `inherit` (#67) passes a file on purpose. There is no order to state and no primitive to choose, `server.rs` stays out of M2S1-20, and 07b doesn't wait for it.
+
+The price: the standard library then uses `fork` and `exec` in place of `posix_spawn`, about 2 ms more for each start here. M2S1-20 measures it in a loaded `atriumd`.
+
+## Round 4's ten findings
 
 | # | Answer | What the contract says now, or why not |
 |---|---|---|
-| 1 | Taken, smaller | The standard streams are checked first, then one look at what waits, right before `Hello`. A second look isn't needed: bytes stay in the socket until they are read, so the last look sees all that an earlier one would. S16 says what step 7 shows and lists what stays open |
-| 2 | Taken, as a new task | S16 rule 4 and M2S1-20, before `MACOS_DAEMON_CHECK` is set. One lock: accept and bind on one side, process starts on the other |
+| 1 | Taken, smaller | The standard streams are checked first, then one look at what waits, right before `Hello`. A second look isn't needed: bytes stay in the socket until they are read. S16 says what step 7 shows and what stays open |
+| 2 | Taken, as a new task | S16 rule 4 and M2S1-20, before `MACOS_DAEMON_CHECK` is set |
 | 3 | Taken | `verify_app_connection` is needed for `replace`. S16 says who may ask, and the order: answer, half-close, stop. 07b also keeps `still_holds` for every later message |
-| 4 | Taken | M2S1-18 owns the client's side, with `atrium-client/src/lib.rs`, on both systems. Each `CheckedPeer` carries the rest of its own connection's check |
+| 4 | Taken | M2S1-18 owns the client's side on both systems. Each `CheckedPeer` carries the rest of its own connection's check |
 | 5 | Taken, own numbers | One value per wait, in §5. The client's limit is 14 s, not Astra's 18 s or more: the app's `Hello` is already there when its wait for a place ends, so `HELLO_TIMEOUT` isn't part of the sum |
 | 6 | Taken | Two groups of 8 without a place. The accept loop sorts a connection before it takes a permit. N11 is worded as what the check before `Hello` can promise |
 | 7 | Partly taken | Already right on `dev`: the banner, the retry on "too many clients", `CheckError::Gone`. Taken: unreachable or refused, "replacement accepted", the text after `ENOTCONN`, and "nothing is killed" no longer promises what the daemon does |
-| 8 | Taken | `own_install()` is called once at the app's start; the daemon's path comes from it. `peer.rs`'s comment claimed `proc_pidpath` already; it now says that M2S1-18 brings it |
+| 8 | Taken | One call at the app's start, `own_daemon()` |
 | 9 | Taken | `drop_inherited_sockets`, one function with a choice for the app (#61) and the daemon. A failure ends `atriumd` without output |
 | 10 | Taken | More Test rows, with the order forced. A test program stands in for `atriumd` where rule 3 would hide what the app checks. A real foreign-owned file still needs root; the rule itself is tested with made-up owners |
 
 Nothing got weaker, and no security or approval default changed (D-013).
 
 ## Who owns what now
-- **New: M2S1-20**, "`atriumd` keeps its connections to itself". `spawning` and `making_socket` in `atrium-host/src/process.rs` (after 19); their use in `supervise.rs` (`spawn_recorded`), both `atrium-agents` adapters (version queries), `atrium-daemon/src/upkeep.rs` (`CommandNotifier`) and `server.rs` (`bind`, `serve`); two new test files.
-- **`server.rs`:** 19, then 20, then 07b. It was 19, then 07b.
-- **`connection.rs` (client):** 19 for `ANSWER_TIMEOUT` and the tests that compare it, then 18 for the rest, on both systems.
-- **To 18, on both systems:** the check's types in `atrium-client/src/lib.rs`, `upgrade.rs`, and the named parts of `bridge.rs`. It had only the macOS arms.
+- **New: M2S1-20**, "`atriumd` keeps its connections to itself": `without_sockets` in `atrium-host/src/inherit.rs`, with `DescriptorList` moved there from `pty.rs`; its use in `supervise.rs` (`spawn_recorded`), both `atrium-agents` adapters (version queries) and `atrium-daemon/src/upkeep.rs` (`CommandNotifier`); one new test file. It depends on nothing open and can run beside 19.
+- **`server.rs`:** 19, then 07b, as before round 4.
+- **`connection.rs` (client):** 19 for `ANSWER_TIMEOUT` and the tests that compare it, then 18 for the rest.
+- **To 18, on both systems:** `own_daemon`, the check's types in `atrium-client/src/lib.rs`, `upgrade.rs`, the named parts of `bridge.rs`, and the test files `m2s1_client.rs` and `m2s1_bridge.rs`. It had only the macOS arms and rows.
 - **To 07b:** the whole of the daemon's `replace`.
-- **To 19:** the tests of the bounds in `atrium-daemon/tests/socket.rs`.
+- **To 19:** the tests of the bounds in `atrium-daemon/tests/socket.rs`, and the `test-support` dev-dependency in `atrium-daemon/Cargo.toml`.
 
 ## Tried on this Mac (macOS 27, Darwin 27.0.0)
 Own small programs in a temp folder, removed afterwards.
 
-1. **Finding 1's order.** A child queues a reply after an empty first look; the parent then uses the connection through its descriptor 2 and replaces that by `/dev/null`. The old step 7 accepts it: the descriptors are clean, and the last token is the parent's. A look right before `Hello` sees the bytes. Without the child's reply, everything is empty and accepted. One run.
-2. **Finding 2's race.** Tokio 1.54.1's listener and `tokio::process::Command`, two worker threads, 15 s a run, connections from a separate process:
+1. **Round 4, finding 1.** A child queues a reply after an empty first look; the parent then uses the connection through its descriptor 2 and replaces that by `/dev/null`. The old step 7 accepts it. A look right before `Hello` sees the bytes. One run.
+2. **A socket in a started program.** Tokio 1.54.1's listener and `tokio::process::Command`, two workers, 15 s a run, connections from a separate process, two runs each. The load is far above real use: it shows that the gap exists, not how often it is hit.
 
-   | | accepted | started | children with a socket |
-   |---|---|---|---|
-   | no lock | 528,586 | 1,094 | 15 |
-   | no lock | 600,044 | 1,023 | 22 |
-   | lock | 559,198 | 1,038 | 0 |
-   | lock | 583,027 | 1,086 | 0 |
+   | | started | with a socket |
+   |---|---|---|
+   | nothing done | 1,892 and 2,038 | 13 and 13 |
+   | the child marks its sockets | 1,261 and 1,211 | 0 and 0 |
 
-   This load is far above real use. It shows that the gap exists, not how often it is hit. Zero in two runs isn't a proof either; the lock's reason is that the two steps can't overlap a start. M2S1-20's test forces the overlap instead of waiting for it.
-3. **A peer that closed.** The look gives the end of the stream, `LOCAL_PEERTOKEN` gives `ENOTCONN`, also for a connection that was never accepted. If the peer wrote first, the look gives the bytes.
+   Without any race, a socket that is open and not close-on-exec reaches the program; with the mark it doesn't.
+3. **A start that takes 2 s,** with an accept loop that wakes every 20 ms and a 10 ms timer, two workers, two runs each. Longest gap of the timer: 1,994 and 1,993 ms with a lock around `poll_accept` and the start, 16 and 25 ms with the mark.
+4. **Cost of a start** (`/usr/bin/true`, 300 each, from a small process): 0.5 ms, and 2.6 ms with the mark.
+5. **The token.** A child that only sets the flag on a socket doesn't become its last user; one that sends does.
+6. **A peer that closed.** The look gives the end of the stream, `LOCAL_PEERTOKEN` gives `ENOTCONN`, also for a connection that was never accepted. If the peer wrote first, the look gives the bytes.
 
-Not tried: `drop_inherited_sockets`, `ECONNRESET`, and whether the lock costs anything measurable.
+Not tried: `drop_inherited_sockets`, `ECONNRESET`, and the cost of a start in a real `atriumd`.
 
 ## Gotchas
 - A unit test in `connection.rs` reads `APP_PLACE_WAIT` out of `server.rs`'s source text. M2S1-19 changes that line, so it has to change the test too.
-- `making_socket` goes around each `poll_accept`, never around `accept().await`: held over an `.await` it would stop every process start until somebody connects.
+- Rust's standard library opens closed descriptors 0 to 2 before `main` (seen), so the part of M2S1-19's row about them passes without its code. `drop_inherited_sockets` does it anyway, so as not to rest on that.
+- With too few descriptors allowed, a Rust program is aborted instead of reaching its own error (seen). So the failure of rule 3 can't be forced from outside, and its row needs the hook.
 - `replace_hello` in the client takes nearly every `Incompatible` for a yes today, "unverified client" included, and then waits up to 45 s for the lock.
 - `same_daemon` in `upgrade.rs` compares `ProcessIdentity`, which doesn't change when a process runs the same file again by `exec`. That is what `is_same_process` is for.
 - Between 18 and 07b no daemon says "replacement accepted", so no replacement works, as on `dev` today: only the error comes sooner.
 
 ## For the orchestrator
-1. **Open the issue for M2S1-20** (depends on #46), and add it to #8's and #11's dependencies.
+1. **Open the issue for M2S1-20** (depends on nothing open), and add it to #11's dependencies. #8 doesn't need it.
 2. **#46:** its text has the old scope. It also gets `ANSWER_TIMEOUT` in the client and the bounds' tests, and #44, which it waits for, is merged.
-3. **#116** needs `server.rs` and changes the very wait that #46 rewrites. `APP_PLACE_WAIT` grows from 6 to 10 s, so a closed app would keep its place longer. Best done with #46 or right after it, before M2S1-20. The contract only says that it takes a turn.
-4. **#61** calls `drop_inherited_sockets(Keep)`. The app starts programs too, and its own connection has the same gap as finding 2 on macOS (`connect`, then close-on-exec). M1's `still_holds` is the daemon's guard there. Nobody owns that gap; it needs an issue of its own or a line in #61.
-5. **#11** also asks for macOS 14.2 as the minimum in the bundle and a README. §2 doesn't give M2S1-18 those paths. I left that alone.
-6. The two adapters are in M2S1-16's possible paths. §2 says that M2S1-20 doesn't touch them while 16 has them.
+3. **#116** needs `server.rs` and changes the very wait that #46 rewrites. `APP_PLACE_WAIT` grows from 6 to 10 s, so a closed app would keep its place longer. Best done with #46 or right after it, before #8.
+4. **#11** also asks for macOS 14.2 as the minimum in the bundle and a README. §2 doesn't give M2S1-18 those paths. I left that alone.
+5. The two adapters are in M2S1-16's possible paths. §2 says that M2S1-20 doesn't touch them while 16 has them.
 
-No decision of the project owner is needed for the contract itself.
+**Already on `dev`, each needs an issue of its own (round 5):**
+- On macOS the app's own connection has the same gap when the app starts a program (`lifecycle.rs`, `links.rs`, `snapshot.rs`). The same mark would close it, but these places use the standard library's `Command`, so `without_sockets` needs a variant for that.
+- On Linux the client puts the parser's message of a bad first frame into the window's text (`connection.rs`).
+
+No decision of the project owner is needed.
 
 ## To verify
 The commands work in fish.
@@ -79,4 +103,4 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-45 CARGO_BUILD_JOBS=2 cargo clippy --locked
 git diff 0a4c1d5c --stat
 ```
 
-The last one names the three changed files under "Done" and this one, nothing else.
+The last one names the three files under "Done" that changed, this one and round 5's review, nothing else.
