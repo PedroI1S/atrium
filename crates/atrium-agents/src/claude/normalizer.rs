@@ -10,6 +10,23 @@
 //! - the turn's user message follows `TurnStarted`;
 //! - `AskUserQuestion` is a virtual call: only `QuestionAsked`;
 //! - approvals and questions carry the gate's ticket ids, never Claude's own.
+//!
+//! # Background subagents (M2S1-16)
+//!
+//! A subagent launched in the background goes on after the turn that launched
+//! it, while the main thread is idle or in later turns. Its records name it
+//! (`parent_tool_use_id`, the `Agent` call), and so do its requests
+//! (`agent_id`, the `task_id` of `system/task_started`). They belong to no
+//! turn:
+//! - they never open one, so they don't keep [`ClaudeNormalizer::turn_in_flight`]
+//!   true: their events may come between a `TurnCompleted` and the next
+//!   `TurnStarted`;
+//! - the end of a turn closes neither its open calls nor its requests. The
+//!   subagent's own end (`system/task_notification`) or the session's does.
+//!
+//! A request's [`ClaudeNormalizer::request_turn`] is [`NO_TURN`] for such a
+//! subagent. The adapter puts it into the `ToolCheck`, so the ledger's entry is
+//! bound to no turn either.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -41,9 +58,43 @@ const TODO_WRITE: &str = "TodoWrite";
 pub const DEADLINE_RECORD_TOO_LARGE: &str = "record_too_large";
 pub const DEADLINE_INTERRUPT: &str = "interrupt";
 
+/// The turn of a background subagent's request: none. Turns count from 1, so
+/// the end of no turn is the end of such a request.
+pub(super) const NO_TURN: u32 = 0;
+
+/// A subagent the CLI has told us about (`system/task_started`).
+#[derive(Debug)]
+struct Agent {
+    /// The `task_id`, which its requests carry as `agent_id`.
+    id: String,
+    /// The `Agent` call that launched it, which its records carry as
+    /// `parent_tool_use_id`.
+    call: Option<String>,
+    /// The `Agent` call of the subagent that launched it; `None` for the main
+    /// thread.
+    launched_by: Option<String>,
+    /// It was put in the background, or its `Agent` call came back while it
+    /// ran. (One launched by a background subagent is in the background too:
+    /// see `is_background`.)
+    backgrounded: bool,
+    running: bool,
+}
+
+/// Who made a call: nothing set for the main thread.
+#[derive(Debug, Default)]
+struct Owner {
+    /// The subagent's `Agent` call, or its id: a record names the first, a
+    /// request the second.
+    parent: Option<String>,
+    agent: Option<String>,
+    /// A subagent made it while no turn was open.
+    outside: bool,
+}
+
 #[derive(Debug)]
 struct OpenCall {
     id: String,
+    owner: Owner,
 }
 
 /// Tool calls that are not shown as tool calls: the question dialog.
@@ -64,6 +115,24 @@ struct CanUse {
     title: Option<String>,
     reason: Option<String>,
     emitted: bool,
+    /// The subagent that asks (`agent_id`), and the turn it is bound to.
+    agent: Option<String>,
+    turn: u32,
+}
+
+/// Whether a request is a background subagent's: the end of a turn doesn't end
+/// it. The adapter and the normalizer both decide by this.
+pub(super) fn outlives_turn(agent: Option<&str>, turn: u32) -> bool {
+    agent.is_some() && turn == NO_TURN
+}
+
+/// An approval or a question the client can answer.
+#[derive(Debug)]
+struct OpenRequest {
+    ticket_id: String,
+    pending: Pending,
+    agent: Option<String>,
+    turn: u32,
 }
 
 #[derive(Debug)]
@@ -163,13 +232,19 @@ pub struct ClaudeNormalizer {
     virtual_calls: HashMap<String, Virtual>,
     denied_early: HashMap<String, String>,
 
-    /// Open approvals and questions, by ticket id.
-    pending: Vec<(String, Pending)>,
+    /// Open approvals and questions.
+    pending: Vec<OpenRequest>,
     /// `can_use_tool` requests, by Claude's own request id.
     can_use: HashMap<String, CanUse>,
-    /// Gate keys answered `Ask` (with the ticket) / `Allow` (see [`gate_key`]).
-    asked: HashMap<String, VecDeque<ApprovalTicket>>,
+    /// Gate keys answered `Ask` (with the ticket and the turn it is bound to) /
+    /// `Allow` (see [`gate_key`]).
+    asked: HashMap<String, VecDeque<(ApprovalTicket, u32)>>,
     allowed: HashSet<String>,
+
+    /// The session's subagents, in the order they started.
+    agents: Vec<Agent>,
+    /// Background subagents that ended and the adapter hasn't taken yet.
+    ended_agents: Vec<String>,
 
     /// User messages accepted and not yet written to the provider.
     waiting: usize,
@@ -204,9 +279,44 @@ impl ClaudeNormalizer {
     }
 
     /// The current turn number (0 before the first). The adapter stamps it on
-    /// every `ToolCheck`.
+    /// every `ToolCheck` of the main thread (see [`Self::request_turn`]).
     pub fn turn_number(&self) -> u32 {
         self.turn
+    }
+
+    /// The turn a request that arrives now is bound to, given the `agent_id` it
+    /// carries: the current one, or [`NO_TURN`] for a background subagent's. A
+    /// subagent nobody told us about is in the background if no turn is open.
+    pub(super) fn request_turn(&self, agent: Option<&str>) -> u32 {
+        let in_background = |id: &str| match self.agent(id) {
+            Some(a) => self.is_background(a),
+            None => !self.turn_open,
+        };
+        if agent.is_some_and(in_background) {
+            NO_TURN
+        } else {
+            self.turn
+        }
+    }
+
+    /// Whether a request is refused without asking anyone. The main thread's
+    /// never is. A subagent's is when it names no call (it could be mistaken
+    /// for another subagent's), when the subagent has ended, or when it was
+    /// part of a turn that has.
+    pub(super) fn refuses(&self, agent: Option<&str>, call_id: Option<&str>) -> bool {
+        let Some(id) = agent else {
+            return false;
+        };
+        call_id.is_none()
+            || self
+                .agent(id)
+                .is_some_and(|a| !a.running || (!self.turn_open && !self.is_background(a)))
+    }
+
+    /// The background subagents that ended since the last call. What they still
+    /// asked is over: the normalizer has said so, and the adapter answers.
+    pub(super) fn take_ended_agents(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ended_agents)
     }
 
     /// The first turn failed before the session was established (bad model,
@@ -344,8 +454,169 @@ impl ClaudeNormalizer {
         }
     }
 
-    /// A record arrived outside any turn the client started (a background
-    /// agent finishing, for example): open a turn so messages stay inside one.
+    // ---- subagents -------------------------------------------------------
+
+    fn agent(&self, id: &str) -> Option<&Agent> {
+        self.agents.iter().find(|a| a.id == id)
+    }
+
+    fn agent_of_call(&self, call: &str) -> Option<&Agent> {
+        self.agents.iter().find(|a| a.call.as_deref() == Some(call))
+    }
+
+    /// In the background itself, or launched by one that is.
+    fn is_background(&self, agent: &Agent) -> bool {
+        let mut at = Some(agent);
+        // No chain is longer than the list (a record could name a loop).
+        for _ in 0..self.agents.len() {
+            match at {
+                Some(a) if a.backgrounded => return true,
+                Some(a) => at = a.launched_by.as_deref().and_then(|c| self.agent_of_call(c)),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the record of the subagent launched by `parent` is outside the
+    /// turn: none is open, or the subagent is in the background.
+    fn outside_turn(&self, parent: Option<&str>) -> bool {
+        parent.is_some_and(|call| {
+            !self.turn_open
+                || self
+                    .agent_of_call(call)
+                    .is_some_and(|a| self.is_background(a))
+        })
+    }
+
+    /// Whether a call of `owner`'s goes on when the turn ends.
+    fn goes_on(&self, owner: &Owner) -> bool {
+        if owner.parent.is_none() && owner.agent.is_none() {
+            return false;
+        }
+        let agent = owner
+            .agent
+            .as_deref()
+            .and_then(|id| self.agent(id))
+            .or_else(|| owner.parent.as_deref().and_then(|c| self.agent_of_call(c)));
+        match agent {
+            Some(a) => a.running && self.is_background(a),
+            None => owner.outside,
+        }
+    }
+
+    /// `system/task_started`, `task_updated` and `task_notification`: a
+    /// subagent starts (again: one that ended can be resumed), goes to the
+    /// background, or ends.
+    fn task(&mut self, sub: &str, v: &Value, out: &mut Vec<AgentEvent>) {
+        let Some(id) = str_of(v, "task_id") else {
+            return;
+        };
+        let flag = |at: &str| v.pointer(at).and_then(Value::as_bool) == Some(true);
+        match sub {
+            // A background command is no subagent: it asks nothing.
+            "task_started" if v.get("task_type").and_then(Value::as_str) == Some("local_bash") => {}
+            "task_started" => {
+                let call = str_of(v, "tool_use_id");
+                let launched_by = call
+                    .as_deref()
+                    .and_then(|call| self.calls.iter().find(|c| c.id == call))
+                    .and_then(|c| match &c.owner.agent {
+                        Some(id) => self.agent(id).and_then(|a| a.call.clone()),
+                        None => c.owner.parent.clone(),
+                    });
+                // Its call came back already.
+                let returned = call.as_ref().is_some_and(|c| self.done_calls.contains(c));
+                let backgrounded = flag("/is_backgrounded") || returned;
+                match self.agents.iter_mut().find(|a| a.id == id) {
+                    Some(a) => {
+                        a.running = true;
+                        a.backgrounded |= backgrounded;
+                    }
+                    None => self.agents.push(Agent {
+                        id,
+                        call,
+                        launched_by,
+                        backgrounded,
+                        running: true,
+                    }),
+                }
+            }
+            "task_updated" => {
+                if flag("/patch/is_backgrounded")
+                    && let Some(a) = self.agents.iter_mut().find(|a| a.id == id)
+                {
+                    a.backgrounded = true;
+                }
+                if matches!(
+                    v.pointer("/patch/status").and_then(Value::as_str),
+                    Some("completed" | "failed" | "killed" | "stopped")
+                ) {
+                    self.agent_ended(id, str_of(v, "tool_use_id"), out);
+                }
+            }
+            _ => self.agent_ended(id, str_of(v, "tool_use_id"), out),
+        }
+    }
+
+    /// The `Agent` call of a subagent that still runs came back: the CLI goes
+    /// on without it.
+    fn agent_call_returned(&mut self, call: &str) {
+        for a in &mut self.agents {
+            if a.running && a.call.as_deref() == Some(call) {
+                a.backgrounded = true;
+            }
+        }
+    }
+
+    /// A subagent ended. In the background, so do its open calls and requests,
+    /// and those of the subagents it was waiting for. In the foreground they are
+    /// the turn's, and end with it.
+    fn agent_ended(&mut self, id: String, mut call: Option<String>, out: &mut Vec<AgentEvent>) {
+        if let Some(i) = self.agents.iter().position(|a| a.id == id) {
+            if !self.agents[i].running {
+                return;
+            }
+            let background = self.is_background(&self.agents[i]);
+            self.agents[i].running = false;
+            if !background {
+                return;
+            }
+            // `task_updated`, which comes first, doesn't name it.
+            call = call.or_else(|| self.agents[i].call.clone());
+        }
+        // (id, `Agent` call) of each one that ended.
+        let mut ended = vec![(id, call)];
+        let mut next = 0;
+        while let Some((_, call)) = ended.get(next) {
+            next += 1;
+            let Some(call) = call.clone() else {
+                continue;
+            };
+            for a in &mut self.agents {
+                if a.running && !a.backgrounded && a.launched_by.as_ref() == Some(&call) {
+                    a.running = false;
+                    ended.push((a.id.clone(), a.call.clone()));
+                }
+            }
+        }
+        let (over, open) = std::mem::take(&mut self.calls).into_iter().partition(|c| {
+            ended.iter().any(|(id, call)| {
+                c.owner.agent.as_ref() == Some(id) || (call.is_some() && c.owner.parent == *call)
+            })
+        });
+        self.calls = open;
+        self.cancel_calls(over, out);
+        self.cancel_requests(out, |agent, _| {
+            ended.iter().any(|(id, _)| agent == Some(id.as_str()))
+        });
+        self.ended_agents
+            .extend(ended.into_iter().map(|(id, _)| id));
+    }
+
+    /// A record of the main thread arrived outside any turn the client started
+    /// (a background task finished and woke it, for example): open a turn so
+    /// messages stay inside one. A subagent's record never does.
     fn ensure_turn(&mut self, out: &mut Vec<AgentEvent>) {
         if !self.turn_open && self.established {
             self.turn += 1;
@@ -435,7 +706,12 @@ impl ClaudeNormalizer {
                     });
                 }
             }
-            other => out.push(unmapped(&format!("system/{other}"), v)),
+            other => {
+                out.push(unmapped(&format!("system/{other}"), v));
+                if let "task_started" | "task_updated" | "task_notification" = other {
+                    self.task(other, v, out);
+                }
+            }
         }
     }
 
@@ -444,6 +720,11 @@ impl ClaudeNormalizer {
             out.push(unmapped("stream_event", v));
             return;
         };
+        // The whole message follows in its `assistant` record; its tokens are
+        // no turn's (`result` counts them in the session's totals).
+        if self.outside_turn(parent_of(v)) {
+            return;
+        }
         let ety = e.get("type").and_then(Value::as_str).unwrap_or("");
         let api_id = str_of(v, "api_message_id").unwrap_or_default();
         match ety {
@@ -566,7 +847,10 @@ impl ClaudeNormalizer {
             return;
         }
         self.establish_with(msg.get("model").and_then(Value::as_str), out);
-        self.ensure_turn(out);
+        let parent = parent_of(v);
+        if !self.outside_turn(parent) {
+            self.ensure_turn(out);
+        }
         let mid = str_of(msg, "id").unwrap_or_default();
         let blocks = msg
             .get("content")
@@ -586,7 +870,7 @@ impl ClaudeNormalizer {
                     let text = str_of(&block, "thinking").unwrap_or_default();
                     self.complete_message(id, MessageKind::Reasoning, text, out);
                 }
-                Some("tool_use") => self.tool_use(&block, out),
+                Some("tool_use") => self.tool_use(&block, parent, out),
                 // Opaque (encrypted) reasoning: only its time can be shown.
                 Some("redacted_thinking") => {
                     self.complete_message(id, MessageKind::Reasoning, String::new(), out);
@@ -634,7 +918,7 @@ impl ClaudeNormalizer {
         }
     }
 
-    fn tool_use(&mut self, block: &Value, out: &mut Vec<AgentEvent>) {
+    fn tool_use(&mut self, block: &Value, parent: Option<&str>, out: &mut Vec<AgentEvent>) {
         let (Some(id), Some(name)) = (str_of(block, "id"), str_of(block, "name")) else {
             out.push(unmapped("assistant/tool_use", block));
             return;
@@ -661,7 +945,14 @@ impl ClaudeNormalizer {
             title: tool_title(&name, &input),
             input,
         });
-        self.calls.push(OpenCall { id: id.clone() });
+        self.calls.push(OpenCall {
+            id: id.clone(),
+            owner: Owner {
+                parent: parent.map(str::to_owned),
+                agent: None,
+                outside: self.outside_turn(parent),
+            },
+        });
         if let Some(entries) = plan {
             out.push(AgentEvent::PlanUpdated { entries });
         }
@@ -680,7 +971,10 @@ impl ClaudeNormalizer {
             title: None,
             input: json!({}),
         });
-        self.calls.push(OpenCall { id: id.to_owned() });
+        self.calls.push(OpenCall {
+            id: id.to_owned(),
+            owner: Owner::default(),
+        });
         self.finish(
             id,
             ToolStatus::Failed,
@@ -744,21 +1038,26 @@ impl ClaudeNormalizer {
             out.push(unmapped("user/tool_result", item));
             return;
         };
-        if self.done_calls.contains(&id) || self.virtual_calls.contains_key(&id) {
-            return;
-        }
         let is_error = item
             .get("is_error")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let text = result_text(item.get("content"));
-        if !self.calls.iter().any(|c| c.id == id) {
-            out.push(unmapped("user/tool_result", item));
+        if !is_error {
+            self.agent_call_returned(&id);
+        }
+        if self.done_calls.contains(&id) || self.virtual_calls.contains_key(&id) {
             return;
         }
+        let text = result_text(item.get("content"));
+        let Some(call) = self.calls.iter().find(|c| c.id == id) else {
+            out.push(unmapped("user/tool_result", item));
+            return;
+        };
+        // An interrupt is for the turn, not for the background.
+        let interrupted = self.interrupt_requested && !self.goes_on(&call.owner);
         if !is_error {
             self.finish(&id, ToolStatus::Succeeded, Some(text), None, out);
-        } else if self.interrupt_requested || self.shutdown_requested {
+        } else if interrupted || self.shutdown_requested {
             // Interrupted or shut down while the call was undecided or running.
             self.finish(&id, ToolStatus::Cancelled, None, Some(text), out);
         } else {
@@ -773,6 +1072,11 @@ impl ClaudeNormalizer {
             .unwrap_or("")
             .to_owned();
         match v.get("error").and_then(Value::as_str) {
+            // What stopped a background subagent didn't stop the turn, and it
+            // doesn't pause the thread.
+            Some(_) if self.established && self.outside_turn(parent_of(v)) => {
+                out.push(err(text, false));
+            }
             Some("rate_limit") => {
                 // A limit is the provider talking, not a startup failure: the
                 // session exists.
@@ -831,8 +1135,17 @@ impl ClaudeNormalizer {
         }
         self.ensure_turn(out);
         self.close_messages(out);
-        self.cancel_open_calls(out);
-        self.cancel_pending(out);
+        // The background goes on: its calls and requests stay open.
+        let (open, over) = std::mem::take(&mut self.calls)
+            .into_iter()
+            .partition(|c| self.goes_on(&c.owner));
+        self.calls = open;
+        self.cancel_calls(over, out);
+        self.cancel_requests(out, |agent, turn| !outlives_turn(agent, turn));
+        self.asked.retain(|_, tickets| {
+            tickets.retain(|(_, turn)| *turn == NO_TURN);
+            !tickets.is_empty()
+        });
 
         let terminal = str_of(v, "terminal_reason").unwrap_or_default();
         let subtype = str_of(v, "subtype").unwrap_or_default();
@@ -923,7 +1236,15 @@ impl ClaudeNormalizer {
         if resets.is_some() {
             self.last_reset_ms = resets;
         }
-        let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+        // With no turn open, a refusal is a running background subagent's: the
+        // record doesn't say whose it is.
+        let background = !self.turn_open
+            && self
+                .agents
+                .iter()
+                .any(|a| a.running && self.is_background(a));
+        let rejected =
+            info.get("status").and_then(Value::as_str) == Some("rejected") && !background;
         if rejected {
             // A refusal is the provider answering: the session exists.
             self.establish(out);
@@ -962,6 +1283,12 @@ impl ClaudeNormalizer {
         let name = str_of(r, "tool_name").unwrap_or_default();
         let input = r.get("input").cloned().unwrap_or(Value::Null);
         let tool_use_id = str_of(r, "tool_use_id");
+        let agent = str_of(r, "agent_id");
+        // The adapter denies it: there is nothing to ask.
+        if self.refuses(agent.as_deref(), tool_use_id.as_deref()) {
+            return;
+        }
+        let turn = self.request_turn(agent.as_deref());
         let question = name == ASK_USER_QUESTION;
         // Arguments past the limit: the adapter denied it without asking the
         // gate. The call is shown failed (once), never offered for approval.
@@ -973,7 +1300,9 @@ impl ClaudeNormalizer {
                 // Inside an established session and an open turn, like any
                 // other call (round 3, minor 6): never held, so never split.
                 self.establish(out);
-                self.ensure_turn(out);
+                if agent.is_none() {
+                    self.ensure_turn(out);
+                }
                 self.oversize_call(&id, &name, out);
             }
             return;
@@ -992,23 +1321,27 @@ impl ClaudeNormalizer {
                 title,
                 reason,
                 emitted: false,
+                agent,
+                turn,
             },
         );
         // A question waits for its ticket (`QuestionTicket`); a tool for the
         // gate's `Ask`.
-        if !question && let Some(ticket) = self.take_asked(&key) {
+        if !question && let Some(ticket) = self.take_asked(&key, turn) {
             self.emit_approval(&rid, ticket, out);
         }
     }
 
-    /// The oldest ticket the gate opened for this call and input.
-    fn take_asked(&mut self, key: &str) -> Option<ApprovalTicket> {
+    /// The oldest ticket the gate opened for this call and input, bound to the
+    /// same turn.
+    fn take_asked(&mut self, key: &str, turn: u32) -> Option<ApprovalTicket> {
         let queue = self.asked.get_mut(key)?;
-        let ticket = queue.pop_front();
+        let at = queue.iter().position(|(_, bound)| *bound == turn)?;
+        let (ticket, _) = queue.remove(at)?;
         if queue.is_empty() {
             self.asked.remove(key);
         }
-        ticket
+        Some(ticket)
     }
 
     fn emit_approval(&mut self, rid: &str, ticket: ApprovalTicket, out: &mut Vec<AgentEvent>) {
@@ -1019,8 +1352,11 @@ impl ClaudeNormalizer {
             return;
         }
         c.emitted = true;
+        let (agent, turn) = (c.agent.clone(), c.turn);
         self.establish(out);
-        self.ensure_turn(out);
+        if agent.is_none() {
+            self.ensure_turn(out);
+        }
         let Some(c) = self.can_use.get(rid) else {
             return;
         };
@@ -1037,7 +1373,14 @@ impl ClaudeNormalizer {
                 title: title.clone(),
                 input: input.clone(),
             });
-            self.calls.push(OpenCall { id });
+            self.calls.push(OpenCall {
+                id,
+                owner: Owner {
+                    parent: None,
+                    outside: outlives_turn(agent.as_deref(), turn),
+                    agent: agent.clone(),
+                },
+            });
         }
         let Some(c) = self.can_use.get(rid) else {
             return;
@@ -1054,13 +1397,15 @@ impl ClaudeNormalizer {
             unread: ticket.unread,
         });
         let call_id = c.tool_use_id.clone();
-        self.pending.push((
-            ticket.request_id,
-            Pending::Approval {
+        self.pending.push(OpenRequest {
+            ticket_id: ticket.request_id,
+            pending: Pending::Approval {
                 call_id,
                 native: rid.to_owned(),
             },
-        ));
+            agent,
+            turn,
+        });
     }
 
     fn question_ticket(
@@ -1082,18 +1427,23 @@ impl ClaudeNormalizer {
         };
         c.emitted = true;
         let questions = questions_of(&c.input);
+        let (agent, turn) = (c.agent.clone(), c.turn);
         self.establish(out);
-        self.ensure_turn(out);
+        if agent.is_none() {
+            self.ensure_turn(out);
+        }
         out.push(AgentEvent::QuestionAsked {
             request_id: ticket.request_id.clone(),
             questions,
         });
-        self.pending.push((
-            ticket.request_id.clone(),
-            Pending::Question {
+        self.pending.push(OpenRequest {
+            ticket_id: ticket.request_id.clone(),
+            pending: Pending::Question {
                 native: native.to_owned(),
             },
-        ));
+            agent,
+            turn,
+        });
     }
 
     fn control_cancel(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
@@ -1102,10 +1452,9 @@ impl ClaudeNormalizer {
             return;
         };
         self.can_use.remove(&rid);
-        if let Some(pos) = self.pending.iter().position(|p| p.1.native() == rid) {
-            let (ticket_id, _) = self.pending.remove(pos);
+        if let Some(pos) = self.pending.iter().position(|p| p.pending.native() == rid) {
             out.push(AgentEvent::RequestResolved {
-                request_id: ticket_id,
+                request_id: self.pending.remove(pos).ticket_id,
                 outcome: RequestOutcome::Cancelled,
             });
         }
@@ -1140,7 +1489,8 @@ impl ClaudeNormalizer {
                 match waiting.next() {
                     Some(rid) => self.emit_approval(&rid, ticket.clone(), out),
                     None => {
-                        self.asked.entry(key).or_default().push_back(ticket.clone());
+                        let entry = (ticket.clone(), check.turn);
+                        self.asked.entry(key).or_default().push_back(entry);
                     }
                 }
             }
@@ -1238,11 +1588,10 @@ impl ClaudeNormalizer {
 
     /// Removes and returns a pending request of the wanted kind.
     fn take_pending(&mut self, rid: &str, approval: bool) -> Option<Pending> {
-        let pos = self
-            .pending
-            .iter()
-            .position(|p| p.0 == rid && matches!(p.1, Pending::Approval { .. }) == approval)?;
-        Some(self.pending.remove(pos).1)
+        let pos = self.pending.iter().position(|p| {
+            p.ticket_id == rid && matches!(p.pending, Pending::Approval { .. }) == approval
+        })?;
+        Some(self.pending.remove(pos).pending)
     }
 
     fn close_messages(&mut self, out: &mut Vec<AgentEvent>) {
@@ -1266,8 +1615,8 @@ impl ClaudeNormalizer {
         }
     }
 
-    fn cancel_open_calls(&mut self, out: &mut Vec<AgentEvent>) {
-        for c in std::mem::take(&mut self.calls) {
+    fn cancel_calls(&mut self, calls: Vec<OpenCall>, out: &mut Vec<AgentEvent>) {
+        for c in calls {
             self.done_calls.insert(c.id.clone());
             out.push(AgentEvent::ToolCallFinished {
                 call_id: c.id,
@@ -1350,7 +1699,8 @@ impl ClaudeNormalizer {
             });
         }
         self.close_messages(out);
-        self.cancel_open_calls(out);
+        let calls = std::mem::take(&mut self.calls);
+        self.cancel_calls(calls, out);
         self.cancel_pending(out);
         if self.turn_open {
             out.push(AgentEvent::TurnCompleted {
@@ -1368,17 +1718,31 @@ impl ClaudeNormalizer {
     }
 
     fn cancel_pending(&mut self, out: &mut Vec<AgentEvent>) {
-        for (rid, _) in std::mem::take(&mut self.pending) {
+        self.cancel_requests(out, |_, _| true);
+        self.asked.clear();
+    }
+
+    /// Ends the requests that `over` picks, by their subagent and turn.
+    fn cancel_requests(
+        &mut self,
+        out: &mut Vec<AgentEvent>,
+        over: impl Fn(Option<&str>, u32) -> bool,
+    ) {
+        let (ended, open) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition::<Vec<_>, _>(|p| over(p.agent.as_deref(), p.turn));
+        self.pending = open;
+        for request in ended {
             // Nothing was shown before the session started.
             if self.established {
                 out.push(AgentEvent::RequestResolved {
-                    request_id: rid,
+                    request_id: request.ticket_id,
                     outcome: RequestOutcome::Cancelled,
                 });
             }
         }
-        self.can_use.clear();
-        self.asked.clear();
+        self.can_use
+            .retain(|_, c| !over(c.agent.as_deref(), c.turn));
     }
 
     fn finish_session(&mut self, code: Option<i32>, out: &mut Vec<AgentEvent>) {
@@ -1643,6 +2007,11 @@ fn user_text_of(v: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// The `Agent` call of the subagent a record is from, if it is from one.
+fn parent_of(v: &Value) -> Option<&str> {
+    v.get("parent_tool_use_id").and_then(Value::as_str)
 }
 
 fn str_of(v: &Value, key: &str) -> Option<String> {

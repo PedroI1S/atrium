@@ -1006,7 +1006,8 @@ async fn a_denied_approval_is_never_redeemed() {
 }
 
 /// An Allow that arrives after the turn ended is never executed: no redeem,
-/// nothing written to the provider, and the client gets a non-fatal error.
+/// the provider keeps the `deny` it got with the end of the turn, and the
+/// client gets a non-fatal error.
 #[tokio::test]
 async fn a_stale_allow_after_the_turn_ended_is_never_executed() {
     let dir = scratch("stale");
@@ -1051,10 +1052,10 @@ async fn a_stale_allow_after_the_turn_ended_is_never_executed() {
     // The fake has read all that was sent to it before it ends.
     shutdown(session).await;
     assert!(g.redeems().is_empty(), "no redeem for a stale approval");
-    assert!(
-        !dir.join("canuse_response.json").exists(),
-        "nothing was answered to the provider"
-    );
+    // The provider was told when the turn ended, and nothing after that (the
+    // fake keeps the last answer).
+    let v = wait_json(&dir.join("canuse_response.json")).await;
+    assert_eq!(behavior(&v).0, "deny");
 }
 
 #[tokio::test]
@@ -1336,7 +1337,8 @@ async fn given_up_while_the_gate_decides(
 }
 
 /// Finding 1: the CLI withdrew the request, and only then did the gate
-/// answer `Allow`. Nothing is sent for a request nobody is waiting on.
+/// answer `Allow`. The request was denied when it was withdrawn, and the
+/// `Allow` is not sent.
 #[tokio::test]
 async fn f1_a_gate_answer_after_control_cancel_request_is_not_sent() {
     // The withdrawal (and the text after it) is processed before we answer.
@@ -1346,12 +1348,11 @@ async fn f1_a_gate_answer_after_control_cancel_request_is_not_sent() {
     .await;
     gate.release(0, GateDecision::Allow);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    // The fake has read all that was sent to it before it ends.
+    // The fake has read all that was sent to it before it ends, and keeps the
+    // last answer.
     shutdown(session).await;
-    assert!(
-        !dir.join("canuse_response.json").exists(),
-        "an answer was written for a withdrawn request"
-    );
+    let v = wait_json(&dir.join("canuse_response.json")).await;
+    assert_eq!(behavior(&v).0, "deny");
 }
 
 /// Finding 1: the turn ended while the gate was still deciding.
@@ -1362,10 +1363,8 @@ async fn f1_a_gate_answer_after_the_turn_ended_is_not_sent() {
     gate.release(0, GateDecision::Allow);
     tokio::time::sleep(Duration::from_millis(500)).await;
     shutdown(session).await;
-    assert!(
-        !dir.join("canuse_response.json").exists(),
-        "an answer was written after the turn ended"
-    );
+    let v = wait_json(&dir.join("canuse_response.json")).await;
+    assert_eq!(behavior(&v).0, "deny");
 }
 
 /// Finding 1, hook path: the hook call is as dead as the turn.
@@ -1380,9 +1379,10 @@ async fn f1_a_hook_answer_after_the_turn_ended_is_not_sent() {
         gate.release(0, decision);
         tokio::time::sleep(Duration::from_millis(500)).await;
         shutdown(session).await;
-        assert!(
-            !dir.join("hook_response.json").exists(),
-            "{name}: an answer was written after the turn ended"
+        let v = wait_json(&dir.join("hook_response.json")).await;
+        assert_eq!(
+            v["response"]["response"]["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{name}"
         );
     }
 }
