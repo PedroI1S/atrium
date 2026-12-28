@@ -1,6 +1,8 @@
 //! Claude Code's tools as Atrium sees them: kind, title and the subject a
 //! policy decision is made on.
 
+use std::path::{Path, PathBuf};
+
 use atrium_protocol::agent::ToolKind;
 use atrium_protocol::policy::ToolSubject;
 use serde_json::Value;
@@ -30,7 +32,7 @@ pub fn tool_kind(name: &str) -> ToolKind {
 pub fn tool_title(name: &str, input: &Value) -> Option<String> {
     let s = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
     match name {
-        "Bash" | "PowerShell" => s("command"),
+        "Bash" | "PowerShell" | "Monitor" => s("command"),
         "Read" | "Edit" | "MultiEdit" | "Write" => s("file_path"),
         "NotebookEdit" => s("notebook_path"),
         "Glob" | "Grep" => s("pattern"),
@@ -63,7 +65,8 @@ pub fn tool_subject(name: &str, input: &Value) -> ToolSubject {
         None => ToolSubject::Unknown,
     };
     match name {
-        "Bash" | "PowerShell" => match s("command") {
+        // `Monitor` runs a command line and reports each line it prints.
+        "Bash" | "PowerShell" | "Monitor" => match s("command") {
             Some(line) => ToolSubject::Command { line, cwd: None },
             None => ToolSubject::Unknown,
         },
@@ -110,6 +113,40 @@ pub fn tool_check(call_id: Option<&str>, name: &str, input: &Value, turn: u32) -
         subject,
         turn,
     }
+}
+
+/// The `cwd` of a command whose folder isn't known. The contract has no word
+/// for it (`None` is the session's folder), and the gate can't resolve an empty
+/// path: it asks every time, never allows by the shape of the command, and its
+/// denials still apply.
+pub(super) const UNKNOWN_CWD: &str = "";
+
+/// The `cwd` a command is checked with, from what the hook says: `None` if it
+/// is the session's folder (`session` holds its spellings), the folder if it is
+/// another one, [`UNKNOWN_CWD`] if the hook gave none or no absolute path.
+pub(super) fn command_cwd(session: &[PathBuf], hook: Option<&str>) -> Option<String> {
+    match hook {
+        Some(dir) if Path::new(dir).is_absolute() => {
+            (!session.iter().any(|s| s == Path::new(dir))).then(|| dir.to_owned())
+        }
+        _ => Some(UNKNOWN_CWD.to_owned()),
+    }
+}
+
+/// As [`tool_check`], for a call whose folder is known (or known to be
+/// unknown): `cwd` is what [`command_cwd`] gave. Only commands carry it.
+pub(super) fn tool_check_in(
+    call_id: Option<&str>,
+    name: &str,
+    input: &Value,
+    turn: u32,
+    cwd: Option<String>,
+) -> ToolCheck {
+    let mut check = tool_check(call_id, name, input, turn);
+    if let ToolSubject::Command { cwd: at, .. } = &mut check.subject {
+        *at = cwd;
+    }
+    check
 }
 
 /// What ties a gate decision to a `can_use_tool` request: the `tool_use_id`
@@ -504,5 +541,66 @@ mod tests {
         let mut out = String::new();
         canonical_json(&v, &mut out);
         assert_eq!(out, CANONICAL);
+    }
+
+    #[test]
+    fn monitor_is_a_command_only_with_a_command_line() {
+        let input = json!({"command":"tail -f x.log","description":"watch"});
+        let check = tool_check(Some("t1"), "Monitor", &input, 1);
+        assert_eq!(
+            check.subject,
+            ToolSubject::Command {
+                line: "tail -f x.log".into(),
+                cwd: None
+            }
+        );
+        assert_eq!(check.kind, ToolKind::Execute);
+        assert_eq!(check.title.as_deref(), Some("tail -f x.log"));
+        for input in [
+            json!({}),
+            json!({"command":""}),
+            json!({"command":["ls"]}),
+            json!({"description":"watch"}),
+        ] {
+            assert_eq!(
+                tool_subject("Monitor", &input),
+                ToolSubject::Unknown,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_is_the_sessions_another_one_or_unknown() {
+        let session = [PathBuf::from("/tmp/ws"), PathBuf::from("/private/tmp/ws")];
+        let cwd = |hook| command_cwd(&session, hook);
+        assert_eq!(cwd(Some("/tmp/ws")), None);
+        assert_eq!(cwd(Some("/private/tmp/ws/")), None);
+        assert_eq!(cwd(Some("/tmp/ws/sub")).as_deref(), Some("/tmp/ws/sub"));
+        // Not the session's folder until something proves it is.
+        assert_eq!(cwd(Some("/tmp/ws/../ws")).as_deref(), Some("/tmp/ws/../ws"));
+        for unknown in [None, Some(""), Some("."), Some("sub"), Some("~/x")] {
+            assert_eq!(cwd(unknown).as_deref(), Some(UNKNOWN_CWD), "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn every_command_carries_the_folder_and_nothing_else_does() {
+        let at = |name: &str, input: Value| {
+            tool_check_in(None, name, &input, 1, Some("/elsewhere".into())).subject
+        };
+        for name in ["Bash", "PowerShell", "Monitor"] {
+            assert_eq!(
+                at(name, json!({"command":"ls"})),
+                ToolSubject::Command {
+                    line: "ls".into(),
+                    cwd: Some("/elsewhere".into())
+                },
+                "{name}"
+            );
+        }
+        for (name, input) in [("Read", json!({"file_path":"a"})), ("Bash", json!({}))] {
+            assert_eq!(at(name, input.clone()), tool_subject(name, &input));
+        }
     }
 }
