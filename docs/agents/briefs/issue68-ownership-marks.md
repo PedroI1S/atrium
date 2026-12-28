@@ -35,3 +35,10 @@ Those of `docs/agents/briefs/issue70-symbolic-refs.md`, with `atrium-host`, `atr
 
 ## Done
 Clippy and the tests of the three crates pass; a short handoff; final message at most 10 lines.
+
+## Taken over on 2026-12-27 (D-P020)
+Pedro's side continues this task. Changes to the brief above:
+- **Model:** Claude Opus 5.6. **Reviewer:** Gemini 4 Neon while `agy` has quota, else a fresh Claude Sonnet (D-P016). **Branch:** `agent/opus/issue68-ownership-marks`, with `dev` at `bc0fc0c6` merged.
+- **`dev` has moved on in these files** since the brief was written: #67 (git leftovers), #69 (the check runner asks at the right moments), #99/#103 (a pause takes the permission back; a cancel ends the wait for `confirm` and for a fingerprint), #113/#123 (time limits), #131 (a reaped child is recognised by pid and start time). Read `may_start`, `confirm` and the pause in `crates/atrium-checks` as they are now, and the contract's §3.5 as it is on `dev`. What these changes promise stays.
+- **The daemon side is being written at the same time** on PR #64, which waits for this. Don't touch `crates/atrium-daemon` beyond the smallest `start` that lets it compile. Put into the handoff what the daemon must do with each new item: that section is the brief of its last round.
+- **Builds:** `CARGO_TARGET_DIR=/Users/pedro/.t-68 CARGO_BUILD_JOBS=3`. `cargo fmt`, `cargo check` and clippy on the three crates and on `atrium-daemon`, and your own new or changed test files. The full suites run in a verification task after you.
