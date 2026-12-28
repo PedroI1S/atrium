@@ -337,6 +337,16 @@ impl Builder {
     fn is_empty(&self) -> bool {
         self.assignments.is_empty() && self.argv.is_empty() && self.redirects.is_empty()
     }
+    /// For [`Runs`]: the `$` at `i`, outside `'…'`, which the lexer takes for
+    /// a plain one. It starts a `$[…]`, or in zsh a `$X[ 1 ]`. And bash joins
+    /// it to what is behind a `\` and a newline (`"$\⏎(…)"`), zsh doesn't:
+    /// then both are noted, since it isn't clear.
+    fn note_dollar(&mut self, chars: &[char], i: usize) {
+        let starts = chars.get(i + 1) == Some(&'[')
+            || parameter(chars, i).is_some_and(|end| zsh_goes_on(chars, end));
+        self.ran |= starts || chars[i + 1..].starts_with(&['\\', '\n']);
+        self.plain |= !starts && starts_no_run(chars, i);
+    }
 }
 
 enum Pending {
@@ -519,14 +529,16 @@ fn scan_backtick(chars: &[char], start: usize, m: &mut ComputeBudget) -> (String
 /// none, whoever reads it.
 fn starts_no_run(chars: &[char], i: usize) -> bool {
     match (chars[i], chars.get(i + 1)) {
+        // (`'kill $$'`: whatever follows, [`shell_run`] isn't sure of it)
+        ('$', Some('\'' | '"')) if i > 0 && chars[i - 1] == '$' => false,
         ('`', _) | ('$', None) => true,
         ('$', Some('{')) => {
             let behind = chars[i + 2..].iter();
             let mut behind = behind.skip_while(|c| c.is_ascii_alphanumeric() || **c == '_');
             behind.next() != Some(&'}')
         }
-        ('$', Some(c)) => "(['\"\\".contains(*c),
-        _ => false,
+        ('$', Some('(' | '[' | '\'' | '"' | '\\')) => true,
+        _ => parameter(chars, i).is_some_and(|end| zsh_goes_on(chars, end)),
     }
 }
 
@@ -1323,10 +1335,7 @@ fn lex_depth_uncached(
                             '$' => {
                                 expansion = true;
                                 word.push('$');
-                                match chars.get(i + 1) {
-                                    Some('[') => cur.ran = true,
-                                    _ => cur.plain |= starts_no_run(&chars, i),
-                                }
+                                cur.note_dollar(&chars, i);
                                 i += 1;
                             }
                             ch => {
@@ -1385,10 +1394,7 @@ fn lex_depth_uncached(
                         }
                     } else {
                         word.push('$');
-                        match chars.get(i + 1) {
-                            Some('[') => cur.ran = true,
-                            _ => cur.plain |= starts_no_run(&chars, i),
-                        }
+                        cur.note_dollar(&chars, i);
                         i += 1;
                     }
                 }
@@ -3722,19 +3728,36 @@ pub(super) enum Runs {
 /// What the shell runs at `chars[i]`, in a text of `env -S`: the index behind
 /// it, and whether that is sure. In `env`'s `'…'` (`quoted`) a `${…}` that is
 /// more than a name is the shell's too; outside, the caller reads it.
+/// `no_end`: with [`Runs::None`] a `$(` had no end, and none is looked for
+/// again (the others take an open run as the rest of the text).
 fn shell_run(
     chars: &[char],
     i: usize,
     quoted: bool,
     runs: Runs,
+    no_end: &mut bool,
     m: &mut ComputeBudget,
 ) -> Option<(usize, bool)> {
+    if runs == Runs::None && quoted {
+        return None;
+    }
+    // (`$$` is one thing: its second `$` starts nothing)
+    if let Some(end) = parameter(chars, i) {
+        // (the first `$` may be a plain sign: then `\$$X[ 1 ]` is `$X[ 1 ]`)
+        let second = parameter(chars, end - 1);
+        let on = |end: usize| runs != Runs::None && zsh_goes_on(chars, end);
+        let unclear = starts_behind_a_number(chars, end) || on(end) || second.is_some_and(on);
+        if unclear || chars[i + 1] == '$' {
+            return Some((end, !unclear));
+        }
+    }
     if runs == Runs::None {
         // (what `env` refuses is read as if the shell ran it)
-        if quoted || chars[i] != '$' || chars.get(i + 1) != Some(&'(') {
+        if *no_end || !chars[i..].starts_with(&['$', '(']) {
             return None;
         }
         let (_, end, closed) = scan_paren(chars, i + 2, m);
+        *no_end = !closed;
         return closed.then_some((end, true));
     }
     let (end, closed) = match (chars[i], chars.get(i + 1)) {
@@ -3777,16 +3800,93 @@ fn shell_run(
     Some((end, closed && sure))
 }
 
+/// The index behind a parameter without braces at `chars[i]`: `$X`, `$1`,
+/// `$?`, `$$`, and zsh's `$#X`, `$=X` and `$#$`.
+fn parameter(chars: &[char], i: usize) -> Option<usize> {
+    let count = |from: usize, f: fn(char) -> bool| {
+        let behind = chars[from..].iter();
+        behind.take_while(|c| f(**c)).count()
+    };
+    if chars[i] != '$' {
+        return None;
+    }
+    let at = i + 1 + count(i + 1, |c| "#+=~^".contains(c));
+    let end = match count(at, |c| c.is_ascii_alphanumeric() || c == '_') {
+        0 => at + usize::from(chars.get(at).is_some_and(|c| "$?!-@*".contains(*c))),
+        name => at + name,
+    };
+    (end > i + 1).then_some(end)
+}
+
+/// Whether the parameter that ends at `end` ends in a `$` that would start
+/// something with what is behind it: a `(`, or a `{` with more than a name,
+/// also behind one more `$`. The lexer takes it for a start, the first `$`
+/// may be a plain sign (`\$$(…)`), and `$#$(…)` is `$#` and a run in bash.
+/// Only `$$` and zsh's `$#$` end so; behind `$#`, `$?` or `$1` a `(` is plain
+/// for the shell and for the scanners.
+fn starts_behind_a_number(chars: &[char], end: usize) -> bool {
+    let i = end + usize::from(chars.get(end) == Some(&'$'));
+    chars[end - 1] == '$'
+        && match chars.get(i) {
+            Some('(') => true,
+            Some('{') => starts_no_run(chars, i - 1),
+            _ => false,
+        }
+}
+
+/// Whether zsh takes a blank or a quote behind the parameter that ends at `i`
+/// as a part of it: in a subscript (`$X[ 1 ]`), or in a modifier
+/// (`$X:s/a/b c/`, `$X:h:W: b :`). For the other shells it is plain text.
+fn zsh_goes_on(chars: &[char], mut i: usize) -> bool {
+    loop {
+        // the sign that ends this part, and how often it comes before that
+        let (end, mut left) = match chars.get(i) {
+            Some('[') => (']', 1),
+            Some(':') => {
+                i += 1;
+                while matches!(chars.get(i), Some('g' | 'w')) {
+                    i += 1;
+                }
+                match (chars.get(i), chars.get(i + 1)) {
+                    (Some('s' | 'W' | 'F'), Some(sign)) => (*sign, 3),
+                    (Some(c), _) if c.is_ascii_alphanumeric() || *c == '&' => {
+                        i += 1;
+                        while chars.get(i).is_some_and(char::is_ascii_digit) {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        while left > 0 {
+            i += 1;
+            let Some(&c) = chars.get(i) else { return false };
+            // (what may hold an `end` of its own counts too)
+            if splits_or_quotes(c) || "`({[".contains(c) || (c == '$' && end != ']') {
+                return true;
+            }
+            left -= u8::from(c == end);
+        }
+        i += 1;
+    }
+}
+
 /// Whether [`scan_paren`] may end `run` elsewhere than the shell does. It
-/// knows no comment, no here-doc, no pattern of a `case` (`a)`), and no `\'`
-/// in a `$'…'`.
+/// knows no comment, no here-doc, no pattern of a `case` (`a)`), no `\'` in
+/// a `$'…'`, and no `$$` before a `(` or `{`.
 fn misleads(run: &[char]) -> bool {
     let next = |i: usize| run.get(i + 1).copied();
     let starts = |i: usize| i > 0 && " \t\n;&|()`".contains(run[i - 1]);
     (0..run.len()).any(|i| match run[i] {
         '#' => starts(i),
         '<' => next(i) == Some('<'),
-        '$' => next(i) == Some('\''),
+        '$' => {
+            let number = parameter(run, i).is_some_and(|end| starts_behind_a_number(run, end));
+            number || next(i) == Some('\'')
+        }
         // (a word may go on in the next line)
         '\\' => next(i) == Some('\n'),
         'c' => starts(i) && run[i..].starts_with(&['c', 'a', 's', 'e']),
@@ -3835,11 +3935,13 @@ fn split_text_at(
     let mut unclear = false;
     let mut word: Option<String> = None;
     let mut quote: Option<char> = None;
-    // a `${` has no end: none is looked for again
+    // a `${`, or a `$(`, has no end: none is looked for again
     let mut no_close = false;
+    let mut no_end = false;
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
-        if let Some((end, sure)) = shell_run(&chars, i, quote == Some('\''), runs, m) {
+        let quoted = quote == Some('\'');
+        if let Some((end, sure)) = shell_run(&chars, i, quoted, runs, &mut no_end, m) {
             unclear |= !sure;
             word.get_or_insert_default().extend(&chars[i..end]);
             i = end;
@@ -3862,12 +3964,14 @@ fn split_text_at(
             _ if quote == Some(c) => quote = None,
             '\\' => {
                 let Some(&e) = chars.get(i) else { break };
-                let run = shell_run(&chars, i, true, runs, m);
+                let run = shell_run(&chars, i, true, runs, &mut no_end, m);
                 if VARS.contains(&e) || run.is_some() {
                     // the value goes on with what the `\` starts: the arm
                     // for the variable below marks it as split again, and
-                    // the shell's output may start with anything
-                    unclear |= run.is_some_and(|(_, sure)| runs == Runs::All || !sure);
+                    // the shell's output may start with anything (`env`
+                    // refuses the digit of a `$$`)
+                    let any = runs == Runs::All && chars.get(i + 1) != Some(&'$');
+                    unclear |= run.is_some_and(|(_, sure)| any || !sure);
                     if quote == Some('\'') {
                         word.get_or_insert_default().push('\\');
                     }
@@ -3909,10 +4013,11 @@ fn split_text_at(
                     w.push('$');
                     continue;
                 }
+                let run = &chars[i - 1..=end];
                 i = end + 1;
                 // (outside `"…"` a `'` in it is a quote)
                 unclear |= match runs {
-                    Runs::All => name.contains('\''),
+                    Runs::All => name.contains('\'') || (name.contains('$') && misleads(run)),
                     Runs::None => false,
                     Runs::Unclear => is_a_text(&name),
                 };

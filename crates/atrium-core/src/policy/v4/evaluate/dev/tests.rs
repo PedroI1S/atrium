@@ -2430,6 +2430,48 @@ fn i109_what_the_shell_runs_is_no_text_of_env() {
         ("a ${b c", &["a", "${b", "c"], true),
         // the output may start with anything
         (r"\$(a b) c", &["$(a b)", "c"], true),
+        // round 14: `$$` is one thing, and `env` refuses a `\` and its digit
+        (
+            "a$$ '$$' $$x $$$(b c)",
+            &["a$$", "$$", "$$x", "$$$(b c)"],
+            true,
+        ),
+        (
+            "$$`a b` $$${X-b}/c",
+            &["$$`a b`", "$$\u{fdd0}X-b\u{fdd2}/c"],
+            true,
+        ),
+        (r"a \$$ b", &["a", "$$", "b"], false),
+        ("$$(a b)", &["$$(a", "b)"], true),
+        ("$${a b}", &["$${a", "b}"], true),
+        ("$$[a b]", &["$$[a", "b]"], true),
+        ("$${a} $$$b", &["$${a}", "$$$b"], false),
+        ("$#$(a b) $#(a b)", &["$#$(a", "b)", "$#(a", "b)"], true),
+        ("$#(a b) $?{a b}", &["$#(a", "b)", "$?{a", "b}"], false),
+        ("$(a$${) b}) c", &["$(a$${) b})", "c"], true),
+        ("${X-$$(} b)} c", &["\u{fdd0}X-$$(} b)\u{fdd2}", "c"], true),
+        ("${X-a #b} c", &["\u{fdd0}X-a #b\u{fdd2}", "c"], false),
+        // zsh's subscripts and modifiers
+        (
+            "$X[1] $X[$i]:h $?:8 $X:h/s a",
+            &["$X[1]", "$X[$i]:h", "$?:8", "$X:h/s", "a"],
+            false,
+        ),
+        ("$X[ 1]", &["$X[", "1]"], true),
+        ("$X[1][ 1]", &["$X[1][", "1]"], true),
+        ("$X[${i}]", &["$X[\u{fdd0}i\u{fdd2}]"], true),
+        ("$X:s/a/b/ c", &["$X:s/a/b/", "c"], false),
+        ("$X:s/a/b c/", &["$X:s/a/b", "c/"], true),
+        ("$X:h2:gs/a/b c/", &["$X:h2:gs/a/b", "c/"], true),
+        ("$X[1]:s/a/b/[ 1]", &["$X[1]:s/a/b/[", "1]"], true),
+        ("$X:W/a / b", &["$X:W/a", "/", "b"], true),
+        ("$$:s/a/b c/", &["$$:s/a/b", "c/"], true),
+        ("$#X[ 1]", &["$#X[", "1]"], true),
+        ("$X:s/a", &["$X:s/a"], false),
+        // (a plain `$` in front: the pairs start one further on)
+        (r"\$$X[ 1]", &["$$X[", "1]"], true),
+        (r"\$$$:s/a/b c/", &["$$$:s/a/b", "c/"], true),
+        (r"\$$X[1] b", &["$$X[1]", "b"], false),
     ] {
         let text = text.replace('⏎', "\n");
         let got = shell::split_env_text(&text, true, Runs::All, &mut budget());
@@ -2663,6 +2705,25 @@ fn i109_shapes() -> Vec<(&'static str, I109Line)> {
             format!("env -S '{}\"x\"'", "a.b=1 ".repeat(n))
         }),
         ("escapes", |n| format!("env -S 'x {}'", "\\\\".repeat(n))),
+        ("no parenthesis", |n| {
+            format!("env -S 'x {}'", "$( ".repeat(n))
+        }),
+        ("no parenthesis, unclear", |n| {
+            format!("env -S 'x {}' `a`", "$( ".repeat(n))
+        }),
+        ("no backtick, unclear", |n| {
+            format!("env -S 'x {}' $(a)", "\\` ".repeat(n))
+        }),
+        ("no brace, quoted", |n| {
+            format!("env -S 'x \"'\\''{}' $(a)", "${a ".repeat(n))
+        }),
+        ("numbers", |n| format!("env -S \"x {}\"", "$$".repeat(n))),
+        ("subscripts", |n| {
+            format!("env -S \"x {}\"", "$X[".repeat(n))
+        }),
+        ("modifiers", |n| {
+            format!("env -S \"x {}\"", "$X:s,".repeat(n))
+        }),
     ]
 }
 

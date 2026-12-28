@@ -1671,6 +1671,62 @@ fn a_substitution_in_a_text_ends_where_the_shell_ends_it() {
     check_all(lines.iter().map(|(l, want)| (l.as_str(), *want)));
 }
 
+/// Review round 14, finding 1: `$$` is one thing for the shell, so a `(` or
+/// `{` behind it is plain text that `env` splits. zsh takes more for one: a
+/// subscript, a modifier and `$#$`.
+#[test]
+fn a_parameter_in_a_text_ends_where_the_shell_ends_it() {
+    let denied = [
+        "env -S \"-u $$( -S 'sudo id' )\"",
+        "env -S \"-u $$( -S sudo\\\\_id )\"",
+        "env -S \"-u $$( -S 's\\\\udo id' )\"",
+        "env -S \"-u $${ -S sudo\\\\_id }\"",
+        "env -S \"-u $$$$( -S sudo\\\\_id )\"",
+        "env -S \"-u $$$(printf N ')' x) sudo id\"",
+        "env -S \"-u $$[ -S sudo\\\\_id ]\"",
+        "env -S \"-u $$\"\"( -S sudo\\\\_id )\"",
+        "env -S \"-u $?( -S sudo\\\\_id )\"",
+        "env -S \"-u $#$( -S sudo\\\\_id )\"",
+        "bash -c 'env -S \"-u $$( -S sudo\\\\_id )\"'",
+        // a `\` and a newline join the `$` to what is behind them
+        "env -S \"-u '$\\\n(printf %s 'a b' )' sudo id\"",
+        "env -S \"-u '$\\\n{X:-'a b'}' sudo id\"",
+    ];
+    let asked = [
+        "env -S \"-u $(echo N$${) sudo id })\"",
+        "env -S \"-u $(echo N$#$() sudo id )\"",
+        "env -S \"-u ${X:-N$$(} -S sudo\\\\_id )}\"",
+        "env -S \"-u '\\$$$( ' sudo id ')'\"",
+        "env -S \"-u $$(\" -S sudo\\\\_id\")\"",
+        "env -S \"-u $X[ 1 ] sudo id\"",
+        "env -S \"-u $?[ 1 ] sudo id\"",
+        "env -S \"-u $X[1]:h:s/a/N x/ sudo id\"",
+        "env -S \"-u $$:s/1/N x/ sudo id\"",
+        "env -S \"-u \\\\\\$$X[ 1 ] sudo id\"",
+        "env -S \"-u \\\\\\$$$:s/1/N x/ sudo id\"",
+        "env -S \"-u '$X[(r)b 'c 'd]' sudo id\" '`'",
+        "bash -c 'env -S \"-u $X[ 1 ] sudo id\"'",
+    ];
+    let denied = denied.iter().map(|l| (*l, PRIV));
+    check_all(denied.chain(asked.iter().map(|l| (*l, ASK))));
+    full_access_allows([
+        "env -S \"A=$$ node x.js\"",
+        "env -S \"node x$$.js\"",
+        "env -S \"TMP=/tmp/a.$$ make -j4\"",
+        "env -S \"LOG=/tmp/a.$$${EXT} node x.js\"",
+        "env -S \"A=$(date +%s) node x.js --pid=$$\"",
+        "env -S \"A=$(date +%s) bash -c\" 'kill -9 $$'",
+        "env -S 'bash -c \"echo \\$$\"' x",
+        "bash -c 'env -S \"A=$$ node x.js\"'",
+        "env -S \"A=${X:-a #b} node x.js\"",
+        "env -S \"node $X[1] $# $? $@\"",
+        "env -S \"node http://$HOST:$PORT x\"",
+        "env -S \"docker run $IMG:latest node x\"",
+        "env -S \"awk '{print \\$a[ 1 ]}' f\"",
+        "env -S 'awk \"{print $a[ 1 ]}\"' f",
+    ]);
+}
+
 /// GNU's `env` 8.30 to 8.32 splits only at a blank and a tab: `N\rmake` is
 /// one word there, and `sudo` runs.
 #[test]
