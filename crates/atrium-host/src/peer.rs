@@ -234,10 +234,11 @@ impl VerifiedDaemon {
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeforeHello {
-    /// `Hello` may be sent.
+    /// Nothing waits, and none of the process's standard streams is the
+    /// connection. `Hello` may be sent, at once.
     Ready,
-    /// The peer closed first: the daemon is unreachable, which says nothing
-    /// about its identity.
+    /// The peer closed first, and nothing waits: the daemon is unreachable,
+    /// which says nothing about its identity.
     Closed,
 }
 
@@ -245,17 +246,34 @@ pub enum BeforeHello {
 /// makes the audit token when it is asked, for the process that last used the
 /// daemon's end, so [`verify_daemon_peer`] alone doesn't show who holds the
 /// connection.
+///
+/// Both together show that the same program of the same process was the last to
+/// use the daemon's end, before and after. They don't show that nobody else
+/// has a copy of the connection (S16, "What stays open").
 #[cfg(target_os = "macos")]
 impl VerifiedDaemon {
-    /// Before `Hello`, with nothing read from `stream` yet.
+    /// The last thing before `Hello` is written, with no wait in between and
+    /// nothing read from `stream` yet. First the process's descriptors 0, 1
+    /// and 2, then the look at what waits: a reply that somebody queues while
+    /// the descriptors are read is still seen.
     pub fn before_hello(&self, stream: &tokio::net::UnixStream) -> Result<BeforeHello, PeerError> {
         let _ = (stream, &self.pin);
         unimplemented!("M2S1-18")
     }
 
-    /// Once the first frame is read whole, before any use of it.
+    /// Once the first frame is read whole from the same `stream`, before it is
+    /// parsed or used in any other way. Every error is a failure, `ENOTCONN`
+    /// included.
     pub fn after_reply(&self, stream: &tokio::net::UnixStream) -> Result<(), PeerError> {
         let _ = (stream, &self.pin);
+        unimplemented!("M2S1-18")
+    }
+
+    /// Whether `other` is the same process, with no `exec` in between: the
+    /// audit tokens are equal. `identity` doesn't show an `exec` of the same
+    /// file. For a replacement, which uses a fresh connection (S16).
+    pub fn is_same_process(&self, other: &VerifiedDaemon) -> bool {
+        let _ = (&self.pin, &other.pin);
         unimplemented!("M2S1-18")
     }
 }
@@ -279,9 +297,10 @@ pub fn verify_daemon_peer(
     }
 }
 
-/// This app's own install. On Linux, from its executable's canonical path; on
-/// macOS, from the path `proc_pidpath` gives for the app's own pid, read once at
-/// start and kept (not `realpath`'s; S16).
+/// This app's own install, from its executable's canonical path. M2S1-18
+/// changes that on macOS to the path `proc_pidpath` gives for the app's own
+/// pid, which isn't always `realpath`'s. The app calls this once, when it
+/// starts, and keeps the answer (S16).
 pub fn own_install() -> std::io::Result<DaemonInstall> {
     let exe = std::env::current_exe()?.canonicalize()?;
     install_for(&exe)
