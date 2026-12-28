@@ -1,4 +1,4 @@
-# contract-s16-macos handoff (rounds 4 to 8)
+# contract-s16-macos handoff (rounds 4 to 9)
 
 Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written. `cargo fmt --all` and `cargo clippy -p atrium-host --all-targets -- -D warnings` pass on macOS. No test was run (D-123), and nothing ran on Linux.
 
@@ -9,6 +9,21 @@ Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written.
 - `docs/contracts/m1.md` is unchanged: the two contracts don't contradict each other. M1 §4 already asks for rule 1 before `replace` is acted on; m2 named the wrong function.
 
 `drop_inherited_sockets` and `without_sockets` are declared in §3.5 only. `process.rs` and `inherit.rs` aren't in this task's paths, so they have no stub.
+
+## Round 9's finding
+Right. The interim rule's line no longer gives a text of its own: outcome and text are Linux's, except where the next line changes the text on both systems. "Couldn't verify" is "Atrium couldn't verify its daemon (…)".
+
+| End | Its text |
+|---|---|
+| `verify_daemon_peer` fails | couldn't verify, with the path that the app looked for |
+| the lock fails | couldn't verify, with the verified path and pid (next line) |
+| the check gives no pid | couldn't verify, with the path that the check gave |
+| the reply's `daemon_pid` is another | couldn't verify, with the verified path and pid (next line) |
+| `connect`'s second check fails | the same, with the last path and pid that passed (next line); if `verify_daemon_peer` itself fails, only the path that the app looked for |
+| a replacement has no pinned process | couldn't verify, with the path that the app looked for |
+| `ATRIUM_DAEMON` names another daemon | its own: "ATRIUM_DAEMON points to …, but this app only accepts the daemon at …: unset it, or build the daemon there" |
+
+Requirement 5 agrees: the code for `ATRIUM_DAEMON` stays, and only the constant that it reads changes. An ended peer is still unreachable at the first, second and fifth end, as on Linux, and has no text.
 
 ## Round 8's two findings
 Both are right.
@@ -189,4 +204,4 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-45 CARGO_BUILD_JOBS=2 cargo clippy --locked
 git diff 0a4c1d5c --stat
 ```
 
-The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 to 8, nothing else.
+The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 to 9, nothing else.
