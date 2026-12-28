@@ -770,7 +770,7 @@ async fn resume(
     thread: &ThreadId,
     decision: Option<Decision>,
 ) -> Result<Value, Failure> {
-    let summary = inner.listed(thread)?;
+    inner.listed(thread)?;
     inner.can_start_turns()?;
     let resume = inner
         .store
@@ -811,12 +811,21 @@ async fn resume(
     // The incarnation before is closed first. It is, unless storing its
     // closing events failed when its session ended: that is tried again
     // here, and the thread isn't resumed until it succeeds, or the open
-    // items of that incarnation would never be closed.
-    if summary.incarnation > 0 && inner.session_of(thread, None).is_err() {
+    // items of that incarnation would never be closed. The store says which one
+    // it is: a resume that failed may have begun one that the list doesn't
+    // show.
+    let current = inner
+        .store
+        .thread(thread)
+        .await
+        .map_err(store_failure)?
+        .ok_or_else(unknown_thread)?
+        .incarnation;
+    if current > 0 && inner.session_of(thread, None).is_err() {
         inner
             .close_incarnation(
                 thread,
-                summary.incarnation,
+                current,
                 None,
                 Some("closed before a resume".into()),
                 None,

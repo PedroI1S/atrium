@@ -1279,7 +1279,7 @@ impl Daemon {
         workspaces::recover(&inner).await?;
         terminals::recover(&inner).await?;
         commands::reconcile_service(&inner).await;
-        let threads = inner.store.threads().await?;
+        let threads = sessions::listed_at_start(&inner).await?;
         let settings = inner.store.settings().await?;
         {
             let mut hub = inner.hub();

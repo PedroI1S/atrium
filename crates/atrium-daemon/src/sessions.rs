@@ -419,6 +419,12 @@ impl Inner {
                         ));
                     }
                     None => {
+                        // Asked under this lock and after every wait. The
+                        // phase is set before `stop_all` looks here: either
+                        // this sees the stop, or `stop_all` this session.
+                        if self.phase() != Phase::Running {
+                            return Err(failure(ErrorCode::Invalid, "the daemon is stopping"));
+                        }
                         sessions.insert(thread.clone(), live.clone());
                         None
                     }
@@ -456,9 +462,13 @@ impl Inner {
     /// incarnation, and with `archive` the thread itself, which was never
     /// listed. What the store refuses now is tried again until it doesn't.
     async fn undo(self: &Arc<Self>, thread: &ThreadId, incarnation: Option<u32>, archive: bool) {
-        if self.try_undo(thread, incarnation, archive).await {
-            return;
+        if let Err(error) = self.try_undo(thread, incarnation, archive).await {
+            eprintln!("atriumd: {thread:?} didn't start, and is still stored: {error}");
+            self.undo_later(thread, incarnation, archive);
         }
+    }
+
+    fn undo_later(self: &Arc<Self>, thread: &ThreadId, incarnation: Option<u32>, archive: bool) {
         let (inner, thread) = (Arc::downgrade(self), thread.clone());
         let mut phase = self.phase.subscribe();
         tokio::spawn(async move {
@@ -468,15 +478,21 @@ impl Inner {
                     () = tokio::time::sleep(UNDO_EVERY) => {}
                 }
                 let Some(inner) = inner.upgrade() else { return };
-                if inner.try_undo(&thread, incarnation, archive).await {
+                let undone = inner.try_undo(&thread, incarnation, archive).await;
+                if undone.is_ok() {
                     return;
                 }
             }
         });
     }
 
-    /// Whether nothing is left to undo.
-    async fn try_undo(&self, thread: &ThreadId, incarnation: Option<u32>, archive: bool) -> bool {
+    /// `Ok`: nothing is left to undo.
+    async fn try_undo(
+        &self,
+        thread: &ThreadId,
+        incarnation: Option<u32>,
+        archive: bool,
+    ) -> StoreResult<()> {
         let undone = async {
             if let Some(incarnation) = incarnation {
                 let reason = Some("it didn't start in time".into());
@@ -492,13 +508,9 @@ impl Inner {
         }
         .await;
         match undone {
-            Ok(()) | Err(StoreError::UnknownThread(_) | StoreError::StaleIncarnation { .. }) => {
-                true
-            }
-            Err(error) => {
-                eprintln!("atriumd: {thread:?} didn't start, and is still stored: {error}");
-                false
-            }
+            // A stale one was closed by the resume that came after it.
+            Err(StoreError::UnknownThread(_) | StoreError::StaleIncarnation { .. }) => Ok(()),
+            other => other,
         }
     }
 
@@ -1139,15 +1151,32 @@ pub(crate) fn pending_start(thread: &ThreadSummary) -> bool {
 }
 
 /// M1 recovery has closed every listed incarnation, including those without
-/// events. Finish the rollback before the hub loads its list. An accepted
-/// start has a title even if the adapter hadn't sent its first event yet.
-pub(crate) async fn recover_starts(inner: &Inner) -> StoreResult<()> {
+/// events. Finish the rollback here. An accepted start has a title even if the
+/// adapter hadn't sent its first event yet.
+///
+/// A full disk refuses the archive, and can be why there is something to take
+/// back at all. It doesn't keep the daemon from starting: the thread stays
+/// hidden ([`listed_at_start`]) and goes once there is space.
+pub(crate) async fn recover_starts(inner: &Arc<Inner>) -> StoreResult<()> {
     for thread in inner.store.threads().await? {
         if pending_start(&thread) {
-            inner.store.archive(&thread.thread_id).await?;
+            match inner.store.archive(&thread.thread_id).await {
+                Err(StoreError::ReadOnly { .. }) => {
+                    inner.undo_later(&thread.thread_id, None, true);
+                }
+                archived => archived?,
+            }
         }
     }
     Ok(())
+}
+
+/// The threads that the hub begins with: all but the starts that
+/// [`recover_starts`] couldn't take back yet.
+pub(crate) async fn listed_at_start(inner: &Inner) -> StoreResult<Vec<ThreadSummary>> {
+    let mut threads = inner.store.threads().await?;
+    threads.retain(|thread| !pending_start(thread));
+    Ok(threads)
 }
 
 /// Stops every session and waits for them to end (the daemon is stopping).

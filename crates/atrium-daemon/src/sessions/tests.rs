@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::net::UnixStream;
 
 use super::*;
+use crate::checks::tests::gates::Started;
 use crate::checks::tests::{Bench, SOON, connect, isolated, native, receive, send, stop, until};
 use crate::commands::{archive_thread, list_threads, prepare, resume_thread, start_thread};
 
@@ -223,6 +224,88 @@ async fn a_start_the_store_refuses_is_taken_back() {
     stop(bench.daemon).await;
 }
 
+/// S13: a resume that fails after it began an incarnation, and can't close it
+/// at once, leaves it open for a moment. The next resume comes before the
+/// second try: it closes that one, or nothing ever would.
+#[tokio::test]
+async fn a_second_resume_closes_what_a_failed_one_began() {
+    if !isolated("sessions::tests::a_second_resume_closes_what_a_failed_one_began").await {
+        return;
+    }
+    let mut bench = bench().await;
+    let thread = resumable(&mut bench).await;
+    let inner = bench.inner().clone();
+    bench.gates.fail("signal");
+    bench.gates.fail("append");
+    let refused = resume_thread(&inner, &thread).await.unwrap_err();
+    assert_eq!(refused.0, ErrorCode::Internal);
+    bench.gates.clear("signal");
+    bench.gates.clear("append");
+    resume_thread(&inner, &thread).await.unwrap();
+    drop(bench.agent().await);
+    until(async || inner.sessions().is_empty()).await;
+    let stored = inner.store.thread(&thread).await.unwrap().unwrap();
+    assert_eq!(stored.incarnation, 3);
+    until(async || remove_workspace(&bench).await.is_ok()).await;
+    stop(bench.daemon).await;
+}
+
+/// What the hub tells who follows the inbox. Unlike `ListThreads`, nothing
+/// filters it.
+async fn followed(inner: &crate::Inner) -> Value {
+    let mut client = connect(inner).await;
+    let request_id = 1;
+    send(
+        &mut client,
+        json!(ClientMessage::SubscribeInbox { request_id }),
+    )
+    .await;
+    answer(&mut client, request_id).await.unwrap()["threads"].take()
+}
+
+/// The same daemon again, with nothing in the way of its stores.
+fn again(bench: &Bench) -> crate::Options {
+    let before = &bench.inner().options;
+    let mut options = crate::Options::new(before.paths.clone(), before.home.clone());
+    options.dev_socket = true;
+    options.unit_paths_runner = None;
+    options
+}
+
+/// `m1.md` §7: a full disk doesn't keep the daemon from starting, also when it
+/// was the reason that a start couldn't be taken back. Nobody sees that thread
+/// meanwhile, and it goes as soon as there is space.
+#[tokio::test]
+async fn a_restart_on_a_full_disk_takes_a_failed_start_back_later() {
+    use std::sync::atomic::AtomicU64;
+    if !isolated("sessions::tests::a_restart_on_a_full_disk_takes_a_failed_start_back_later").await
+    {
+        return;
+    }
+    let bench = bench().await;
+    bench.gates.fail("begin_incarnation");
+    bench.gates.fail("archive");
+    let refused = bench.start(&bench.linked).await.unwrap().unwrap_err();
+    assert_eq!(refused.0, ErrorCode::Internal);
+    let mut options = again(&bench);
+    let free = Arc::new(AtomicU64::new(0));
+    let space = free.clone();
+    options.store.free_space = Arc::new(move || space.load(Ordering::Relaxed));
+    let workspace_id = bench.main.workspace_id.clone();
+    stop(bench.daemon).await;
+
+    let daemon = crate::Daemon::start(options).await.unwrap();
+    let inner = &daemon.inner;
+    assert_eq!(inner.store.threads().await.unwrap().len(), 1);
+    assert_eq!(followed(inner).await, json!([]));
+    assert!(list_threads(inner).await.unwrap().is_empty());
+    free.store(u64::MAX, Ordering::Relaxed);
+    until(async || inner.store.threads().await.unwrap().is_empty()).await;
+    let remove = DaemonCommand::RemoveWorkspace { workspace_id };
+    crate::workspaces::command(inner, remove).await.unwrap();
+    stop(daemon).await;
+}
+
 /// A restart after any failed step finishes the same rollback. In particular,
 /// a failed append must leave the incarnation visible to M1 recovery.
 #[tokio::test]
@@ -243,14 +326,11 @@ async fn a_restart_finishes_taking_back_a_failed_start() {
         assert_eq!(answer(&mut client, 1).await, Err(ErrorCode::Internal));
         assert!(bench.agents.try_recv().is_err());
         assert_eq!(bench.inner().store.threads().await.unwrap().len(), 1);
-        let mut options = crate::Options::new(
-            bench.inner().options.paths.clone(),
-            bench.inner().options.home.clone(),
-        );
-        options.dev_socket = true;
-        options.unit_paths_runner = None;
+        let options = again(&bench);
         stop(bench.daemon).await;
         let daemon = crate::Daemon::start(options).await.unwrap();
+        assert!(daemon.inner.store.threads().await.unwrap().is_empty());
+        assert_eq!(followed(&daemon.inner).await, json!([]));
         let mut client = connect(&daemon.inner).await;
         ask(&mut client, 1, DaemonCommand::ListThreads).await;
         assert_eq!(answer(&mut client, 1).await.unwrap(), json!([]));
@@ -312,6 +392,63 @@ async fn a_resume_does_not_block_the_next_command_on_its_connection() {
     stop(bench.daemon).await;
 }
 
+/// A Home thread that can be resumed, and its first agent.
+async fn at_home(bench: &mut Bench) -> (ThreadId, Started) {
+    let inner = bench.inner().clone();
+    let start = prepare(&inner, native(Preset::Home), true).unwrap();
+    let started = start_thread(&inner, start, None, Location::Home, None).await;
+    let started: ThreadSummary = serde_json::from_value(started.unwrap()).unwrap();
+    let mut first = bench.agent().await;
+    first.named().await;
+    let thread = started.thread_id;
+    until(async || inner.store.resume_id(&thread).await.unwrap().is_some()).await;
+    (thread, first)
+}
+
+/// Once the daemon has ended its sessions, no resume starts another one,
+/// whatever it was waiting for.
+#[tokio::test]
+async fn a_home_resume_starts_nothing_once_the_daemon_stops() {
+    if !isolated("sessions::tests::a_home_resume_starts_nothing_once_the_daemon_stops").await {
+        return;
+    }
+    // It waits for the session before to end, or for the store.
+    for ending in [true, false] {
+        let mut bench = bench().await;
+        let (thread, first) = at_home(&mut bench).await;
+        let inner = bench.inner().clone();
+        let resume = {
+            let (inner, thread) = (inner.clone(), thread.clone());
+            async move { resume_thread(&inner, &thread).await }
+        };
+        let resuming = if ending {
+            let live = inner.sessions()[&thread].clone();
+            live.stop();
+            let resuming = tokio::spawn(resume);
+            until(async || live.done.receiver_count() > 0).await;
+            bench.daemon.stop(true);
+            drop(first);
+            stop(bench.daemon).await;
+            resuming
+        } else {
+            drop(first);
+            until(async || inner.sessions().is_empty()).await;
+            let held = bench.gates.before("resume_id");
+            let resuming = tokio::spawn(resume);
+            held.reached().await;
+            stop(bench.daemon).await;
+            drop(held);
+            resuming
+        };
+        let refused = resuming.await.unwrap().unwrap_err();
+        assert_eq!(refused.0, ErrorCode::Invalid);
+        assert!(bench.agents.try_recv().is_err());
+        assert!(inner.sessions().is_empty());
+        let stored = inner.store.thread(&thread).await.unwrap().unwrap();
+        assert_eq!(stored.incarnation, 1);
+    }
+}
+
 /// Home resume used to run inline even when the client went away. Moving
 /// it off the reader must not drop a reservation half way through launch.
 #[tokio::test]
@@ -320,32 +457,8 @@ async fn a_home_resume_survives_a_disconnect_during_launch() {
         return;
     }
     let mut bench = bench().await;
+    let (thread_id, first) = at_home(&mut bench).await;
     let mut client = connect(bench.inner()).await;
-    ask(
-        &mut client,
-        1,
-        DaemonCommand::StartThread {
-            agent: native(Preset::Home),
-            message: None,
-            location: LocationRequest::Home,
-        },
-    )
-    .await;
-    let started: ThreadSummary =
-        serde_json::from_value(answer(&mut client, 1).await.unwrap()).unwrap();
-    let mut first = bench.agent().await;
-    first.named().await;
-    let thread_id = started.thread_id;
-    until(async || {
-        bench
-            .inner()
-            .store
-            .resume_id(&thread_id)
-            .await
-            .unwrap()
-            .is_some()
-    })
-    .await;
     drop(first);
     until(async || bench.inner().sessions().is_empty()).await;
     let slots = bench.inner().slow.available_permits();
