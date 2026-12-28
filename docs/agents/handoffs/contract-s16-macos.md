@@ -1,4 +1,4 @@
-# contract-s16-macos handoff (rounds 4 to 6)
+# contract-s16-macos handoff (rounds 4 to 7)
 
 Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written. `cargo fmt --all` and `cargo clippy -p atrium-host --all-targets -- -D warnings` pass on macOS. No test was run (D-123), and nothing ran on Linux.
 
@@ -10,6 +10,23 @@ Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written.
 
 `drop_inherited_sockets` and `without_sockets` are declared in §3.5 only. `process.rs` and `inherit.rs` aren't in this task's paths, so they have no stub.
 
+## Round 7's five findings
+All five are right. Round 6's two tables retold what `connect`, `Upgrade` and the start of the daemon do, in another order. "Unreachable or refused" now says that every end stays as on `dev`, except for the eight lines of one table.
+
+| # | Closed because |
+|---|---|
+| 1 | The unsafe socket isn't named any more, so `verify_socket` still comes first |
+| 2 | The failed start isn't named, so `is_transient_start_error` stays |
+| 3 | The overtaken call isn't named, so `superseded` is still asked first. The new text for a replacement is an error like the others, which that look drops |
+| 4 | The wait after the stop isn't named, so it is the same after a signal and after an answer |
+| 5 | The ended peer on the fresh connection isn't named, so `same_daemon` still never answers `Gone` |
+
+Each line that is gone was compared with the code. Most say what `dev` does, order aside. These didn't:
+- **Dropped, `dev` stays:** the texts for a replacement without an answer, for one that gets a valid `Welcome` or an `Incompatible` of another version, for a protocol below 3 on a stable Linux install, for a lock that fails during the wait, and for a request to replace a daemon of the app's own version. Nothing in S16 needs them.
+- **Kept as a change:** on macOS a check without a pid is refused once it is active, as on Linux today. It is in M2S1-18's requirement 2.
+
+M2S1-18 changes the tests on `dev` that compare a text or an outcome from the table, for example `a_full_daemon_is_never_reported_as_replaced` in `m2s1_client.rs`.
+
 ## Round 6's five findings
 All five are right, checked against `connect`, `same_user`, `replace_hello` and `Upgrade` on `dev`.
 
@@ -17,18 +34,13 @@ All five are right, checked against `connect`, `same_user`, `replace_hello` and 
 |---|---|
 | 1 | After the reply, a proven end counts only at the second look at the lock, which on macOS comes after `after_reply` passed. An error of `after_reply` is never a proof. One row for both |
 | 2 | 07b writes the hostile versions of its macOS rows; 13b's sentence names it |
-| 3, 4 | S16's prose is now two tables, one for an ordinary connection and one for a replacement. Each end has one outcome and one text, and the first line that fits decides. The user check keeps the socket's path. A replacement that isn't accepted has its own text, with only the fixed words |
+| 3, 4 | The user check keeps its text with the socket's path, as on `dev`. A replacement that isn't accepted has its own text, with only the fixed words |
 | 5 | The two rows as proposed. The hook covers the other answers that can't be made from outside, too |
 
-Texts that differ from `dev` and weren't in the review, all for a replacement and all M2S1-18's:
-- no answer: "The older daemon didn't answer. Try again.", in place of the verification text;
-- a protocol below 3 that the app may not signal is always the user's to quit. On Linux outside a development install `dev` says that the daemon couldn't be verified. No such daemon should exist;
-- a lock that can't be looked at any more: T2, in place of the system's error.
-
-`PeerError::Closed` is new because T3 depends on `ENOTCONN`, and `after_reply` had no way to say it.
+`PeerError::Closed` is new because the sentence "Quit that process and try again." depends on `ENOTCONN`, and `after_reply` had no way to say it.
 
 ### Rule and row
-Each rule of S16's step 7, the four rules and "Unreachable or refused", with the Test row that fails without it. **New** means that the rule had no row before this round.
+Each rule of S16's step 7, the four rules and "Unreachable or refused", with the Test row that fails without it. **New** means that the rule had no row before round 6.
 
 | Rule | Row |
 |---|---|
@@ -59,16 +71,18 @@ Each rule of S16's step 7, the four rules and "Unreachable or refused", with the
 | Rule 4: takes no lock | **new:** a start finishes while another child is held |
 | Rule 4: accepting never waits for a start | none. `server.rs` isn't M2S1-20's, so a lock around `accept` would be a change that its review sees |
 | Rule 4: passes its listener and connections to nobody on purpose | none of its own. The start places' row and the source list cover starts; nothing in `atriumd` sends a descriptor over a socket, and a test can't prove that nothing ever will |
-| Unreachable: before `Hello` | the peer that closes before `Hello` |
-| Unreachable: an end or `ANSWER_TIMEOUT` before the first frame is whole | **new:** every line of the two tables |
-| Unreachable: a proven end at the second look | **new:** the peer ends between its reply and that look |
-| Refused: every other end, its text, and no other try until asked | **new** for all but T1, T2 and T3: every line of the two tables |
-| Refused: another user's process | **new** in S16; `dev` has a unit test with a made-up uid |
-| Refused: a wrong pid in the reply | the fabricated handshake |
-| Replacement: only "replacement accepted" counts, and an unknown word isn't shown | the replacement row; the unknown word is **new** |
+| Every end that isn't named stays as on `dev` | the tests on `dev`, for example in `connection.rs`, `socket.rs`, `m2s1_client.rs` and `upgrade.rs` |
+| Table: `own_daemon()` failed | its file deleted before the call; the table's row |
+| Table: the pid in the text | **new** on Linux for the text: the table's row. The refusals themselves: the fabricated handshake, the lock file that names another process |
+| Table: `before_hello` gives `Closed` | the peer that closes before `Hello` |
+| Table: `before_hello` or `after_reply` fails, and the sentence after `Closed` | the rows of 7.1 to 7.3 above; the text: the table's row |
+| Table: not a control frame, over a limit, or not parsed | **new:** the refused reply; the text: the table's row |
+| Table: only "replacement accepted" counts, and an unknown word isn't shown | the replacement row; the unknown word is **new** |
+| An error of `after_reply` is no proof of an end; an end at the second check is | **new:** the peer ends between its reply and that check; for the error, an `Incompatible` followed by a close |
+| Refused: no command, no signal, no other try until asked | on `dev`: `s16_unverified_daemon_gets_no_command`, `a_refusal_by_the_check_is_never_tried_again`; "nothing is killed" in S16's rows |
 
 ## Round 5's nine findings
-All nine are right. 3 is answered in another way than proposed. Round 6 replaced 8's texts by the two tables.
+All nine are right. 3 is answered in another way than proposed. Rounds 6 and 7 replaced 8's texts by one table.
 
 | # | What changed |
 |---|---|
@@ -160,4 +174,4 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-45 CARGO_BUILD_JOBS=2 cargo clippy --locked
 git diff 0a4c1d5c --stat
 ```
 
-The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 and 6, nothing else.
+The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 to 7, nothing else.
