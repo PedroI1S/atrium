@@ -207,7 +207,12 @@ impl Git {
         ctx: &GitCtx,
         wt: &Path,
     ) -> Result<(tempfile::TempDir, Env), GitError> {
-        let dir = tempfile::tempdir().map_err(GitError::Spawn)?;
+        // Git opens what is in it by path until the last command, so it can't
+        // go earlier, and a killed daemon leaves it. The name says whose it is.
+        let dir = tempfile::Builder::new()
+            .prefix("atrium-git-")
+            .tempdir()
+            .map_err(GitError::Spawn)?;
         let index = dir.path().join("index");
         let objects = dir.path().join("objects");
         std::fs::create_dir(&objects).map_err(GitError::Spawn)?;
@@ -221,10 +226,15 @@ impl Git {
             ),
         ];
         let real_index = self.git_path(ctx, wt, "index").await?;
-        if !self
-            .blocking(ctx, move || copy_index(&real_index, &index))
-            .await?
-        {
+        // The copy goes on after a cancel. It holds the folder, which would
+        // otherwise be removed while a file is still being made in it.
+        let (dir, copied) = self
+            .blocking(ctx, move || {
+                let copied = copy_index(&real_index, &index)?;
+                Ok((dir, copied))
+            })
+            .await?;
+        if !copied {
             let argv = args(&["read-tree", "--empty"]);
             let env = with_config(&files, &[]);
             self.run(ctx, wt, &argv, false, None, &env).await?;
@@ -235,14 +245,11 @@ impl Git {
     /// The configuration keys of filters whose failure is fatal to git.
     async fn required_filters(&self, ctx: &GitCtx, wt: &Path) -> Result<Vec<OsString>, GitError> {
         let pattern = r"^filter\..*\.required$";
-        let argv = ["config", "-z", "--name-only", "--get-regexp", pattern];
-        match self.listing(ctx, wt, &argv, None, &vec![]).await {
-            Ok(keys) => Ok(fields(&keys)
-                .map(|key| OsString::from_vec(key.to_vec()))
-                .collect()),
-            Err(GitError::Failed { .. }) => Ok(vec![]),
-            Err(e) => Err(e),
-        }
+        let argv = ["-z", "--name-only", "--get-regexp", pattern];
+        let keys = self.config_list(ctx, wt, &argv).await?;
+        Ok(fields(&keys)
+            .map(|key| OsString::from_vec(key.to_vec()))
+            .collect())
     }
 
     /// Tracked files that differ from the index: the deleted ones, as git
@@ -601,8 +608,8 @@ impl Git {
         base: &str,
         snapshot: &Snapshot,
     ) -> Result<(), GitError> {
-        let key = ["config", "--get-regexp", r"^remote\..*\.promisor$"];
-        if self.optional(ctx, wt, &key).await?.is_none() {
+        let key = ["--get-regexp", r"^remote\..*\.promisor$"];
+        if self.config_list(ctx, wt, &key).await?.is_empty() {
             return Ok(());
         }
         let env = [

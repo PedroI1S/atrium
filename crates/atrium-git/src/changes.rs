@@ -435,8 +435,12 @@ impl Git {
             ("REVERT_HEAD", GitOperation::Revert),
             ("BISECT_LOG", GitOperation::Bisect),
         ] {
-            if gitdir.join(name).exists() {
-                return Ok(Some(op));
+            // Whatever is there counts, also a link that leads nowhere, and only
+            // `NotFound` says that nothing is.
+            match std::fs::symlink_metadata(gitdir.join(name)) {
+                Ok(_) => return Ok(Some(op)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(GitError::Spawn(error)),
             }
         }
         Ok(None)
@@ -490,6 +494,7 @@ impl Git {
         } else {
             None
         };
+        // A name over its cap is left out, and the counts with it (S14).
         let upstream = if let Some(name) = self
             .optional(
                 ctx,
@@ -502,6 +507,7 @@ impl Git {
                 ],
             )
             .await?
+            .filter(|name| name.len() <= MAX_REF_BYTES)
         {
             let counts = self
                 .text(

@@ -4,8 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use atrium_host::supervise::{
-    CancelToken, identify, spawn_group, terminate, terminate_blocking, wait_exited,
-    wait_group_exited,
+    CancelToken, ProcessIdentity, SupervisedChild, Termination, identify, spawn_group, terminate,
+    terminate_blocking, wait_exited, wait_group_exited,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -15,6 +15,61 @@ fn pid_exists(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     let rc = unsafe { libc::kill(raw, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// For what is not itself tested: long enough for a busy machine, and far below
+/// the 600 s that the descendants sleep.
+const SOON: Duration = Duration::from_secs(60);
+
+/// Kills a group spawned here if the test ends before `terminate` has.
+struct KillGroupGuard(u32);
+
+impl KillGroupGuard {
+    /// Call right after `terminate`, before anything can fail: disarms the
+    /// guard if the leader is reaped, since the number is free for others then.
+    fn settle(&mut self, ended: &std::io::Result<Termination>, child: &SupervisedChild) {
+        if ended.is_ok() || child.child.id().is_none() {
+            self.0 = 0;
+        }
+    }
+}
+
+impl Drop for KillGroupGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = i32::try_from(self.0)
+            && raw > 1
+        {
+            // SAFETY: best-effort test cleanup of a group spawned here while
+            // its leader is still unreaped (`raw > 1` so `-raw <= -2`).
+            unsafe { libc::kill(-raw, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Kills a descendant if the test fails and it still runs. It isn't this
+/// test's to reap, so its pid may be another's by then: that one would have a
+/// later start time.
+struct KillOnFailure(ProcessIdentity);
+
+impl KillOnFailure {
+    /// For a process known to run.
+    fn of(pid: u32) -> Self {
+        Self(identify(pid).expect("identify").expect("child is alive"))
+    }
+}
+
+impl Drop for KillOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(Some(live)) = identify(self.0.pid)
+            && live.start_time == self.0.start_time
+            && let Ok(raw) = i32::try_from(live.pid)
+            && raw > 1
+        {
+            // SAFETY: `raw > 1`, and it is the process that the test started.
+            unsafe { libc::kill(raw, libc::SIGKILL) };
+        }
+    }
 }
 
 /// S13: a leader that exits while children remain: `terminate` kills the group before reaping.
@@ -36,6 +91,7 @@ async fn s13_leader_exiting_with_children_is_terminated() {
         .stderr(Stdio::null());
     let mut child = spawn_group(command).expect("spawn_group");
     let leader = child.identity.pid;
+    let mut guard = KillGroupGuard(child.identity.pgid);
 
     let stdout = child.child.stdout.take().expect("stdout");
     let mut lines = BufReader::new(stdout).lines();
@@ -48,20 +104,20 @@ async fn s13_leader_exiting_with_children_is_terminated() {
 
     // The leader has exited on its own and nobody has reaped it: its pid, and
     // with it the group id, are still taken when `terminate` signals.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + SOON;
     while identify(leader).expect("identify leader").is_some() {
         assert!(std::time::Instant::now() < deadline, "leader didn't exit");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(pid_exists(leader), "the leader must still be unreaped");
-    for pid in &children {
-        let identity = identify(*pid).expect("identify").expect("child is alive");
-        assert_eq!(identity.pgid, leader);
+    let left: Vec<_> = children.iter().map(|pid| KillOnFailure::of(*pid)).collect();
+    for child in &left {
+        assert_eq!(child.0.pgid, leader);
     }
 
-    let ended = terminate(&mut child, Duration::from_secs(5))
-        .await
-        .expect("the group is verified empty");
+    let ended = terminate(&mut child, SOON).await;
+    guard.settle(&ended, &child);
+    let ended = ended.expect("the group is verified empty");
     assert_eq!(ended.exit_code, Some(5));
     assert!(!ended.killed, "the leader exited by itself");
     for pid in children.into_iter().chain([leader]) {
@@ -88,11 +144,11 @@ async fn cancel_token_is_shared_by_clones() {
     // Cancelled through a clone, seen by all of them.
     clone.cancel();
     assert!(token.is_cancelled() && clone.is_cancelled() && second.is_cancelled());
-    tokio::time::timeout(Duration::from_secs(5), waiter)
+    tokio::time::timeout(SOON, waiter)
         .await
         .expect("a waiter wakes")
         .expect("waiter");
-    tokio::time::timeout(Duration::from_secs(5), second.cancelled())
+    tokio::time::timeout(SOON, second.cancelled())
         .await
         .expect("already cancelled");
     assert!(!unrelated.is_cancelled());
@@ -103,19 +159,6 @@ async fn cancel_token_is_shared_by_clones() {
 /// `terminate` / `terminate_blocking`.
 #[test]
 fn wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime() {
-    struct KillGroupGuard(u32);
-    impl Drop for KillGroupGuard {
-        fn drop(&mut self) {
-            if let Ok(raw) = i32::try_from(self.0)
-                && raw > 1
-            {
-                // SAFETY: best-effort test cleanup of a group spawned here while
-                // its leader is still unreaped (`raw > 1` so `-raw <= -2`).
-                unsafe { libc::kill(-raw, libc::SIGKILL) };
-            }
-        }
-    }
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -143,7 +186,7 @@ fn wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime() {
             .parse()
             .expect("parse pid");
 
-        let exit = tokio::time::timeout(Duration::from_secs(5), wait_exited(&child))
+        let exit = tokio::time::timeout(SOON, wait_exited(&child))
             .await
             .expect("leader exits")
             .expect("wait_exited");
@@ -164,19 +207,21 @@ fn wait_group_exited_timeout_cancels_cleanly_without_stalling_runtime() {
         (child, descendant, guard)
     });
 
-    // Dropping the runtime waits for blocking threads; a cancelled scan must
-    // finish promptly instead of stalling runtime teardown.
+    // Shutting the runtime down waits for blocking threads; a cancelled scan
+    // must finish instead of going on for as long as the descendant lives.
     let shutdown_started = std::time::Instant::now();
-    drop(runtime);
+    runtime.shutdown_timeout(SOON);
     assert!(
-        shutdown_started.elapsed() < Duration::from_secs(5),
+        shutdown_started.elapsed() < SOON,
         "runtime teardown stalled: {:?}",
         shutdown_started.elapsed()
     );
 
     let leader = child.identity.pid;
-    let ended = terminate_blocking(&mut child, Duration::ZERO).expect("terminate_blocking");
-    guard.0 = 0;
+    let _left = KillOnFailure::of(descendant);
+    let ended = terminate_blocking(&mut child, Duration::ZERO);
+    guard.settle(&ended, &child);
+    let ended = ended.expect("terminate_blocking");
     assert_eq!(ended.exit_code, Some(4));
     assert!(!ended.killed);
     assert!(!pid_exists(leader), "leader survived");

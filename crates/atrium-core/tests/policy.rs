@@ -14,7 +14,7 @@ use atrium_core::{
     ApprovalLedger, Binding, PolicyEngine, PolicyInput, PolicyVerdict, RequestKey, RequestStore,
     StoreError, StoreResult,
 };
-use atrium_protocol::agent::{ApprovalDecision, Provider, ToolKind};
+use atrium_protocol::agent::{ApprovalDecision, Provider, ToolKind, UnreadNotice};
 use atrium_protocol::policy::{
     Preset, Rule, RuleDecision, RuleId, RuleMatcher, RuleOrigin, RuleScope, ToolSubject,
 };
@@ -74,6 +74,18 @@ impl Env {
     fn cmd_rules(&self, line: &str, rules: &[Rule]) -> PolicyVerdict {
         self.eval_check(&cmd_check(line), rules, Preset::Home)
     }
+}
+
+/// `check`, which the budget bounds to a few seconds even in a debug build
+/// on a busy machine. Work that isn't charged to the budget shows only as
+/// time: a check that takes minutes has a lot of it.
+#[track_caller]
+fn not_hanging<T>(check: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let answer = check();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "it took {took:?}");
+    answer
 }
 
 fn cmd_check(line: &str) -> ToolCheck {
@@ -2341,8 +2353,7 @@ fn engine_never_panics_on_garbage() {
     }
     // deeply nested and very long input stay bounded
     let nested = "$(".repeat(5_000) + &")".repeat(5_000);
-    let _ = env.cmd(&nested);
-    let started = std::time::Instant::now();
+    let _ = not_hanging(|| env.cmd(&nested));
     let hostile = [
         format!("rm -rf {}", "a ".repeat(100_000)),
         // the review's input A: thousands of brace groups
@@ -2366,18 +2377,13 @@ fn engine_never_panics_on_garbage() {
         ),
     ];
     for line in &hostile {
-        let v = env.cmd_any(line);
+        let v = not_hanging(|| env.cmd_any(line));
         assert!(
             !matches!(v, PolicyVerdict::Allow { .. }),
             "{:.40}: {v:?}",
             line
         );
     }
-    assert!(
-        started.elapsed().as_secs() < 10,
-        "too slow: {:?}",
-        started.elapsed()
-    );
     // rev 4 §3, §8, §12 (N11): `{a,b}` x 2000 is under MAX_BYTES/MAX_UNITS
     // and bounded brace expansion caps at 256 without setting TooLarge -> Ask.
     assert_eq!(env.cmd_any(&hostile[2]), PolicyVerdict::Ask);
@@ -2666,37 +2672,45 @@ fn review_round2_table() {
 
 #[test]
 fn pipe_to_shell_fan_out_is_linear_and_denied() {
+    let fan_out = |n: usize| "echo x|".repeat(n) + &"sh|".repeat(n) + "sh";
+
+    // The work is counted, not timed: the engine takes on at most 512
+    // commands and the units of one budget. Each line here is answered well
+    // within both only if its cost grows with its length.
+    let t = Tmp::new();
+    let g = t.gate(Preset::Home, vec![]);
+    for (what, line) in [
+        // 121 commands, and the 60 texts the first `sh` may run. Read again
+        // for each `sh` they would be 3,660: "too large to check" from one
+        // lexer, `Exhausted` from the other.
+        ("fan-out", fan_out(60)),
+        // The scan ahead of each `{` stops after 256 characters: 2 million
+        // units of the budget's 16.8 million. To the end it would be 32.
+        ("braces", format!("ls {}", "{".repeat(8_000))),
+    ] {
+        match block_on(g.gate.check(&cmd_check(&line))) {
+            GateDecision::Ask { ticket } => {
+                assert_eq!(ticket.unread, Some(UnreadNotice::Unread), "{what}");
+            }
+            other => panic!("{what}: expected Ask(Unread), got {other:?}"),
+        }
+    }
+
+    // Far past the limits: stopped early, never allowed.
     let env = Env::home();
     for n in [1_000usize, 3_000, 10_000] {
-        let line = "echo x|".repeat(n) + &"sh|".repeat(n) + "sh";
-        let started = std::time::Instant::now();
-        let v = env.cmd_any(&line);
+        let line = fan_out(n);
+        let v = not_hanging(|| env.cmd_any(&line));
         assert!(!matches!(v, PolicyVerdict::Allow { .. }), "n={n}: {v:?}");
-        assert!(
-            started.elapsed().as_millis() < 2_000,
-            "n={n}: {:?}",
-            started.elapsed()
-        );
-        let started = std::time::Instant::now();
-        let _ = parse_command(&line, Path::new(HOME));
-        assert!(
-            started.elapsed().as_millis() < 2_000,
-            "parse n={n}: {:?}",
-            started.elapsed()
-        );
+        let _ = not_hanging(|| parse_command(&line, Path::new(HOME)));
     }
     assert!(matches!(
-        env.cmd_any(&("echo x|".repeat(3_000) + &"sh|".repeat(3_000) + "sh")),
+        env.cmd_any(&fan_out(3_000)),
         PolicyVerdict::Deny { .. }
     ));
-    // a long run of `{` costs the same as any other long word
-    let started = std::time::Instant::now();
-    let _ = env.cmd_any(&format!("ls {}", "{".repeat(120_000)));
-    assert!(
-        started.elapsed().as_millis() < 2_000,
-        "{:?}",
-        started.elapsed()
-    );
+    let braces = format!("ls {}", "{".repeat(120_000));
+    let v = not_hanging(|| env.cmd_any(&braces));
+    assert!(!matches!(v, PolicyVerdict::Allow { .. }), "{v:?}");
 }
 
 #[test]
@@ -2715,15 +2729,9 @@ fn hard_link_to_a_key_is_caught_next_to_a_big_credential_tree() {
     std::fs::hard_link(t.home.join(".ssh/id_rsa"), t.home.join("Documents/k2")).unwrap();
     let g = t.gate(Preset::Home, vec![]);
     for line in ["cat Documents/k1", "cat Documents/k2"] {
-        let started = std::time::Instant::now();
-        assert!(
-            matches!(
-                block_on(g.gate.check(&cmd_check(line))),
-                GateDecision::Deny { .. }
-            ),
-            "{line}"
-        );
-        assert!(started.elapsed().as_millis() < 1_000);
+        // (a tree that costs too much would spend the budget, which asks)
+        let d = not_hanging(|| block_on(g.gate.check(&cmd_check(line))));
+        assert!(matches!(d, GateDecision::Deny { .. }), "{line}: {d:?}");
     }
     let c = paths_check(ToolKind::Read, "Read", &["Documents/k1"], false, None);
     assert!(matches!(

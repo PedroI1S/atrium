@@ -205,7 +205,7 @@ async fn unreadable_message_is_not_proof_of_an_empty_message() {
 async fn branch_creation_race_is_failure_even_at_same_tip() {
     let f = Fixture::new();
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
-    let g = f.program("#!/bin/sh\ncase \"$*\" in *'branch -- feature'*) git branch feature ;; esac\nexec git \"$@\"\n");
+    let g = f.program("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref -m '*' refs/heads/feature '*) git branch feature ;; esac\nexec git \"$@\"\n");
     assert!(matches!(
         g.create_branch(&f.ctx, &repo, "feature", "HEAD").await,
         Err(GitError::Failed { .. })
@@ -217,7 +217,7 @@ async fn branch_deletion_failure_cannot_claim_foreign_deletion() {
     f.cmd(&["branch", "feature"]);
     let repo = f.git.discover(&f.ctx, f.path()).await.unwrap().repo;
     let tip = f.cmd(&["rev-parse", "HEAD"]);
-    let g = f.program("#!/bin/sh\ncase \"$*\" in *'update-ref -d refs/heads/feature'*) git update-ref -d refs/heads/feature; exit 1 ;; esac\nexec git \"$@\"\n");
+    let g = f.program("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref -d refs/heads/feature'*) git update-ref -d refs/heads/feature; exit 1 ;; esac\nexec git \"$@\"\n");
     assert!(matches!(
         g.delete_branch(&f.ctx, &repo, "feature", &tip, None).await,
         Err(GitError::Failed { .. })

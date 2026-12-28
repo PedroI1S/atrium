@@ -209,6 +209,7 @@ impl Git {
         self.check_branch(ctx, &repo.main, branch).await?;
         let commit = self.resolve(ctx, repo, at).await?;
         let reference = format!("refs/heads/{branch}");
+        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
         if self
             .optional(
                 ctx,
@@ -220,19 +221,32 @@ impl Git {
         {
             return Err(GitError::Precondition("branch already exists".into()));
         }
+        // `git branch` would create the branch that a dangling symbolic ref
+        // points to. The empty old value: the ref must not exist. (Git 2.39
+        // replaces a dangling one that appeared since the check, and only it.)
+        let message = format!("branch: Created from {commit}");
+        let argv = [
+            "update-ref",
+            "--no-deref",
+            "-m",
+            &message,
+            &reference,
+            &commit,
+            "",
+        ];
         let (ending, result) = self
             .run_write(
                 ctx,
                 &repo.main,
-                &runner::args(&["branch", "--", branch, &commit]),
+                &runner::args(&argv),
                 false,
-                None,
+                Default::default(),
             )
             .await;
         let cleanup = commit::cleanup_ctx(ctx);
         if outcome::proven(
             ending,
-            self.resolve_at(&cleanup, &repo.main, &reference)
+            self.branch_tip(&cleanup, &repo.main, branch)
                 .await
                 .is_ok_and(|tip| tip == commit),
             false,
@@ -256,7 +270,8 @@ impl Git {
         self.check_branch(ctx, &repo.main, branch).await?;
         repository::semantic(expected_tip)?;
         let reference = format!("refs/heads/{branch}");
-        if self.resolve(ctx, repo, &reference).await? != expected_tip {
+        self.refuse_symbolic(ctx, &repo.main, &reference).await?;
+        if self.branch_tip(ctx, &repo.main, branch).await? != expected_tip {
             return Err(GitError::Changed("branch"));
         }
         if self
@@ -287,31 +302,31 @@ impl Git {
                 return Err(GitError::Precondition("branch is not merged".into()));
             }
         }
+        // If the ref turned symbolic since the check, only that ref goes.
+        let argv = ["update-ref", "--no-deref", "-d", &reference, expected_tip];
         let (ending, result) = self
             .run_write(
                 ctx,
                 &repo.main,
-                &runner::args(&["update-ref", "-d", &reference, expected_tip]),
+                &runner::args(&argv),
                 false,
-                None,
+                Default::default(),
             )
             .await;
-        let cleanup = commit::cleanup_ctx(ctx);
-        if outcome::proven(
-            ending,
-            self.optional(
-                &cleanup,
-                &repo.main,
-                &["rev-parse", "--verify", "--end-of-options", &reference],
-            )
-            .await?
-            .is_none(),
-            false,
-        ) {
-            return Ok(());
+        if !matches!(ending, outcome::End::Zero) {
+            result?;
+            return Err(GitError::Unknown("branch deletion not verified".into()));
         }
-        result?;
-        Err(GitError::Unknown("branch deletion not verified".into()))
+        let cleanup = commit::cleanup_ctx(ctx);
+        self.prove_absent(&cleanup, &repo.main, &reference)
+            .await
+            .map_err(|e| {
+                GitError::Unknown(format!(
+                    "git deleted {reference}, but couldn't confirm that it is gone; check it \
+                     with `git show-ref`: {}",
+                    repository::reason(&e)
+                ))
+            })
     }
 
     /// Hold the root write lock until completion. Cancel and await this call; never drop its future.
@@ -439,6 +454,7 @@ impl Git {
         Ok(String::from_utf8_lossy(&hash).trim().to_owned())
     }
 
+    /// `branch` is also `None` if its name is over `MAX_REF_BYTES` (S14).
     pub async fn commit_info(&self, ctx: &GitCtx, wt: &Path) -> Result<CommitInfo, GitError> {
         let author = self
             .optional(ctx, wt, &["var", "GIT_AUTHOR_IDENT"])
@@ -463,7 +479,10 @@ impl Git {
         Ok(CommitInfo {
             author: changes::cut(&author, atrium_protocol::limits::MAX_TEXT_BYTES),
             head: self.head(ctx, wt).await?,
-            branch: self.branch(ctx, wt).await?,
+            branch: self
+                .branch(ctx, wt)
+                .await?
+                .filter(|name| name.len() <= atrium_protocol::limits::MAX_REF_BYTES),
             operation: self.operation(ctx, wt).await?,
             gh_installed,
         })

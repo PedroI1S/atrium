@@ -2,13 +2,14 @@ use crate::{
     Git, GitCtx, GitError,
     changes::{Change, FileState, changes, diff_args, file_state, mode_and_path},
     outcome::End,
-    runner::{Output, args},
+    runner::{Input, Output, args, inherited_path},
     snapshot::{Snapshot, fields, nul_terminated},
 };
 use atrium_protocol::git::CommitRequest;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    io::Write,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -364,14 +365,21 @@ impl Git {
                 pathspecs.extend_from_slice(path);
                 pathspecs.push(0);
             }
-            let file = tempfile::NamedTempFile::new().map_err(GitError::Spawn)?;
-            std::fs::write(file.path(), pathspecs).map_err(GitError::Spawn)?;
-            let mut argv = args(&["commit", "--only", "-F", "-", "--pathspec-file-nul"]);
-            let mut option = std::ffi::OsString::from("--pathspec-from-file=");
-            option.push(file.path());
-            argv.push(option);
-            let message = req.message.as_bytes().to_vec();
-            let (end, output) = self.run_write(ctx, wt, &argv, true, Some(message)).await;
+            // The message takes the only stdin there is.
+            let file = nameless(&pathspecs).map_err(GitError::Spawn)?;
+            let argv = args(&[
+                "commit",
+                "--only",
+                "-F",
+                "-",
+                "--pathspec-file-nul",
+                &format!("--pathspec-from-file={}", inherited_path(&file)),
+            ]);
+            let input = Input {
+                stdin: Some(req.message.as_bytes().to_vec()),
+                file: Some(file),
+            };
+            let (end, output) = self.run_write(ctx, wt, &argv, true, input).await;
             ending = end;
             output
         };
@@ -564,6 +572,17 @@ impl Git {
     }
 }
 
+/// A file with this content and without a name, open only for reading. Nothing
+/// would remove one that a killed daemon leaves in the temp folder, so nothing
+/// is written while it still has its name.
+fn nameless(content: &[u8]) -> std::io::Result<std::fs::File> {
+    let (mut writer, path) = tempfile::NamedTempFile::new()?.into_parts();
+    let reader = std::fs::File::open(&path)?;
+    path.close()?;
+    writer.write_all(content)?;
+    Ok(reader)
+}
+
 fn one_change() -> GitError {
     GitError::Invalid(
         "a file that became a folder, or a folder that became a file, is one change: \
@@ -596,6 +615,17 @@ mod tests {
         ] {
             assert_eq!(named_commit(output.as_bytes()), name, "{output:?}");
         }
+    }
+
+    #[test]
+    fn a_nameless_file_is_read_only() {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let mut file = nameless(b"content").unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 0);
+        assert!(file.write_all(b"other").is_err());
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"content");
     }
 
     #[test]

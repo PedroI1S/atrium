@@ -3,8 +3,10 @@
 //! the pass as a whole.
 
 use atrium_protocol::agent::ToolKind;
+use atrium_protocol::policy::Preset;
 
 use super::*;
+use crate::PolicyVerdict;
 use crate::policy::model::{ComputeBudget, FoldRules, PartOutcome, ProtectedSet, UnitOrigin};
 
 /// The exact model's facts for the unit of the top-level `line` whose first
@@ -1474,4 +1476,844 @@ fn m1_67_r3_a_step_cut_short_lends_nothing_to_the_next() {
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The compute units `f` charges, on a budget it can't spend (issue 48).
+fn i48_cost(f: impl FnOnce(&mut ComputeBudget)) -> u64 {
+    let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+    let before = m.remaining_units();
+    f(&mut m);
+    assert!(!m.is_exhausted());
+    before - m.remaining_units()
+}
+
+/// `expand_unknown_env_cmd` on `argv`: the readings, the payloads, and
+/// whether each list left one out.
+#[allow(clippy::type_complexity)]
+fn i48_expand(
+    argv: &[String],
+    m: &mut ComputeBudget,
+) -> ((Vec<Vec<String>>, bool), (Vec<String>, bool)) {
+    let mut cache = shell::LexCache::default();
+    let (mut readings, mut left_out) = (vec![], false);
+    let r = Some(&mut readings);
+    shell::expand_unknown_env_cmd(argv, true, 0, &mut cache, r, None, &mut left_out, m);
+    let (mut payloads, mut left_out_too) = (vec![], false);
+    let p = Some(&mut payloads);
+    shell::expand_unknown_env_cmd(argv, true, 0, &mut cache, None, p, &mut left_out_too, m);
+    ((readings, left_out), (payloads, left_out_too))
+}
+
+/// `env -Z -S…S` with `s` times `S`, and 20 words of `w` bytes.
+fn i48_env_argv(s: usize, w: usize) -> Vec<String> {
+    let mut argv = vec![
+        "env".to_string(),
+        "-Z".into(),
+        format!("-{}", "S".repeat(s)),
+    ];
+    argv.extend((0..20).map(|_| "a".repeat(w)));
+    argv
+}
+
+/// Issue 48, cost 1: each `S` of a short-option word is a reading, and all
+/// of them have the same words after it. A line twice as long, with twice as
+/// many `S`, costs about twice as much; ten times the `S` before the same
+/// words doesn't cost ten times as much.
+#[test]
+fn i48_the_readings_of_an_env_word_share_the_words_after_it() {
+    let cost = |s, w| {
+        let argv = i48_env_argv(s, w);
+        i48_cost(|m| {
+            i48_expand(&argv, m);
+        })
+    };
+    for (s, w) in [(60, 200), (60, 1_000), (400, 100)] {
+        let (n, two_n) = (cost(s, w), cost(2 * s, 2 * w));
+        assert!(
+            two_n * 10 <= n * 23,
+            "{s} S, words of {w}: {n}, twice: {two_n}"
+        );
+    }
+    let (few, many) = (cost(40, 1_000), cost(400, 1_000));
+    assert!(many <= few * 3, "40 S: {few}, 400 S: {many}");
+}
+
+/// Issue 48, cost 1: the readings and payloads are the ones each `S` and `C`
+/// had with a copy of its own, in the same order, up to `MAX_UNKNOWN_EMIT`.
+#[test]
+fn i48_the_readings_of_an_env_word_are_unchanged() {
+    let words = |s: &str| -> Vec<String> { s.split('_').map(str::to_string).collect() };
+    let mut m = budget();
+    let ((readings, r_out), (payloads, p_out)) = i48_expand(&words("env_-Z_-SxS_a b_it's"), &mut m);
+    assert_eq!(
+        readings,
+        [
+            words("xS_a b_it's"),
+            words("a_b_it's"),
+            words("a b_it's"),
+            words("it's"),
+        ]
+    );
+    assert_eq!(payloads, ["xS 'a b' 'it'\\''s'", "a b 'it'\\''s'"]);
+    assert!(!r_out && !p_out);
+    // `-C`, before a command and before a split string
+    let (_, (payloads, p_out)) = i48_expand(&words("env_-Z_-Cd_-Sls_x"), &mut m);
+    assert_eq!(payloads, ["ls 'x'", "cd 'd' && 'x'", "cd 'd' && ls 'x'"]);
+    assert!(!p_out);
+    // a split string that names `env` again
+    let ((readings, _), (payloads, _)) = i48_expand(&words("env_-Z_-S-Sls_x"), &mut m);
+    assert_eq!(readings, [words("-Sls_x"), words("ls_x"), words("x")]);
+    assert_eq!(payloads, ["-Sls 'x'", "ls 'x'"]);
+    // more than the lists hold: the first 32 readings, and the note that one
+    // was left out
+    let ((readings, r_out), (payloads, p_out)) = i48_expand(&i48_env_argv(60, 3), &mut m);
+    let tail = " 'aaa'".repeat(20);
+    assert_eq!((readings.len(), payloads.len()), (32, 32));
+    for (k, (r, p)) in readings.iter().zip(&payloads).enumerate() {
+        let name = "S".repeat(59 - k);
+        assert_eq!((r[0].as_str(), r.len()), (name.as_str(), 21));
+        assert_eq!(*p, format!("{name}{tail}"));
+    }
+    assert!(r_out && p_out);
+    assert!(!m.is_exhausted());
+    // and the pass finds what one of them runs
+    for (line, id) in [
+        ("env -Z -SaSsudo id", "privilege-escalation"),
+        ("env -Z -SSSS 'sudo id'", "privilege-escalation"),
+        ("env -Z -SSSS 'rm -rf' /", "recursive-delete-outside-cwd"),
+        (
+            "env -Z -CxC / -S 'rm -rf' .",
+            "recursive-delete-outside-cwd",
+        ),
+    ] {
+        assert!(hits(line).contains(&id), "{line}");
+    }
+}
+
+/// Issue 48, cost 2: the list of P1's units is charged as it grows. Its
+/// fifth unit takes room for eight, charged on top of what the unit itself
+/// costs, and a unit the raw text covers takes none.
+#[test]
+fn i48_the_list_of_p1s_units_is_charged_as_it_grows() {
+    // `echo a00; echo a01; …`: each command is 8 bytes, 10 with the `; `
+    let covering: Vec<String> = (0..5).map(|k| format!("echo a{k:02}")).collect();
+    let covering = covering.join("; ");
+    let unit = |k: usize, line: &str| {
+        let argv = vec!["echo".to_string(), format!("a{k:02}")];
+        BestEffortUnit {
+            index: k,
+            raw_argv: argv.clone(),
+            effective_argv: argv,
+            alt_argv: vec![],
+            assignments: vec![],
+            redirects: vec![],
+            pipeline_id: None,
+            piped: false,
+            depth: 0,
+            derived: false,
+            origin: UnitOrigin::ROOT.nest(10 * k, line.len()),
+            tilde: vec![],
+        }
+    };
+    let alloc = |line: &str, n: usize| {
+        let units: Vec<BestEffortUnit> = (0..n).map(|k| unit(k, line)).collect();
+        let mut m = ComputeBudget::new(u64::MAX / 4, usize::MAX / 4);
+        let before = m.remaining_alloc_bytes();
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &units,
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &Hooks::default(),
+            &mut m,
+            &mut out,
+        );
+        assert!(r.is_ok() && out.is_empty());
+        before - m.remaining_alloc_bytes()
+    };
+    let steps = |line: &str| {
+        let (third, fourth, fifth) = (alloc(line, 3), alloc(line, 4), alloc(line, 5));
+        (fourth - third, fifth - fourth)
+    };
+    let (fourth, fifth) = steps("true");
+    let more = fifth.saturating_sub(fourth);
+    assert!(
+        more >= 8 * std::mem::size_of::<shell::Unit>(),
+        "the fifth unit costs {more} bytes more than the fourth"
+    );
+    // the same units, now read in the raw text too: each costs its own copy
+    // and nothing else
+    let (covered, last) = steps(&covering);
+    assert_eq!(covered, last, "a covered unit took room");
+    assert!(covered < fourth, "a covered unit was checked again");
+}
+
+/// The whole policy's verdict on `line`, on a virtual home, in every preset.
+fn i48_verdicts(line: &str) -> Vec<(Preset, PolicyVerdict)> {
+    use crate::PolicyEngine as _;
+    use atrium_protocol::policy::ToolSubject;
+    use std::path::Path;
+
+    let check = atrium_agents::ToolCheck {
+        call_id: None,
+        kind: ToolKind::Execute,
+        name: "Bash".into(),
+        title: None,
+        input: serde_json::json!({ "command": line }),
+        subject: ToolSubject::Command {
+            line: line.into(),
+            cwd: None,
+        },
+        turn: 1,
+    };
+    let thread = atrium_protocol::thread::ThreadId("t1".into());
+    let verdict = |preset| {
+        let input = crate::PolicyInput {
+            check: &check,
+            thread: &thread,
+            provider: atrium_protocol::agent::Provider::Claude,
+            preset,
+            cwd: Path::new("/h/u/proj"),
+            home: Path::new("/h/u"),
+            atrium_data_paths: &[],
+            atrium_protected_paths: &[],
+            resolved_paths: &[],
+            folder: None,
+            git_dirs: &[],
+            workspace_id: None,
+        };
+        crate::policy::DefaultPolicy::new().evaluate(&input, &[])
+    };
+    [
+        Preset::Home,
+        Preset::Careful,
+        Preset::Normal,
+        Preset::Trusted,
+        Preset::FullAccess,
+    ]
+    .into_iter()
+    .map(|p| (p, verdict(p)))
+    .collect()
+}
+
+/// Issue 48 (review round 2): a command behind many `-S` is never allowed
+/// and never an ordinary Ask, whatever hides its name, when the reading that
+/// shows it was left out: it is a hard deny, or it asks as a call that
+/// couldn't be read (`Exhausted`, which asks in every setting and can't be
+/// remembered). The first four lines were allowed under Full Access.
+#[test]
+fn i48_a_command_in_a_reading_left_out_never_passes() {
+    let mut wrong = vec![];
+    let mut check = |line: &str| {
+        let mut m = budget();
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &Hooks::default(),
+            &mut m,
+            &mut out,
+        );
+        let noted = r.is_err()
+            || out.iter().any(|p| {
+                matches!(
+                    p.outcome,
+                    PartOutcome::Exhausted(_) | PartOutcome::HardDenyHit(_)
+                )
+            });
+        if !noted {
+            wrong.push(format!("an ordinary Ask: {line}"));
+        }
+        for (preset, v) in i48_verdicts(line) {
+            if !matches!(v, PolicyVerdict::Ask | PolicyVerdict::HardDeny { .. }) {
+                wrong.push(format!("{v:?} [{preset:?}]: {line}"));
+            }
+        }
+    };
+    // the lines of the review
+    for tail in [
+        r#"-S '-S "sudo id"'"#,
+        r#"'-S "sudo id"'"#,
+        r#"-S '"sudo" id'"#,
+        r"-S 's\udo id'",
+        r#"-S '-S "git push -f"'"#,
+    ] {
+        for n in [16, 17, 29, 32, 40] {
+            check(&format!("env {} {tail}", "-S".repeat(n)));
+        }
+    }
+    // other ways to hide a name, where the splices and the lists run out
+    for tail in [
+        // quotes inside a name, the other kind too
+        r#"-S 's"ud"o id'"#,
+        r#"-S "s'ud'o id""#,
+        // the escapes of `env -S`: a space, a tab, the end of the text, a
+        // variable that is empty, a comment
+        r"-S '\_sudo id'",
+        r"-S 'sudo\_id'",
+        r"-S '\tsudo\tid'",
+        r"-S 'sudo id\c'",
+        "-S 's${NOPE}udo id'",
+        "-S 'sudo id #'",
+        // an option in front of the name, with no quote at all
+        "-S '-Ssudo id'",
+        "-S '--split-string=sudo id'",
+        "-S '--spl=-Ssudo id'",
+        // another command that takes a text
+        "script f -c 'sudo id'",
+        "-S 'script -csudo f'",
+        "-S 'script -c (sudo) f'",
+        // commands that `dev`'s names don't list, seen only as a whole unit
+        "-S 'grep -f../.npmrc x'",
+        "-S 'tar -cf/dev/sda x'",
+        "-S 'launchctl bootout gui/501/x'",
+    ] {
+        for n in [17, 32] {
+            check(&format!("env {} {tail}", "-S".repeat(n)));
+        }
+    }
+    // readings left out for the number of words, not of `-S`
+    let many = (0..25)
+        .map(|k| format!("w{k}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for tail in [
+        "'sudo id'",
+        "'x;sudo id'",
+        "-psudo",
+        "--foo=sudo",
+        // what `env` reads again, by itself: in a cluster, and by a prefix
+        "-S x",
+        "-C d",
+        "--split-string x",
+        "--spl x",
+        "--chdir d",
+        "--ch d",
+    ] {
+        check(&format!("env -Z {many} {tail}"));
+    }
+    // an option behind the `=` of another one (review round 3)
+    for line in [
+        "script Z --quiet=-csudo f",
+        "script Z --quiet=--command=sudo f",
+        "script Z --quiet=--c=sudo f",
+        "flock Z --shared=-csudo f",
+    ] {
+        check(&line.replace(" Z", &" -Z".repeat(25)));
+    }
+    // `env` named by a substitution behind the 12 wrappers that are read
+    // through: only its own readings show what it runs (review round 3)
+    for n in [16, 17, 32, 40] {
+        let wrappers = "nohup ".repeat(12);
+        let s = "-S".repeat(n);
+        check(&format!(r#"{wrappers}$(which env) {s} -S '-S "sudo id"'"#));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // plain words hide nothing: many of them still run under Full Access,
+    // the value of a long option or of an assignment included
+    let line = format!(
+        "env -Z {many} -n 5 -j8 --color=no --message=text --env=A=1 \
+         CFLAGS=-O2 CFLAGS=-Wall ./a/b.txt x=1 make"
+    );
+    for (preset, v) in i48_verdicts(&line) {
+        let allowed = matches!(v, PolicyVerdict::Allow { .. });
+        assert_eq!(allowed, preset == Preset::FullAccess, "{v:?} [{preset:?}]");
+    }
+}
+
+/// Issue 48 (review round 3): the commands on the way through the wrappers
+/// are noted as left out when an `env` didn't fit in `MAX_STEPS`, not when
+/// they just fit: with one left out the line asks under Full Access too.
+#[test]
+fn i48_steps_are_noted_only_when_one_is_left_out() {
+    // each `-Z` may take the text after it, so every text is the command of
+    // one reading. They make 1 + 5 * 11 steps, and the words at the end one
+    // each. The words that may start a command add 5 more, the last one an
+    // `env` that no other list has. (With `-S` for the long name the steps are
+    // the same, but the gate denies the line as too large to check.)
+    let text = |n, command| format!(" -Z '--split-string={}{command}'", "nohup ".repeat(n));
+    let start = ["x1", "x2", "x3", "x4"].map(|x| text(11, x)).concat();
+    for (end, left_out) in [
+        ("nohup nohup x6", false),      // 64 steps
+        ("nohup nohup nohup x6", true), // 65
+    ] {
+        let line = format!("env{start}{} {end}", text(12, "env x5"));
+        let mut m = budget();
+        let l = shell::lex(&line, &mut m);
+        assert!(!m.is_exhausted(), "{end}");
+        let noted = l.unbounded_unknown_words.len();
+        assert_eq!(noted, usize::from(left_out), "{end}");
+        for (preset, v) in i48_verdicts(&line) {
+            let ok = if preset == Preset::FullAccess && !left_out {
+                matches!(v, PolicyVerdict::Allow { .. })
+            } else {
+                matches!(v, PolicyVerdict::Ask)
+            };
+            assert!(ok, "{end} [{preset:?}]: {v:?}");
+        }
+    }
+}
+
+/// Issue 48 (review round 5): once the list of steps is full, only a new
+/// `env` step is left out, not one that is kept already.
+#[test]
+fn i48_a_repeated_step_is_not_left_out() {
+    let step = |first: &str, n: usize| vec![first.to_string(), format!("x{n}")];
+    let mut m = budget();
+    let mut steps = shell::Steps::default();
+    for n in 0..shell::MAX_STEPS {
+        let s = step("env", n);
+        assert!(steps.takes(&s, &mut m), "{s:?}");
+        steps.kept.push(s);
+    }
+    for (s, left_out) in [
+        (step("env", 0), false),
+        (step("env", shell::MAX_STEPS - 1), false),
+        // a new one, but never read any further
+        (step("nohup", shell::MAX_STEPS), false),
+        (step("env", shell::MAX_STEPS), true),
+    ] {
+        assert!(!steps.takes(&s, &mut m), "{s:?}");
+        assert_eq!(steps.left_out, left_out, "{s:?}");
+    }
+    // (a spent budget would call every step a repeated one)
+    assert!(!m.is_exhausted());
+}
+
+/// Issue 48 (round 3): when no reading was left out, the check for hidden
+/// commands costs nothing. The lexer charges at most what it did before that
+/// check (the numbers, measured on the commit before it), and the check of
+/// the words left doesn't run.
+#[test]
+fn i48_a_line_with_nothing_left_out_costs_what_it_did() {
+    use std::path::Path;
+
+    let (home, cwd) = (Path::new("/h/u"), Path::new("/h/u/proj"));
+    let long = format!("A={}", "a".repeat(120_000));
+    let left_out = (0..25)
+        .map(|k| format!("w{k}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (line, before) in [
+        (
+            format!("env -Z {long} --chdir=/d; ls x"),
+            Some((4_329_042, 2_646_525)),
+        ),
+        (
+            format!("env -Z {long} --chdir /d; ls x"),
+            Some((4_453_751, 2_771_360)),
+        ),
+        (
+            format!("env -Z --chdir /d {long}; ls x"),
+            Some((11_774_045, 7_931_798)),
+        ),
+        // here the check does run
+        (format!("env -Z {left_out}"), None),
+    ] {
+        let shown = &line[line.len() - 20..];
+        let mut m = budget();
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        let l = shell::lex(&line, &mut m);
+        assert!(!m.is_exhausted(), "{shown}");
+        assert_eq!(
+            l.unbounded_unknown_words.is_empty(),
+            before.is_some(),
+            "{shown}"
+        );
+        if let Some((u, a)) = before {
+            let units = units - m.remaining_units();
+            let alloc = alloc - m.remaining_alloc_bytes();
+            assert!(units <= u && alloc <= a, "{shown}: {units}, {alloc}");
+        }
+
+        let s = deny::Sensitive::new(&protected(), &mut budget());
+        let charged = |unknown| {
+            let mut m = budget();
+            let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+            deny::lex_line(&line, cwd, unknown, true, &mut m);
+            assert!(!m.is_exhausted(), "{shown}");
+            (
+                units - m.remaining_units(),
+                alloc - m.remaining_alloc_bytes(),
+            )
+        };
+        let (with, without) = (charged(Some((home, &s))), charged(None));
+        assert_eq!(with == without, before.is_some(), "{shown}");
+    }
+}
+
+/// Issue 48 (review round 1): the empty reading of a wrapper with no command
+/// (`nohup`, `exec`) takes none of the `MAX_UNKNOWN_EMIT` places and isn't
+/// noted as left out, as before. The line then asks everywhere from the first
+/// reading that is left out, not one sooner.
+#[test]
+fn i48_an_empty_reading_takes_no_place_at_the_limit() {
+    for wrapper in ["nohup", "exec"] {
+        // `s` readings from the `S`s and one of the wrapper alone: 31, 32
+        // and 33 of them
+        for (s, left_out) in [(30, false), (31, false), (32, true)] {
+            let line = format!("env -Z -{} git {wrapper}", "S".repeat(s));
+            let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+            let mut m = budget();
+            let ((readings, r_out), (payloads, p_out)) = i48_expand(&argv, &mut m);
+            assert!(!m.is_exhausted());
+            assert_eq!((readings.len(), r_out), ((s + 1).min(32), left_out));
+            assert!(readings.iter().all(|r| !r.is_empty()), "{line}");
+            assert_eq!((payloads.len(), p_out), (s, false), "{line}");
+            for (preset, v) in i48_verdicts(&line) {
+                let ok = if preset == Preset::FullAccess && !left_out {
+                    matches!(v, PolicyVerdict::Allow { .. })
+                } else {
+                    matches!(v, PolicyVerdict::Ask)
+                };
+                assert!(ok, "{line} [{preset:?}]: {v:?}");
+            }
+        }
+    }
+}
+
+/// Issue 48 (review round 1): the words between a `-C` value and the command
+/// it is for are in no payload, so they aren't quoted; without a command
+/// nothing is.
+#[test]
+fn i48_words_in_no_payload_are_not_quoted() {
+    const LONG: usize = 100_000;
+    let option = format!("-{}", "a".repeat(LONG));
+    let assignment = format!("A={}", "a".repeat(LONG));
+    for (skipped, command) in [
+        (vec![option.as_str()], None),
+        (vec![option.as_str()], Some("ls")),
+        (vec!["--", assignment.as_str()], None),
+        (vec!["--", assignment.as_str()], Some("ls")),
+    ] {
+        let mut argv = vec!["env", "-Z", "-C/d"];
+        argv.extend(skipped);
+        argv.extend(command);
+        let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+        let mut m = budget();
+        let (units, alloc) = (m.remaining_units(), m.remaining_alloc_bytes());
+        let mut cache = shell::LexCache::default();
+        let (mut payloads, mut left_out) = (vec![], false);
+        let p = Some(&mut payloads);
+        shell::expand_unknown_env_cmd(&argv, true, 0, &mut cache, None, p, &mut left_out, &mut m);
+        let want: &[&str] = command.map_or(&[], |_| &["cd '/d' && 'ls'"]);
+        assert_eq!(payloads, want);
+        assert!(!left_out && !m.is_exhausted());
+        // each word is read once
+        let units = units - m.remaining_units();
+        assert!(units < 2 * LONG as u64, "{units} units");
+        let alloc = alloc - m.remaining_alloc_bytes();
+        assert!(alloc < 4_096, "{alloc} bytes");
+    }
+
+    // So a line keeps its hard denies near the end of the budget. The same
+    // words with `-C` last have nothing after it to quote on any reading:
+    // the memory that line takes, and less than one quoted copy more (5
+    // bytes for each), is enough.
+    const WORD: usize = 20_000;
+    let word = format!("A={}", "a".repeat(WORD));
+    let run = |line: &str, at: usize, hook: Option<&str>, limit: usize| {
+        let mut hooks = Hooks::default();
+        if let Some(path) = hook {
+            // P2's reading of the value in `-cf/dev/sda`
+            let value = WordHook {
+                value_flag: vec![path.into()],
+                ..WordHook::default()
+            };
+            let argv: Vec<&str> = line[at..].split(' ').collect();
+            exact_at(
+                &mut hooks,
+                line,
+                at,
+                &argv,
+                vec![WordHook::default(), value],
+            );
+        }
+        let mut m = ComputeBudget::new(u64::MAX / 4, limit);
+        let mut out = vec![];
+        let r = check_command(
+            &[line.to_string()],
+            &[],
+            b"/h/u",
+            ToolKind::Execute,
+            &protected(),
+            &hooks,
+            &mut m,
+            &mut out,
+        );
+        let ids: Vec<&str> = out
+            .iter()
+            .filter_map(|p| match &p.outcome {
+                PartOutcome::HardDenyHit(h) => h.hard_deny_id,
+                _ => None,
+            })
+            .collect();
+        (ids, r.is_ok(), limit - m.remaining_alloc_bytes())
+    };
+    for (tail, hook, id) in [
+        ("tar -cf/dev/sda", Some("/dev/sda"), "disk-wipe"),
+        // read as a path only here, not on M1-67's reserve
+        ("grep -f.npmrc x", None, "credential-read"),
+    ] {
+        let last = format!("env -Z {word} -C/d; ");
+        let first = format!("env -Z -C/d {word}; ");
+        let at = last.len();
+        let (ids, whole, taken) = run(&format!("{last}{tail}"), at, hook, usize::MAX / 4);
+        assert!(whole && ids.contains(&id), "{tail}: {ids:?}");
+        let (ids, whole, _) = run(&format!("{first}{tail}"), at, hook, taken + 3 * WORD);
+        assert!(whole && ids.contains(&id), "{tail}: {ids:?}");
+    }
+}
+
+/// Whether `text` holds a private `~/.ssh/` name, as `raw_hit` read it before
+/// issue 48: the rest of the text again after each match.
+fn i48_ssh_before(text: &str) -> bool {
+    let private = |name: &str| {
+        !name.is_empty()
+            && !(name.ends_with(".pub")
+                || name.starts_with("known_hosts")
+                || name == "config"
+                || name == "authorized_keys")
+    };
+    let t: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+        .collect();
+    ["~/.ssh/", "$home/.ssh/", "${home}/.ssh/", "/h/u/.ssh/"]
+        .into_iter()
+        .any(|anchor| {
+            let mut rest = t.as_str();
+            while let Some(i) = rest.find(anchor) {
+                rest = &rest[i + anchor.len()..];
+                let end = |more: bool| {
+                    rest.find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, ';' | '|' | '&' | ')' | '`')
+                            || (more && matches!(c, '<' | '>' | '('))
+                    })
+                    .unwrap_or(rest.len())
+                };
+                if private(&rest[..end(false)]) || private(&rest[..end(true)]) {
+                    return true;
+                }
+            }
+            false
+        })
+}
+
+/// `raw_pipe_to_shell` as it was before issue 48.
+fn i48_pipe_before(text: &str) -> bool {
+    let mut m = budget();
+    let l = text.to_lowercase();
+    ["curl", "wget"].into_iter().any(|dl| {
+        let mut rest = l.as_str();
+        while let Some(i) = rest.find(dl) {
+            rest = &rest[i + dl.len()..];
+            let seg = rest.split([';', '\n', '&']).next().unwrap_or("");
+            if let Some((_, after)) = seg.split_once('|') {
+                let w = deny::raw_words(after, &mut m);
+                if deny::reads_stdin_as_code(&shell::unwrap(&w, &mut m), &mut m) {
+                    return true;
+                }
+            }
+        }
+        assert!(!m.is_exhausted());
+        false
+    })
+}
+
+/// Every text of `n` of the `tokens`, in every order.
+fn i48_texts(tokens: &[&str], n: usize) -> Vec<String> {
+    (0..n).fold(vec![String::new()], |texts, _| {
+        texts
+            .iter()
+            .flat_map(|t| tokens.iter().map(move |k| format!("{t}{k}")))
+            .collect()
+    })
+}
+
+/// Issue 48, cost 3: the names after `~/.ssh/` are read once, and each text
+/// gets the answer it had: a key first, last, in the middle, inside another
+/// name and repeated, beside names that aren't keys.
+#[test]
+fn i48_repeated_ssh_names_are_read_once() {
+    let mut m = budget();
+    let s = deny::Sensitive::new(&protected(), &mut m);
+    let read = |t: &str| {
+        let mut m = budget();
+        let hit = s.raw_hit_outside(t, &[], &mut m);
+        assert!(!m.is_exhausted());
+        hit
+    };
+    let public = "~/.ssh/id_rsa.pub ";
+    for (text, key) in [
+        (public.repeat(50), false),
+        (format!("~/.ssh/id_rsa {}", public.repeat(50)), true),
+        (format!("{}~/.ssh/id_rsa", public.repeat(50)), true),
+        (format!("{0}~/.ssh/id_rsa {0}", public.repeat(50)), true),
+        // names inside one word
+        ("~/.ssh/id_rsa~/.ssh/id_rsa.pub".into(), false),
+        ("~/.ssh/id_rsa.pub~/.ssh/id_rsa".into(), true),
+        ("~/.ssh/config~/.ssh/config".into(), true),
+        ("~/.ssh/known_hosts~/.ssh/id_rsa".into(), true),
+        ("~/.ssh/~/.ssh/config".into(), true),
+        ("~/.ssh/a.pub<~/.ssh/b.pub".into(), false),
+        ("~/.ssh/a<~/.ssh/b.pub".into(), true),
+        ("~/.ssh/config ~/.ssh/known_hosts.old ~/.ssh/".into(), false),
+        (
+            "$HOME/.ssh/x.pub ${HOME}/.ssh/x.pub /h/u/.ssh/x".into(),
+            true,
+        ),
+    ] {
+        assert_eq!(read(&text).is_some(), key, "{text}");
+        assert_eq!(i48_ssh_before(&text), key, "{text}");
+    }
+    let tokens = [
+        "~/.ssh/",
+        "${HOME}/.ssh/",
+        "/h/u/.ssh/",
+        "id_rsa",
+        ".pub",
+        "config",
+        "known_hosts",
+        " ",
+        ";",
+        ")",
+        "<",
+        "'",
+        "é",
+    ];
+    for t in i48_texts(&tokens, 4) {
+        assert_eq!(read(&t).is_some(), i48_ssh_before(&t), "{t:?}");
+    }
+    for unit in ["cat ~/.ssh/id_rsa.pub; ", "~/.ssh/id_rsa.pub"] {
+        let cost =
+            |n: usize| i48_cost(|m| assert!(s.raw_hit_outside(&unit.repeat(n), &[], m).is_none()));
+        let (n, two_n) = (cost(700), cost(1_400));
+        assert!(two_n * 10 <= n * 21, "{unit:?}: {n}, twice: {two_n}");
+    }
+}
+
+/// D-210 beside issue 48: with pattern words the names are counted, all of
+/// them, and a key named more often than the patterns name it is a hit.
+#[test]
+fn i48_ssh_names_beside_patterns_are_still_counted() {
+    let mut m = budget();
+    let s = deny::Sensitive::new(&protected(), &mut m);
+    let pattern = ["~/.ssh/id_rsa".to_string()];
+    for (text, hit) in [
+        ("grep '~/.ssh/id_rsa' f", false),
+        ("grep '~/.ssh/id_rsa' ~/.ssh/id_rsa.pub", false),
+        ("grep '~/.ssh/id_rsa' ~/.ssh/id_rsa", true),
+        ("grep '~/.ssh/id_rsa' ~/.ssh/id_rsa.pub ~/.ssh/id_rsa", true),
+    ] {
+        let found = s.raw_hit_outside(text, &pattern, &mut m);
+        assert_eq!(found.is_some(), hit, "{text}");
+    }
+    assert!(!m.is_exhausted());
+}
+
+/// Issue 48, cost 4: the text is read once for all the `curl`s and `wget`s
+/// in it, and each text gets the answer it had.
+#[test]
+fn i48_repeated_downloads_are_read_once() {
+    let read = |t: &str| {
+        let mut m = budget();
+        let hit = deny::raw_pipe_to_shell(t, &mut m);
+        assert!(!m.is_exhausted());
+        hit
+    };
+    let plain = "curl x | jq .; ";
+    for (text, runs) in [
+        (plain.repeat(50), false),
+        (format!("curl x | sh; {}", plain.repeat(50)), true),
+        (format!("{}wget x | sh", plain.repeat(50)), true),
+        (format!("{0}curl x | sh; {0}", plain.repeat(50)), true),
+        // names that share a pipe, and pipes that share a segment
+        ("curl curl wget | sh".into(), true),
+        ("curl x | wget y | sh".into(), true),
+        ("curl x | jq . | sh".into(), false),
+        ("curl x; y | sh".into(), false),
+        ("curl x || sh".into(), false),
+        ("sh | curl x".into(), false),
+        ("curl|curl|/bin/sh".into(), true),
+        ("curl|sh|curl".into(), false),
+        ("curl x | curl y | python3".into(), true),
+        ("curl x | 'curl | sh' | bash -s".into(), false),
+    ] {
+        assert_eq!(read(&text), runs, "{text}");
+        assert_eq!(i48_pipe_before(&text), runs, "{text}");
+    }
+    let tokens = [
+        "curl", "wget ", "|", " | ", ";", " ", "sh", "/bin/", "env ", "-s", "jq", "'", "$(", "`",
+        "é",
+    ];
+    for t in i48_texts(&tokens, 4) {
+        for t in [format!("curl {t}"), format!("curl|{t}|sh")] {
+            assert_eq!(read(&t), i48_pipe_before(&t), "{t:?}");
+        }
+    }
+    for unit in ["curl x; ", "wget x ", "curl x | jq . | ", "curl|"] {
+        let cost = |n: usize| i48_cost(|m| assert!(!deny::raw_pipe_to_shell(&unit.repeat(n), m)));
+        let (n, two_n) = (cost(700), cost(1_400));
+        assert!(two_n * 10 <= n * 21, "{unit:?}: {n}, twice: {two_n}");
+    }
+}
+
+/// Issue 48, cost 4: a command is settled by its name only when none of its
+/// arguments can make it run its stdin. Every name the checks know, and some
+/// they don't, before every kind of argument, read as before.
+#[test]
+fn i48_a_name_settles_a_pipe_only_when_no_argument_matters() {
+    let names = "{ } ! do then else elif if while until coproc time nohup builtin command setsid \
+        unbuffer caffeinate sandbox-exec exec nice ionice stdbuf xargs busybox toybox timeout chrt \
+        taskset arch chroot flock script env at batch crontab make gmake source . eval sh bash zsh \
+        dash ksh fish ash csh tcsh mksh yash rbash posh elvish xonsh python python3 python3.12|x \
+        perl ruby node deno bun php lua osascript pwsh $SHELL ${BASH} $0 $X `x` $(which sh) \
+        $(which env) sudo jq tee cat s\\h 'sh' ſh";
+    let args = [
+        "",
+        " sh",
+        " f",
+        " -",
+        " -s",
+        " f -s",
+        " -c bash",
+        " -c 'jq .'",
+        " -f -",
+        " -f f",
+        " -x",
+        " 5 sh",
+        " l sh",
+        " l python3 f",
+        " -i sh",
+        " -p x sh",
+        " /dev/stdin",
+        " -u root",
+        " -e x",
+        " | sh",
+        " | f -s",
+    ];
+    let mut m = budget();
+    let mut hits = 0;
+    // (`$(which sh)` is one word here)
+    for name in deny::raw_words(names, &mut m) {
+        for arg in args {
+            for path in ["", "/usr/bin/"] {
+                let t = format!("curl x | {path}{name}{arg}");
+                let before = i48_pipe_before(&t);
+                assert_eq!(deny::raw_pipe_to_shell(&t, &mut m), before, "{t}");
+                hits += usize::from(before);
+            }
+        }
+    }
+    assert!(!m.is_exhausted());
+    assert!(hits > 500, "{hits}");
 }

@@ -1,0 +1,24 @@
+# issue82-old-socket-file review, round 2 (Neon)
+
+## Verdict
+
+**approve** — Both round 1 findings are fixed cleanly, all 7 rework checks pass, and no new findings remain.
+
+## Findings
+
+None.
+
+## Already on dev
+
+- [server.rs](../../../crates/atrium-daemon/src/server.rs#L126-L143): `without_place` does not notice peer EOF while awaiting `slots.acquire_owned()` for up to `APP_PLACE_WAIT` (6 s) — tracked separately as issue #116; this change no longer probes a pre-existing full daemon.
+- [lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L462) and [lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L502): `std::thread::sleep(POLL_INTERVAL)` sleeps a full 10 ms regardless of remaining time before `deadline`, so `spawn_detached_wait` can overshoot `startup_wait` by up to `POLL_INTERVAL` (plus one `listens` call if it runs just before `deadline`).
+
+## Checked and fine
+
+- **Round 1 findings & pre-spawn `other` ([lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L426-L428)):** Initializing `other = socket_file(ready)` before `cmd.spawn()` prevents probing any pre-existing (possibly full) daemon. `atriumd` unlinks the stale socket under `InstanceLock::acquire` ([lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L232)) and binds a new socket in `server::bind` ([server.rs](../../../crates/atrium-daemon/src/server.rs#L45-L49)) after SQLite open and recovery, so `ctime` advances (and any poll in the gap clears `other`) and a normal start is not hidden; in the degenerate inode-reuse + identical-`ctime` case it would only wait to `startup_wait` and return `Ok`, as noted in the handoff. Nothing else `chmod`s a running socket: the only `set_permissions` is in `server::bind` before `server::serve` starts, so a daemon caught between `bind` and `chmod` is not full yet.
+- **`Listener::Unnamed` ([lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L317-L344)):** A normal `atriumd` start cannot be misclassified as `Unnamed`: before `listen()` connect returns `ECONNREFUSED` (`Nobody`, retried); after `listen()`, both Linux (`SO_PEERCRED`) and macOS (`LOCAL_PEERPID`) report the listener's pid before `accept()`, and a fresh `atriumd` has free slots and waits `HELLO_TIMEOUT` (5 s) rather than closing before `peer_cred()`.
+- **`file.is_none()` in `listens` ([lifecycle.rs](../../../crates/atrium-host/src/lifecycle.rs#L369-L386)):** All `(file, *other)` states behave right: missing file clears `*other` and short-circuits on `None == None` without connecting; unchanged `Some` file short-circuits; a new `Some` file probes once and caches both `Process(other_pid)` and `Unnamed` while leaving `Nobody` uncached so pre-`listen` retries work.
+- **Client `Ended::Absent` / `Ended::Unreachable` ([connection.rs](../../../crates/atrium-client/src/connection.rs#L123-L157), [connection.rs](../../../crates/atrium-client/src/connection.rs#L274-L286), [connection.rs](../../../crates/atrium-client/src/connection.rs#L340-L456)):** Every producer and every `match` on `Ended` is sorted correctly (`Missing` and non-`WouldBlock` connect errors → `Absent`; `WouldBlock`, `NotConnected` in `same_user`, `CheckError::Gone`, write/read handshake failures, and `TOO_MANY_CLIENTS` → `Unreachable`). A final start error that passes once because `listened` was true is always shown on the next scheduled start (`starts(attempt)`: 0.75 s after attempt 1, up to 20 s after prolonged retries), matching point 3 of [issue82-old-socket-file.md](../../../docs/agents/briefs/issue82-old-socket-file.md) and the handoff's numbers.
+- **Client fallback `UnixStream::connect` ([connection.rs](../../../crates/atrium-client/src/connection.rs#L156)):** Only runs when `listened == false` (nobody listened on the attempt immediately before the start) and the start failed for a non-lock, non-`InvalidInput` reason, so it cannot hit an already-running full daemon on Linux or a non-hung full daemon on macOS.
+- **Tests ([lifecycle.rs](../../../crates/atrium-host/tests/lifecycle.rs#L495-L706), [socket.rs](../../../crates/atrium-client/tests/socket.rs#L566-L685)):** All host and client tests verify what they claim, fail under the handoff's listed mutations, clean up temp dirs and child processes on exit/panic, and cannot fail spuriously on a slow/busy machine on Linux or macOS (`another_daemon_that_closes_at_once_is_asked_once` only uses its 50 ms sleep to assert no second connection arrives, and its `yield_now()` loop is bounded by `PATIENCE` = 60 s).
+- **Linux, warnings, handoff & owned paths:** All types (`MetadataExt::dev/ino/ctime/ctime_nsec`, `UCred::pid()`, `WouldBlock`), imports, and matches compile cleanly under `-D warnings` on both macOS and Linux; no public signature changed; comments and [issue82-old-socket-file.md](../../../docs/agents/handoffs/issue82-old-socket-file.md) match the code; worker commits touch only the brief's owned paths.

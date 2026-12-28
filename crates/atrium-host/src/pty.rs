@@ -87,15 +87,18 @@
 //!   more (`is_taken`). It doesn't depend on how busy the system is, nor on
 //!   what `/proc` shows.
 //! - **macOS** has no such question. There it is a list of all processes, each
-//!   of which had been found outside the session before the list was made
-//!   (`look_at_all`). **One known limit (CR-35, accepted in D-256):** a close
-//!   can very rarely answer `Verified` while a process is left, if one thread
-//!   of a process is inside `fork` while another calls `setsid` or exits, and
-//!   that `fork` outlasts every look at the process list. The child then
-//!   appears in the session later. Nothing is signalled wrongly.
+//!   of which was never in the session, or had been found outside before the
+//!   list was made (`look_at_all`). **Two known limits:** very rarely the
+//!   answer is `Verified` while a process is left, if a system call outlasts
+//!   every look at the list. Nothing is signalled wrongly. That call is
+//!   - a `fork` during which another thread of the process calls `setsid` or
+//!     exits (CR-35, accepted in D-256): the child appears in the session later;
+//!   - a `setpgid` for a process, by itself or its parent, or its own `exec`,
+//!     during which it calls `setsid`: that is undone, and it is back in the
+//!     session.
 
 #[cfg(any(target_os = "macos", test))]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -332,10 +335,15 @@ impl Pty {
     /// system call that blocks, which can't be interrupted (reading one entry
     /// of `/proc`, or listing the processes on macOS).
     ///
-    /// **One known limit on macOS (CR-35, D-256):** a close can very rarely
-    /// answer `Verified` while a process is left, if one thread of a process is
-    /// inside `fork` while another calls `setsid` or exits, and that `fork`
-    /// outlasts every look at the process list.
+    /// **Two known limits on macOS:** very rarely it answers `Verified` while a
+    /// process is left, if a `fork` (CR-35, D-256), or a `setpgid` or `exec`
+    /// that undoes a `setsid`, outlasts every look at the process list. See the
+    /// module's "What `Verified` rests on".
+    ///
+    /// A build that goes on meanwhile doesn't normally keep it from `Verified`.
+    /// On macOS time can still run out if the machine is heavily loaded, or if
+    /// processes start all the time that call `setsid` or are another user's
+    /// (under Rosetta: any processes).
     ///
     /// Once polled it runs to the end, even if the future is dropped. Calling
     /// it again is safe: it returns `Verified` at once after a verified close,
@@ -1027,13 +1035,25 @@ impl Deadline {
 struct Session<'a> {
     sid: u32,
     leader: Leader<'a>,
+    /// The [`Unique::id`] of the shell, if it was still there to be asked. It
+    /// stays true after the leader has been let go.
     #[cfg(target_os = "macos")]
-    outside: HashMap<u32, u64>,
+    leader_id: Option<u64>,
+    /// Who was found outside by the looks so far.
+    #[cfg(target_os = "macos")]
+    outside: HashMap<u32, Outsider>,
 }
 
 impl<'a> Session<'a> {
     fn new(sid: u32, leader: Leader<'a>) -> Self {
+        #[cfg(target_os = "macos")]
+        let handle = match &leader {
+            Leader::Own(shell) => shell.handle.as_ref(),
+            Leader::Recorded { pin, .. } => pin.as_ref(),
+        };
         Self {
+            #[cfg(target_os = "macos")]
+            leader_id: handle.map(|handle| handle.id),
             sid,
             leader,
             #[cfg(target_os = "macos")]
@@ -1227,7 +1247,8 @@ impl Session<'_> {
             }
         };
         let sid = self.sid;
-        let mut look = look_at_all(&mut System { sid, until }, &mut self.outside, except, until)?;
+        let mut system = System::new(Xnu, sid, self.leader_id, until);
+        let mut look = look_at_all(&mut system, &mut self.outside, except, until)?;
         look.members.sort_by_key(|member| member.pid != self.sid);
         let first = look.members.first();
         if shell_runs && first.is_none_or(|first| first.pid != self.sid) {
@@ -1616,7 +1637,7 @@ impl Process {
     fn is(&self, member: &Member, sid: u32, until: Deadline) -> bool {
         self.id == member.born
             && matches!(
-                look_at_process(member.pid, sid, until),
+                look_at_process(&mut Xnu, member.pid, sid, None, until),
                 Ok(Seen::Member(now)) if now.born == member.born
             )
     }
@@ -1838,18 +1859,35 @@ fn session_members(sid: u32, until: Deadline) -> io::Result<Vec<Member>> {
 enum Seen {
     /// In the session.
     Member(Member),
-    /// The process with this [`Unique::id`] is in another session, or has
-    /// exited and starts nothing any more. Either stays so.
+    /// The process with this [`Unique::id`] isn't in the session and never was.
+    Never(u64),
+    /// It leads another session now. It may have been a member until a moment
+    /// ago, and left with `setsid`.
     Outside(u64),
+    /// It has exited and starts nothing any more, and it may have been a
+    /// member.
+    Exited(u64),
     /// Gone, or on its way: whose it was can't be told any more.
     Vanished,
     /// There, but the system won't say whose it is. Looking again won't help.
     Refused,
 }
 
+/// A process that was found not to be a member.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy)]
+struct Outsider {
+    /// [`Unique::id`].
+    id: u64,
+    /// It was never a member ([`Seen::Never`]) or has exited, so it needn't be
+    /// looked at again.
+    for_good: bool,
+}
+
 /// The pids of all processes.
 #[cfg(any(target_os = "macos", test))]
 struct Listing {
+    /// Best first those that will be gone soonest.
     pids: Vec<u32>,
     /// Every process that was there at the moment of the list is in it.
     whole: bool,
@@ -1863,68 +1901,109 @@ trait Processes {
     /// The [`Unique::id`] of whoever has `pid` now, also if it has exited.
     fn id(&mut self, pid: u32) -> io::Result<Option<u64>>;
     fn look_at(&mut self, pid: u32) -> io::Result<Seen>;
+    /// Whether process `id`, which was just seen with `pid`, had it already at
+    /// the moment of the last list. No if that can't be told.
+    fn was_listed(&mut self, pid: u32, id: u64) -> io::Result<bool>;
 }
 
 /// Looks at every process until no member can have been missed. `except` is
 /// the pid of a leader that starts nothing. For macOS, where a list is one
 /// moment's and nothing better is known; compiled elsewhere for its tests.
 ///
-/// **A whole list is proof if every process in it had been found outside the
-/// session before the list was made.** No process can join a session, so each
-/// was still outside at the moment of the list, and there was no other. Then
-/// the session had no member, and without one it gets no new one.
+/// **A whole list is proof if every process in it was outside the session at
+/// the moment of the list.** Then the session had no member, and without one
+/// it gets no new one. Two things show that about a process:
 ///
-/// Finding a process outside *after* the list says nothing about the moment of
-/// the list: a member may have started another process and then left with
-/// `setsid`, or exited. So whoever is new in a list is looked at, and then
-/// there is another list. That the process in the later list is the one that
-/// was looked at, and not a later one with its pid, is asked after the list.
+/// - **It was never a member** ([`Seen::Never`]; [`look_at_process`] says how
+///   that is known). It doesn't matter when this is found out, so it can be
+///   after the list. It must be the process that was listed, though, and not a
+///   later one with its pid: that one says nothing about a member that had the
+///   pid before ([`Processes::was_listed`]).
+/// - **It had been found outside before the list was made,** and it is the same
+///   process now. If it only leads another session, it must still do so.
 ///
-/// Two things limit it:
-/// - Where others start short-lived processes without a pause, every round can
-///   have a new one or lose one, and a close can be late or unverified. The
-///   time that counts is short, though: from the last look at a new process to
-///   the next list.
-/// - A process becomes visible only at the end of `fork`, but gets its parent's
-///   session earlier. If another thread of the parent calls `setsid` or `exit`
-///   in between, the parent is outside and the child isn't in any list yet.
-///   This function then says empty if the `fork` lasts until after the list
-///   that it takes for proof (CR-35).
+/// Any other process that is found outside *after* the list says nothing about
+/// the moment of the list: a member may have started another process and then
+/// left with `setsid`, or exited. So then there is another list.
+///
+/// During a build nearly every list has new processes. Most were never members.
+/// Another list is needed for those that are gone before they are looked at,
+/// that lead a session, that have exited and leave nobody in their group to
+/// ask, or whose start isn't told (another user's, and all under Rosetta). New
+/// processes are looked at first, so that few are gone. A round takes about a
+/// millisecond, so there is normally time for hundreds.
+///
+/// It wrongly says empty if one of these system calls outlasts every look:
+/// - **`fork`** (CR-35). The child gets its parent's session early, but is in no
+///   list until the end. If another thread of the parent calls `setsid` or
+///   `exit` in between, nobody is seen in the session.
+/// - **`setpgid`** for a process, by itself or its parent, **or its own `exec`**,
+///   if it calls `setsid` meanwhile. That is undone: the process is back in the
+///   old session. So a leader is looked at after each list, not only once.
 ///
 /// An error if it isn't finished when time runs out.
 #[cfg(any(target_os = "macos", test))]
 fn look_at_all(
     processes: &mut impl Processes,
-    outside: &mut HashMap<u32, u64>,
+    outside: &mut HashMap<u32, Outsider>,
     except: Option<u32>,
     until: Deadline,
 ) -> io::Result<Look> {
     const ROUNDS: usize = 64;
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         until.check()?;
         let listing = processes.list()?;
         let mut all_known = listing.whole;
         let mut members = Vec::new();
         let mut refused = false;
-        for pid in listing.pids {
+        let pids = listing.pids.into_iter();
+        let mut queue: VecDeque<_> = pids.map(|pid| (pid, None)).collect();
+        while let Some((pid, before)) = queue.pop_front() {
             if Some(pid) == except {
                 continue;
             }
+            // Those that are known wait: the new ones may be gone soon.
+            if before.is_none()
+                && let Some(known) = outside.get(&pid)
+            {
+                queue.push_back((pid, Some(*known)));
+                continue;
+            }
+            // This list is no proof. The first one was gone through all the
+            // same, for members. From then on the next list comes at once.
+            if before.is_some() && !all_known && round > 0 {
+                break;
+            }
             until.check()?;
             at_step(Step::Scan);
-            if let Some(id) = outside.get(&pid)
-                && processes.id(pid)? == Some(*id)
+            if let Some(Outsider { id, for_good: true }) = before
+                && processes.id(pid)? == Some(id)
             {
                 continue;
             }
-            all_known = false;
             until.check()?;
-            match processes.look_at(pid)? {
+            let seen = processes.look_at(pid)?;
+            let was_known = |id| before.is_some_and(|before| before.id == id);
+            match seen {
+                Seen::Never(id) => {
+                    let for_good = true;
+                    outside.insert(pid, Outsider { id, for_good });
+                    // Not asked if this list is no proof anyway.
+                    all_known = all_known && (was_known(id) || processes.was_listed(pid, id)?);
+                }
                 Seen::Outside(id) => {
-                    outside.insert(pid, id);
+                    let for_good = false;
+                    outside.insert(pid, Outsider { id, for_good });
+                    all_known &= was_known(id);
+                }
+                Seen::Exited(id) => {
+                    let for_good = true;
+                    outside.insert(pid, Outsider { id, for_good });
+                    all_known = false;
                 }
                 Seen::Vanished => {
                     outside.remove(&pid);
+                    all_known = false;
                 }
                 Seen::Refused => {
                     outside.remove(&pid);
@@ -2010,102 +2089,405 @@ fn parse_member(pid: u32, stat: &[u8]) -> io::Result<(i64, Member)> {
     ))
 }
 
-/// Exited processes have no session here, so no member is `dead`. An error if
-/// it isn't finished when time runs out.
-#[cfg(target_os = "macos")]
-fn look_at_process(pid: u32, sid: u32, until: Deadline) -> io::Result<Seen> {
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-        return Ok(Seen::Vanished);
-    };
-    let id = match macos_unique(raw_pid) {
-        Ok(Some(Unique { id, .. })) => id,
-        Ok(None) => return Ok(Seen::Vanished),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Seen::Refused),
-        Err(err) => return Err(err),
-    };
-    until.check()?;
-    let seen = match macos_session(raw_pid) {
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
-        Err(err) => return Err(err),
-        Ok(Some(session)) if session == sid => {
-            until.check()?;
-            match crate::supervise::macos_is_past_exit(raw_pid) {
-                Ok(true) => Seen::Outside(id),
-                Ok(false) => Seen::Member(Member {
-                    pid,
-                    born: id,
-                    dead: false,
-                }),
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(Some(_)) => Seen::Outside(id),
-        Ok(None) => {
-            until.check()?;
-            match crate::supervise::macos_is_past_exit(raw_pid) {
-                Ok(true) => Seen::Outside(id),
-                Ok(false) => Seen::Vanished,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Seen::Refused,
-                Err(err) => return Err(err),
-            }
-        }
-    };
-    until.check()?;
-    let same = match macos_unique(raw_pid) {
-        Ok(Some(now)) => now.id == id,
-        Ok(None) => false,
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Seen::Refused),
-        Err(err) => return Err(err),
-    };
-    Ok(if same { seen } else { Seen::Vanished })
+/// The single questions that macOS's kernel answers. Each answer is about
+/// whoever has the pid at that moment, and `None` if nobody has it.
+#[cfg(any(target_os = "macos", test))]
+trait Kernel {
+    /// The list, and what the kernel's clock said just before it was made, or 0
+    /// if that can't be told.
+    fn list(&mut self, until: Deadline) -> io::Result<(Listing, u64)>;
+    /// [`Unique::id`], also of a process that has exited.
+    fn unique_id(&mut self, pid: u32) -> io::Result<Option<u64>>;
+    /// `None` also if the process has exited.
+    fn session(&mut self, pid: u32) -> io::Result<Option<u32>>;
+    /// Whether it is there but has exited or is being torn down.
+    fn is_past_exit(&mut self, pid: u32) -> io::Result<bool>;
+    /// The process group, also of a process that has exited.
+    fn group(&mut self, pid: u32) -> io::Result<Option<u32>>;
+    fn members_of_group(&mut self, group: u32) -> io::Result<Vec<u32>>;
+    /// What the kernel's clock said when the process was started, just after it
+    /// got its pid. An error for most other users' processes.
+    fn born(&mut self, pid: u32) -> io::Result<Option<u64>>;
 }
 
-#[cfg(target_os = "macos")]
-struct System {
+/// Looks at one process. Exited processes have no session here, so no member
+/// is `dead`. An error if it isn't finished when time runs out.
+///
+/// `leader` is the [`Unique::id`] of the session's leader, if it is known.
+///
+/// **How it is known that a process was never a member.** It gets its session
+/// from its parent in the same step in which it gets its pid. After that only
+/// `setsid` changes it, which makes it the leader of a new session with its own
+/// pid as the number (XNU's `forkproc` and `enterpgrp`; `POSIX_SPAWN_SETSID` is
+/// a `setsid` in the new process). At most that is undone, and it is back in
+/// the session it came from ([`look_at_all`]). So these were never members:
+///
+/// - **Whoever is older than the session's leader.** The members are the leader
+///   and what descends from it, and the kernel counts [`Unique::id`] up.
+/// - **Whoever is in another session and doesn't lead it.** That is the session
+///   it got at the start.
+/// - **Whoever has exited, if its group belongs to such a session.** The kernel
+///   doesn't tell the session of an exited process, but still its group, and a
+///   group is in one session all its life ([`session_of_group`]).
+///
+/// The parent's id, which the kernel tells too, doesn't help: after an `exec`
+/// it is that of the present parent, so launchd's for an orphan.
+///
+/// The calls aren't one step, so the id is read before and after them. A pid is
+/// kept until its process is reaped, and an id is never given twice, so all the
+/// answers in between are about this process.
+#[cfg(any(target_os = "macos", test))]
+fn look_at_process(
+    kernel: &mut impl Kernel,
+    pid: u32,
     sid: u32,
+    leader: Option<u64>,
     until: Deadline,
+) -> io::Result<Seen> {
+    let mut look = || -> io::Result<Seen> {
+        let Some(id) = kernel.unique_id(pid)? else {
+            return Ok(Seen::Vanished);
+        };
+        if leader.is_some_and(|leader| id < leader) {
+            return Ok(Seen::Never(id));
+        }
+        until.check()?;
+        let session = kernel.session(pid)?;
+        until.check()?;
+        let seen = match session {
+            Some(session) if session == sid => {
+                if kernel.is_past_exit(pid)? {
+                    Seen::Exited(id)
+                } else {
+                    Seen::Member(Member {
+                        pid,
+                        born: id,
+                        dead: false,
+                    })
+                }
+            }
+            Some(session) if session == pid => Seen::Outside(id),
+            Some(_) => Seen::Never(id),
+            None if !kernel.is_past_exit(pid)? => Seen::Vanished,
+            None => match session_of_group(kernel, pid, until)? {
+                Some(session) if session != sid && session != pid => Seen::Never(id),
+                _ => Seen::Exited(id),
+            },
+        };
+        until.check()?;
+        let same = kernel.unique_id(pid)? == Some(id);
+        Ok(if same { seen } else { Seen::Vanished })
+    };
+    match look() {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(Seen::Refused),
+        seen => seen,
+    }
 }
 
-#[cfg(target_os = "macos")]
-impl Processes for System {
+/// The session of the group that `pid` is in, where `pid` has exited and hasn't
+/// been reaped. `None` if nobody else in the group can tell.
+///
+/// `pid` keeps the group in being all the time, so its number can't come to
+/// mean another one. Somebody else in it is asked for their session just after
+/// they were seen in the group. In between they may have left both with
+/// `setsid`. Then they lead a session, and the group isn't the one that has
+/// their pid as its number: a process can't call `setsid` while there is such a
+/// group.
+#[cfg(any(target_os = "macos", test))]
+fn session_of_group(
+    kernel: &mut impl Kernel,
+    pid: u32,
+    until: Deadline,
+) -> io::Result<Option<u32>> {
+    until.check()?;
+    let Some(group) = kernel.group(pid)? else {
+        return Ok(None);
+    };
+    until.check()?;
+    for other in kernel.members_of_group(group)? {
+        if other == pid {
+            continue;
+        }
+        until.check()?;
+        let Some(id) = kernel.unique_id(other)? else {
+            continue;
+        };
+        until.check()?;
+        if kernel.group(other)? != Some(group) {
+            continue;
+        }
+        until.check()?;
+        let Some(session) = kernel.session(other)? else {
+            continue;
+        };
+        let has_left = session == other && group != other;
+        if has_left {
+            continue;
+        }
+        until.check()?;
+        if kernel.unique_id(other)? != Some(id) {
+            continue;
+        }
+        until.check()?;
+        let still_there = kernel.group(pid)? == Some(group);
+        return Ok(still_there.then_some(session));
+    }
+    Ok(None)
+}
+
+/// [`Processes`] by asking a [`Kernel`] about session `sid`.
+#[cfg(any(target_os = "macos", test))]
+struct System<K> {
+    kernel: K,
+    sid: u32,
+    /// The [`Unique::id`] of the session's leader, if it is known.
+    leader: Option<u64>,
+    until: Deadline,
+    /// What the kernel's clock said just before the last list was made.
+    listed: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<K: Kernel> System<K> {
+    fn new(kernel: K, sid: u32, leader: Option<u64>, until: Deadline) -> Self {
+        Self {
+            kernel,
+            sid,
+            leader,
+            until,
+            listed: 0,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<K: Kernel> Processes for System<K> {
     fn list(&mut self) -> io::Result<Listing> {
-        all_pids(self.until)
+        let (listing, listed) = self.kernel.list(self.until)?;
+        self.listed = listed;
+        Ok(listing)
     }
 
     fn id(&mut self, pid: u32) -> io::Result<Option<u64>> {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return Ok(None);
-        };
-        match macos_unique(pid) {
-            Ok(now) => Ok(now.map(|now| now.id)),
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(None),
-            Err(err) => Err(err),
-        }
+        unless_refused(self.kernel.unique_id(pid))
     }
 
     fn look_at(&mut self, pid: u32) -> io::Result<Seen> {
-        look_at_process(pid, self.sid, self.until)
+        look_at_process(&mut self.kernel, pid, self.sid, self.leader, self.until)
+    }
+
+    /// A process that is older than the leader was there before any list. Any
+    /// other had its pid if it was started before the list was asked for. The
+    /// one that has the pid is asked when it was started, and then once more
+    /// who it is.
+    fn was_listed(&mut self, pid: u32, id: u64) -> io::Result<bool> {
+        if self.leader.is_some_and(|leader| id < leader) {
+            return Ok(true);
+        }
+        self.until.check()?;
+        let born = unless_refused(self.kernel.born(pid))?;
+        if born.is_none_or(|born| born >= self.listed) {
+            return Ok(false);
+        }
+        self.until.check()?;
+        Ok(self.id(pid)? == Some(id))
     }
 }
 
-/// The kernel makes the list in one go, under the lock that also covers
-/// starting and reaping (XNU's `proc_listpids`), so it is one moment's. But it
-/// chooses the list's size just before, and the newest come first: if many
-/// start in between, the oldest are cut off. launchd is the oldest of all.
+/// `None` as well if the system refuses to say.
+#[cfg(any(target_os = "macos", test))]
+fn unless_refused<T>(answer: io::Result<Option<T>>) -> io::Result<Option<T>> {
+    match answer {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        answer => answer,
+    }
+}
+
+/// The kernel of this Mac.
 #[cfg(target_os = "macos")]
-fn all_pids(until: Deadline) -> io::Result<Listing> {
-    let pids: Vec<u32> = macos_pids(until)?
-        .into_iter()
-        // 0 is the kernel, and `getsid(0)` would be about this process.
-        .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
-        .collect();
-    let whole = pids.contains(&1);
-    Ok(Listing { pids, whole })
+struct Xnu;
+
+/// What was read in XNU is in 12377.121.6 (macOS 26) and 10002.61.3 (14.2).
+#[cfg(target_os = "macos")]
+impl Kernel for Xnu {
+    /// The kernel makes the list in one go, under the lock that also covers
+    /// starting and reaping (`proc_listpids`), so it is one moment's. But it
+    /// chooses the list's size just before, and the newest come first: if many
+    /// start in between, the oldest are cut off. launchd is the oldest of all.
+    /// After it come those that have exited, which are gone soonest.
+    fn list(&mut self, until: Deadline) -> io::Result<(Listing, u64)> {
+        let (pids, listed) = macos_pids(until)?;
+        let mut pids: Vec<u32> = pids
+            .into_iter()
+            // 0 is the kernel, and `getsid(0)` would be about this process.
+            .filter_map(|pid| u32::try_from(pid).ok().filter(|pid| *pid > 0))
+            .collect();
+        let launchd = pids.iter().position(|pid| *pid == 1);
+        if let Some(launchd) = launchd {
+            pids.rotate_left(launchd + 1);
+        }
+        let whole = launchd.is_some();
+        Ok((Listing { pids, whole }, listed))
+    }
+
+    fn unique_id(&mut self, pid: u32) -> io::Result<Option<u64>> {
+        Ok(macos_unique(raw(pid)?)?.map(|unique| unique.id))
+    }
+
+    fn session(&mut self, pid: u32) -> io::Result<Option<u32>> {
+        macos_session(raw(pid)?)
+    }
+
+    fn is_past_exit(&mut self, pid: u32) -> io::Result<bool> {
+        crate::supervise::macos_is_past_exit(raw(pid)?)
+    }
+
+    fn group(&mut self, pid: u32) -> io::Result<Option<u32>> {
+        macos_group(raw(pid)?)
+    }
+
+    fn members_of_group(&mut self, group: u32) -> io::Result<Vec<u32>> {
+        macos_pids_of_group(group)
+    }
+
+    fn born(&mut self, pid: u32) -> io::Result<Option<u64>> {
+        macos_born(raw(pid)?)
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn macos_pids(until: Deadline) -> io::Result<Vec<libc::pid_t>> {
+fn raw(pid: u32) -> io::Result<libc::pid_t> {
+    libc::pid_t::try_from(pid).map_err(io::Error::other)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// `mach/mach_time.h`. (libc's is deprecated in favour of another crate.)
+    safe fn mach_absolute_time() -> u64;
+}
+
+/// The clock that [`macos_born`] tells the time by. 0, before every birth, if
+/// this process can't read it: a program for Intel on Apple silicon gets
+/// another scale from `mach_absolute_time` (measured on macOS 27.0.1), on which
+/// every birth would seem long ago.
+#[cfg(target_os = "macos")]
+fn macos_clock() -> u64 {
+    if is_translated() {
+        0
+    } else {
+        mach_absolute_time()
+    }
+}
+
+/// Whether this process runs under Rosetta. Yes as well if that can't be told.
+#[cfg(target_os = "macos")]
+fn is_translated() -> bool {
+    let mut translated: libc::c_int = 1;
+    let mut size = size_of::<libc::c_int>();
+    // SAFETY: the name ends in NUL, and the kernel writes at most `size` bytes
+    // into `translated`.
+    let failed = unsafe {
+        libc::sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&raw mut translated).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if failed == 0 {
+        translated != 0
+    } else {
+        // An Intel Mac doesn't know the name.
+        io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+    }
+}
+
+/// The process group of process `raw_pid`, or `None` if there is none. An
+/// exited one keeps its group until it is reaped (XNU's `reap_child_locked`),
+/// but `getpgid` doesn't find it.
+#[cfg(target_os = "macos")]
+fn macos_group(raw_pid: libc::pid_t) -> io::Result<Option<u32>> {
+    const INCLUDE_ZOMBIES: u64 = 1;
+    let size = size_of::<libc::proc_bsdshortinfo>();
+    // SAFETY: `proc_bsdshortinfo` holds only integers and an array of them, so
+    // zero is a valid value, and `proc_pidinfo` writes at most `size` bytes.
+    let (written, info) = unsafe {
+        let mut info: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let written = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            INCLUDE_ZOMBIES,
+            (&raw mut info).cast(),
+            size as libc::c_int,
+        );
+        (written, info)
+    };
+    if written <= 0 {
+        return none_if_gone(io::Error::last_os_error());
+    }
+    if (written as usize) < size {
+        return Err(io::Error::other("short proc_bsdshortinfo response"));
+    }
+    Ok(Some(info.pbsi_pgid))
+}
+
+/// The processes of a group that the kernel lists, exited ones too. Some may be
+/// missing if there are many: the list is only used to find somebody to ask.
+#[cfg(target_os = "macos")]
+fn macos_pids_of_group(group: u32) -> io::Result<Vec<u32>> {
+    /// `sys/proc_info.h`; libc doesn't define it.
+    const PROC_PGRP_ONLY: u32 = 2;
+    let mut pids: [libc::pid_t; 256] = [0; 256];
+    // SAFETY: `pids` is valid for as many bytes of writes as it has, which is
+    // all the kernel writes, and any bit pattern is a valid `pid_t`.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            group,
+            pids.as_mut_ptr().cast(),
+            size_of_val(&pids) as libc::c_int,
+        )
+    };
+    let bytes = usize::try_from(bytes).map_err(|_| io::Error::last_os_error())?;
+    let count = bytes / size_of::<libc::pid_t>();
+    let pids = pids.iter().take(count);
+    Ok(pids.filter_map(|pid| u32::try_from(*pid).ok()).collect())
+}
+
+/// When process `raw_pid` was started, on the clock of `mach_absolute_time`, or
+/// `None` if there is none. The kernel reads the clock after it has given the
+/// process its pid and before it shows it to anybody (XNU's `forkproc`), and
+/// keeps the value over an `exec` and until the process is reaped. Another
+/// user's process is an error, `EPERM`.
+#[cfg(target_os = "macos")]
+fn macos_born(raw_pid: libc::pid_t) -> io::Result<Option<u64>> {
+    // SAFETY: `rusage_info_v0` holds only integers and an array of them, so
+    // zero is a valid value, and the kernel writes one for this flavor.
+    let (failed, info) = unsafe {
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        let failed = libc::proc_pid_rusage(raw_pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast());
+        (failed, info)
+    };
+    if failed != 0 {
+        return none_if_gone(io::Error::last_os_error());
+    }
+    // 0 would be a kernel that doesn't fill it in.
+    Ok(Some(info.ri_proc_start_abstime).filter(|born| *born > 0))
+}
+
+#[cfg(target_os = "macos")]
+fn none_if_gone<T>(err: io::Error) -> io::Result<Option<T>> {
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+/// All pids, and the time just before the kernel was asked for them.
+#[cfg(target_os = "macos")]
+fn macos_pids(until: Deadline) -> io::Result<(Vec<libc::pid_t>, u64)> {
     // SAFETY: without a buffer, `proc_listallpids` only returns how many
     // processes there are.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -2115,6 +2497,7 @@ fn macos_pids(until: Deadline) -> io::Result<Vec<libc::pid_t>> {
         let mut pids: Vec<libc::pid_t> = vec![0; capacity];
         let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice()))
             .map_err(|_| io::Error::other("too many processes to list"))?;
+        let listed = macos_clock();
         // SAFETY: `pids` is valid for `bytes` bytes of writes, which is all
         // the kernel writes, and any bit pattern is a valid `pid_t`.
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
@@ -2125,7 +2508,7 @@ fn macos_pids(until: Deadline) -> io::Result<Vec<libc::pid_t>> {
         // A full buffer may have left some out.
         if count < capacity {
             pids.truncate(count);
-            return Ok(pids);
+            return Ok((pids, listed));
         }
         capacity *= 2;
     }
@@ -2139,12 +2522,7 @@ fn macos_session(raw_pid: libc::pid_t) -> io::Result<Option<u32>> {
     if let Ok(session) = u32::try_from(session) {
         return Ok(Some(session));
     }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        Ok(None)
-    } else {
-        Err(err)
-    }
+    none_if_gone(io::Error::last_os_error())
 }
 
 // ---------------------------------------------------------------------------
@@ -2581,7 +2959,8 @@ mod tests {
         let members = {
             let until = later();
             let mut outside = HashMap::new();
-            let look = look_at_all(&mut System { sid, until }, &mut outside, None, until);
+            let mut system = System::new(Xnu, sid, None, until);
+            let look = look_at_all(&mut system, &mut outside, None, until);
             look.expect("look").members
         };
         members
@@ -2709,6 +3088,12 @@ mod tests {
             self.looked_at.push(pid);
             Ok((self.seen)(pid))
         }
+
+        /// Whoever was listed has its pid as its id. Another id stands for a
+        /// later process with that pid.
+        fn was_listed(&mut self, pid: u32, id: u64) -> io::Result<bool> {
+            Ok(id == u64::from(pid))
+        }
     }
 
     /// Runs [`look_at_all`] over a script, and returns the look, the pids
@@ -2737,16 +3122,27 @@ mod tests {
         Seen::Outside(u64::from(pid))
     }
 
+    fn never(pid: u32) -> Seen {
+        Seen::Never(u64::from(pid))
+    }
+
     /// A member starts another process and then exits, or leaves with
     /// `setsid`, before it is looked at. The first list has only the parent,
-    /// and the look at it finds nobody in the session.
+    /// and the look at it finds nobody in the session. The last parent was
+    /// reaped too, and another process has its pid, one that was never a
+    /// member.
     #[test]
     fn a_member_that_hides_its_child_is_found_out() {
-        for parent in [Seen::Vanished, outside(50)] {
+        for parent in [
+            Seen::Vanished,
+            outside(50),
+            Seen::Exited(50),
+            Seen::Never(1050),
+        ] {
             let (look, ..) = scripted(None, &[&[1, 50], &[1, 50, 51]], |pid| match pid {
                 50 => parent,
                 51 => member(51, false),
-                _ => outside(pid),
+                _ => never(pid),
             });
             assert!(look.proof != Proof::Empty, "{parent:?}");
             assert_eq!(look.members.len(), 1, "{parent:?}");
@@ -2755,27 +3151,85 @@ mod tests {
         let (look, ..) = scripted(None, &[&[1, 50], &[1, 51], &[1, 52]], |pid| match pid {
             50 | 51 => Seen::Vanished,
             52 => member(52, false),
-            _ => outside(pid),
+            _ => never(pid),
         });
         assert_eq!(look.members.len(), 1);
     }
 
-    /// Processes of others that start all the time don't prevent the proof,
-    /// and nobody is looked at twice.
+    /// A process that led another session is back: a `setpgid` or an `exec`
+    /// that began before its `setsid` has undone that. And one that had led
+    /// another session has exited: it may have been back as well, and have
+    /// started somebody.
+    #[test]
+    fn a_leader_is_looked_at_after_each_list() {
+        for then in [member(50, false), Seen::Exited(50)] {
+            let looks = Cell::new(0);
+            let lists: &[&[u32]] = &[&[1, 50], &[1, 50], &[1, 50, 51]];
+            let (look, _, rounds) = scripted(None, lists, |pid| match pid {
+                50 => {
+                    looks.set(looks.get() + 1);
+                    if looks.get() == 1 { outside(50) } else { then }
+                }
+                51 => member(51, false),
+                _ => never(pid),
+            });
+            assert!(look.proof != Proof::Empty, "{then:?}");
+            assert_eq!(look.members.len(), 1, "{then:?}");
+            assert_eq!(rounds, if then == Seen::Exited(50) { 3 } else { 2 });
+        }
+    }
+
+    /// Processes of others that start all the time don't prevent the proof.
     #[test]
     fn others_starting_and_exiting_dont_prevent_the_proof() {
-        let (look, looked_at, rounds) = scripted(None, &[&[1, 2, 60]], outside);
+        // Nobody was ever a member: one list is enough.
+        let (look, looked_at, rounds) = scripted(None, &[&[1, 2, 60]], never);
         assert!(look.proof == Proof::Empty);
-        assert_eq!((looked_at, rounds), (vec![1, 2, 60], 2));
+        assert_eq!((looked_at, rounds), (vec![1, 2, 60], 1));
 
-        // 60 had gone; by the second list 62 is new, and the third settles it.
+        // 2 leads a session, so there is another list, after which it is asked
+        // again. The others aren't, and 61, which is new, is asked first.
+        let (look, looked_at, rounds) =
+            scripted(None, &[&[1, 2, 60], &[1, 2, 60, 61]], |pid| match pid {
+                2 => outside(pid),
+                _ => never(pid),
+            });
+        assert!(look.proof == Proof::Empty);
+        assert_eq!((looked_at, rounds), (vec![1, 2, 60, 61, 2], 2));
+
+        // 60 had gone; by the second list 62 is new.
         let (look, looked_at, rounds) =
             scripted(None, &[&[1, 60, 61], &[1, 61, 62]], |pid| match pid {
                 60 => Seen::Vanished,
-                _ => outside(pid),
+                _ => never(pid),
             });
         assert!(look.proof == Proof::Empty);
-        assert_eq!((looked_at, rounds), (vec![1, 60, 61, 62], 3));
+        assert_eq!((looked_at, rounds), (vec![1, 60, 61, 62], 2));
+
+        // 60 had exited, and by the second list it still isn't reaped.
+        let (look, looked_at, rounds) =
+            scripted(None, &[&[1, 60], &[1, 60, 61]], |pid| match pid {
+                60 => Seen::Exited(60),
+                _ => never(pid),
+            });
+        assert!(look.proof == Proof::Empty);
+        assert_eq!((looked_at, rounds), (vec![1, 60, 61], 2));
+
+        // Of a list that is no proof, those that are known are only gone
+        // through the first time.
+        let looks = Cell::new(0);
+        let lists: &[&[u32]] = &[&[1, 2], &[1, 2, 60], &[1, 2, 61]];
+        let (look, looked_at, rounds) = scripted(None, lists, |pid| match pid {
+            2 => {
+                looks.set(looks.get() + 1);
+                outside(pid)
+            }
+            60 => Seen::Vanished,
+            _ => never(pid),
+        });
+        assert!(look.proof == Proof::Empty);
+        assert_eq!((looked_at, rounds), (vec![1, 2, 60, 61, 2], 3));
+        assert_eq!(looks.get(), 2);
     }
 
     /// Every list takes 40 ms and has a process that the last one didn't have,
@@ -2800,6 +3254,10 @@ mod tests {
 
         fn look_at(&mut self, pid: u32) -> io::Result<Seen> {
             Ok(outside(pid))
+        }
+
+        fn was_listed(&mut self, _: u32, _: u64) -> io::Result<bool> {
+            Ok(true)
         }
     }
 
@@ -2838,8 +3296,12 @@ mod tests {
                         dead: false,
                     }))
                 } else {
-                    Ok(Seen::Outside(id))
+                    Ok(Seen::Never(id))
                 }
+            }
+            /// As for another user's process: that isn't told.
+            fn was_listed(&mut self, _: u32, _: u64) -> io::Result<bool> {
+                Ok(false)
             }
         }
 
@@ -2917,130 +3379,283 @@ mod tests {
         assert_eq!(script.rounds, 2);
     }
 
-    /// One thing that can happen in [`World`].
-    #[derive(Debug, Clone, Copy)]
+    /// One thing that can happen in a [`World`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Event {
+        /// The oldest member gets a child, which isn't visible yet.
         Fork,
         Birth,
+        /// The oldest member does this. It has a child in the session.
         Setsid,
         Exit,
-        /// A process that left the session exits, which frees its pid.
+        /// The oldest member gets a group of its own.
+        Setpgid,
+        /// A process that has exited is gone, which frees its pid.
+        Reap,
+        /// A process that left the session exits and is reaped at once.
         OutsiderExits,
+        /// Another session starts a process, or its oldest one ends.
+        BuildStarts,
+        BuildEnds,
     }
 
-    /// A system in which a session is one lineage without end: its member gets
-    /// a child, the child becomes visible, and the member leaves the session or
-    /// exits. `schedule` says which events happen before each step of the look:
-    /// each entry is the number of a possible event, or 0 for none, and how
-    /// many there were to choose from.
-    struct World<'a> {
-        /// Pid and [`Unique::id`].
-        member: (u32, u64),
-        unborn: Option<(u32, u64)>,
-        newborn: Option<(u32, u64)>,
-        outside: Vec<(u32, u64)>,
+    /// A process of a [`World`].
+    #[derive(Debug, Clone, Copy)]
+    struct Proc {
+        pid: u32,
+        id: u64,
+        session: u32,
+        group: u32,
+        born: u64,
+        exited: bool,
+    }
+
+    /// The session that is looked at in a [`World`]. Its leader has gone.
+    const SID: u32 = 9;
+    /// The process that starts all the time others, in its own session.
+    const BUILDER: u32 = 2;
+
+    /// A [`Kernel`] with a session that is one lineage without end: its member
+    /// gets a child, the child becomes visible, and the member leaves the
+    /// session or exits. Next to it there is a build.
+    ///
+    /// Something can happen before each answer. `choose` gets the number of
+    /// possible events, and says which one happens, or 0 for none.
+    struct World<F> {
+        /// All that are visible, the newest first.
+        procs: Vec<Proc>,
+        unborn: Option<Proc>,
         last_id: u64,
+        clock: u64,
         events_left: u32,
-        schedule: &'a mut Vec<(usize, usize)>,
-        step: usize,
+        choose: F,
     }
 
-    impl World<'_> {
+    impl<F: FnMut(usize) -> usize> World<F> {
+        /// A member if there is a `lineage`, launchd and the builder. The
+        /// session's leader had 5 as its id.
+        fn new(lineage: bool, events: u32, choose: F) -> Self {
+            let old = |pid, id| Proc {
+                pid,
+                id,
+                session: pid,
+                group: pid,
+                born: id,
+                exited: false,
+            };
+            let member = Proc {
+                session: SID,
+                group: SID,
+                ..old(50, 6)
+            };
+            let mut procs = vec![member, old(BUILDER, 3), old(1, 1)];
+            if !lineage {
+                procs.remove(0);
+            }
+            Self {
+                procs,
+                unborn: None,
+                last_id: 6,
+                clock: 10,
+                events_left: events,
+                choose,
+            }
+        }
+
         fn run(&mut self) {
+            self.clock += 1;
             while self.events_left > 0 {
-                let possible: &[Event] = match (self.unborn, self.newborn, self.outside.len()) {
-                    (Some(_), ..) => &[Event::Birth],
-                    (None, Some(_), _) => &[Event::Setsid, Event::Exit],
-                    (None, None, 1) => &[Event::Fork],
-                    (None, None, _) => &[Event::Fork, Event::OutsiderExits],
-                };
-                if self.step == self.schedule.len() {
-                    self.schedule.push((0, possible.len()));
-                }
-                let (choice, _) = self.schedule[self.step];
-                self.step += 1;
-                let Some(event) = choice.checked_sub(1) else {
+                let possible = self.possible();
+                let Some(event) = (self.choose)(possible.len()).checked_sub(1) else {
                     return;
                 };
                 self.events_left -= 1;
+                self.clock += 1;
                 self.happen(possible[event]);
             }
         }
 
-        fn happen(&mut self, event: Event) {
-            match event {
-                Event::Fork => {
-                    // The lowest free pid, so that they are reused at once.
-                    let taken = |pid| self.visible().iter().any(|(it, _)| *it == pid);
-                    let pid = (50..).find(|pid| !taken(*pid)).expect("a free pid");
-                    self.last_id += 1;
-                    self.unborn = Some((pid, self.last_id));
+        fn find(&self, which: impl Fn(&Proc) -> bool) -> Option<usize> {
+            self.procs.iter().rposition(which)
+        }
+
+        /// The oldest of each kind.
+        fn oldest_member(&self) -> Option<usize> {
+            self.find(|it| it.session == SID && !it.exited)
+        }
+
+        fn left(&self) -> Option<usize> {
+            self.find(|it| it.session == it.pid && it.pid >= 50)
+        }
+
+        fn build(&self) -> Option<usize> {
+            self.find(|it| it.session == BUILDER && it.pid != BUILDER)
+        }
+
+        fn possible(&self) -> Vec<Event> {
+            let mut possible = Vec::new();
+            let is_member = |it: &&Proc| it.session == SID && !it.exited;
+            let members = self.procs.iter().filter(is_member).count();
+            if let Some(oldest) = self.oldest_member() {
+                let oldest = self.procs[oldest];
+                let leads_a_group = oldest.group == oldest.pid;
+                match self.unborn {
+                    Some(_) => possible.push(Event::Birth),
+                    None if members == 1 => {
+                        possible.push(Event::Fork);
+                        if !leads_a_group {
+                            possible.push(Event::Setpgid);
+                        }
+                    }
+                    None => {
+                        possible.push(Event::Exit);
+                        // The kernel refuses it to the leader of a group.
+                        if !leads_a_group {
+                            possible.push(Event::Setsid);
+                        }
+                    }
                 }
-                Event::Birth => self.newborn = self.unborn.take(),
-                Event::Setsid => {
-                    self.outside.push(self.member);
-                    self.member = self.newborn.take().expect("a child");
-                }
-                Event::Exit => self.member = self.newborn.take().expect("a child"),
-                Event::OutsiderExits => drop(self.outside.pop()),
+            }
+            if self.find(|it| it.exited).is_some() {
+                possible.push(Event::Reap);
+            }
+            if self.left().is_some() {
+                possible.push(Event::OutsiderExits);
+            }
+            possible.push(match self.build() {
+                Some(_) => Event::BuildEnds,
+                None => Event::BuildStarts,
+            });
+            possible
+        }
+
+        fn child_of(&mut self, parent: Proc) -> Proc {
+            // The lowest number that nothing has, so that they are reused at
+            // once.
+            let all = || self.procs.iter().chain(&self.unborn);
+            let taken = |pid| all().any(|it| [it.pid, it.group, it.session].contains(&pid));
+            let pid = (50..).find(|pid| !taken(*pid)).expect("a free pid");
+            self.last_id += 1;
+            Proc {
+                pid,
+                id: self.last_id,
+                born: self.clock,
+                ..parent
             }
         }
 
-        fn visible(&self) -> Vec<(u32, u64)> {
-            let mut all = self.outside.clone();
-            all.push(self.member);
-            all.extend(self.newborn);
-            all
+        fn happen(&mut self, event: Event) {
+            let oldest = self.oldest_member();
+            match event {
+                Event::Fork => {
+                    let parent = self.procs[oldest.expect("a member")];
+                    self.unborn = Some(self.child_of(parent));
+                }
+                Event::Birth => self.procs.insert(0, self.unborn.take().expect("a child")),
+                Event::Setsid | Event::Setpgid => {
+                    let it = &mut self.procs[oldest.expect("a member")];
+                    it.group = it.pid;
+                    if event == Event::Setsid {
+                        it.session = it.pid;
+                    }
+                }
+                Event::Exit => self.procs[oldest.expect("a member")].exited = true,
+                Event::Reap => {
+                    let exited = self.find(|it| it.exited).expect("one that has exited");
+                    self.procs.remove(exited);
+                }
+                Event::OutsiderExits => {
+                    let left = self.left().expect("one that has left");
+                    self.procs.remove(left);
+                }
+                Event::BuildStarts => {
+                    let builder = self.find(|it| it.pid == BUILDER).expect("the builder");
+                    let child = self.child_of(self.procs[builder]);
+                    self.procs.insert(0, child);
+                }
+                Event::BuildEnds => {
+                    let child = self.build().expect("one of the build");
+                    self.procs.remove(child);
+                }
+            }
+        }
+
+        /// Whoever has `pid` now, after whatever happens before the answer.
+        fn ask(&mut self, pid: u32) -> Option<Proc> {
+            self.run();
+            self.procs.iter().find(|it| it.pid == pid).copied()
         }
     }
 
-    impl Processes for World<'_> {
-        fn list(&mut self) -> io::Result<Listing> {
+    impl<F: FnMut(usize) -> usize> Kernel for World<F> {
+        fn list(&mut self, _: Deadline) -> io::Result<(Listing, u64)> {
             self.run();
-            let pids = self.visible().into_iter().map(|(pid, _)| pid).collect();
-            Ok(Listing { pids, whole: true })
+            let listed = self.clock;
+            self.run();
+            let pids = self.procs.iter().map(|it| it.pid).collect();
+            Ok((Listing { pids, whole: true }, listed))
         }
 
-        fn id(&mut self, pid: u32) -> io::Result<Option<u64>> {
-            self.run();
-            let found = self.visible().into_iter().find(|(it, _)| *it == pid);
-            Ok(found.map(|(_, id)| id))
+        fn unique_id(&mut self, pid: u32) -> io::Result<Option<u64>> {
+            Ok(self.ask(pid).map(|it| it.id))
         }
 
-        fn look_at(&mut self, pid: u32) -> io::Result<Seen> {
-            Ok(match self.id(pid)? {
-                None => Seen::Vanished,
-                Some(id) if self.outside.contains(&(pid, id)) => Seen::Outside(id),
-                Some(_) => member(pid, false),
-            })
+        fn session(&mut self, pid: u32) -> io::Result<Option<u32>> {
+            let it = self.ask(pid).filter(|it| !it.exited);
+            Ok(it.map(|it| it.session))
         }
+
+        fn is_past_exit(&mut self, pid: u32) -> io::Result<bool> {
+            Ok(self.ask(pid).is_some_and(|it| it.exited))
+        }
+
+        fn group(&mut self, pid: u32) -> io::Result<Option<u32>> {
+            Ok(self.ask(pid).map(|it| it.group))
+        }
+
+        fn members_of_group(&mut self, group: u32) -> io::Result<Vec<u32>> {
+            self.run();
+            let members = self.procs.iter().filter(|it| it.group == group);
+            Ok(members.map(|it| it.pid).collect())
+        }
+
+        fn born(&mut self, pid: u32) -> io::Result<Option<u64>> {
+            Ok(self.ask(pid).map(|it| it.born))
+        }
+    }
+
+    /// One look at the session in `world`, which knows the leader's id or
+    /// doesn't.
+    fn look_at_world(world: World<impl FnMut(usize) -> usize>, leader: Option<u64>) -> Look {
+        let mut system = System::new(world, SID, leader, later());
+        look_at_all(&mut system, &mut HashMap::new(), None, later()).expect("look")
     }
 
     /// A living session is never taken for an empty one. This tries every way
-    /// to place up to `EVENTS` events between the steps of a look. What isn't
-    /// among them is a process that calls `setsid` or exits while another of
-    /// its threads is inside `fork`: see [`look_at_all`].
+    /// to place up to `EVENTS` events between the answers that a look gets.
+    /// What isn't among them is one thread that undoes or hides what another
+    /// does: see [`look_at_all`].
     #[test]
     fn a_lineage_that_hides_or_leaves_is_never_taken_for_empty() {
-        const EVENTS: u32 = 8;
+        const EVENTS: u32 = 4;
         let mut looks = 0_u64;
-        for unborn in [None, Some((40, 3)), Some((60, 3))] {
-            let mut schedule = Vec::new();
+        for leader in [None, Some(5)] {
+            // Each entry is a choice, and how many there were.
+            let mut schedule: Vec<(usize, usize)> = Vec::new();
             loop {
-                let mut world = World {
-                    member: (50, 2),
-                    unborn,
-                    newborn: None,
-                    outside: vec![(1, 1)],
-                    last_id: 3,
-                    events_left: EVENTS,
-                    schedule: &mut schedule,
-                    step: 0,
-                };
-                let mut cache = HashMap::new();
-                let look = look_at_all(&mut world, &mut cache, None, later()).expect("look");
+                let mut step = 0;
+                let mut world = World::new(true, EVENTS, |possible| {
+                    if step == schedule.len() {
+                        schedule.push((0, possible));
+                    }
+                    step += 1;
+                    schedule[step - 1].0
+                });
+                // One event is spared: the member is inside `fork`.
+                world.happen(Event::Fork);
+                let look = look_at_world(world, leader);
                 looks += 1;
-                assert_ne!(look.proof, Proof::Empty, "{unborn:?} {schedule:?}");
+                assert_ne!(look.proof, Proof::Empty, "{leader:?} {schedule:?}");
                 // The next schedule, as an odometer.
                 while let Some((choice, possible)) = schedule.last_mut() {
                     if *choice < *possible {
@@ -3056,6 +3671,454 @@ mod tests {
         }
         println!("{looks} looks");
         assert!(looks > 10_000, "{looks}");
+    }
+
+    /// Numbers that look random, the same in every run (xorshift).
+    fn noise(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut state = seed * 2 + 1;
+        move |below| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % below
+        }
+    }
+
+    /// The same with many more events, of which it tries some.
+    #[test]
+    fn a_long_lineage_is_never_taken_for_empty() {
+        for seed in 0..30_000 {
+            let mut noise = noise(seed);
+            // From something before nearly every answer to hardly anything.
+            let calm = 1 + seed as usize % 12;
+            let world = World::new(true, 200, move |possible| {
+                let choice = noise(possible + calm);
+                if choice < possible { choice + 1 } else { 0 }
+            });
+            let look = look_at_world(world, (seed % 2 == 0).then_some(5));
+            assert_ne!(look.proof, Proof::Empty, "seed {seed}");
+        }
+    }
+
+    /// Where the lineage has ended, a build next to it never prevents the
+    /// proof, although one of its processes is always there, and the next one
+    /// takes its place before every fourth answer or so.
+    #[test]
+    fn a_build_doesnt_prevent_the_proof() {
+        for seed in 0..2_000 {
+            let mut noise = noise(seed);
+            let mut running = false;
+            // The only event there is: one starts, or the one that runs ends.
+            let mut world = World::new(false, u32::MAX, move |_| {
+                let happens = !running || noise(4) == 0;
+                running ^= happens;
+                usize::from(happens)
+            });
+            // Other sessions, so that going through a list takes a while.
+            let builder = world.procs[0];
+            world.procs.extend((10..40).map(|pid| Proc {
+                pid,
+                session: pid,
+                group: pid,
+                ..builder
+            }));
+            let look = look_at_world(world, Some(5));
+            assert_eq!(look.proof, Proof::Empty, "seed {seed}");
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Question {
+        Id,
+        Session,
+        IsPastExit,
+        Group,
+        Born,
+        List,
+        MembersOfGroup,
+    }
+
+    /// A [`Kernel`] with fixed answers, except that one process can be replaced
+    /// right after a given answer about its pid.
+    struct Table {
+        procs: Vec<Proc>,
+        then: Option<(Question, Proc)>,
+        refuses: Option<Question>,
+        asked: Vec<Question>,
+        /// All the time there is is used up during this question (from 1).
+        last: Option<usize>,
+    }
+
+    impl Table {
+        fn new(procs: &[Proc]) -> Self {
+            Self {
+                procs: procs.to_vec(),
+                then: None,
+                refuses: None,
+                asked: Vec::new(),
+                last: None,
+            }
+        }
+
+        fn note(&mut self, question: Question) {
+            self.asked.push(question);
+            if self.last == Some(self.asked.len()) {
+                AHEAD.set(Duration::from_secs(3600));
+            }
+        }
+
+        fn ask(&mut self, question: Question, pid: u32) -> io::Result<Option<Proc>> {
+            self.note(question);
+            if self.refuses == Some(question) {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            let found = self.procs.iter_mut().find(|it| it.pid == pid);
+            let answer = found.as_deref().copied();
+            if let (Some(found), Some((after, then))) = (found, self.then)
+                && (after, then.pid) == (question, pid)
+            {
+                *found = then;
+                self.then = None;
+            }
+            Ok(answer)
+        }
+    }
+
+    impl Kernel for Table {
+        fn list(&mut self, _: Deadline) -> io::Result<(Listing, u64)> {
+            self.note(Question::List);
+            let pids = self.procs.iter().map(|it| it.pid).collect();
+            Ok((Listing { pids, whole: true }, 100))
+        }
+
+        fn unique_id(&mut self, pid: u32) -> io::Result<Option<u64>> {
+            Ok(self.ask(Question::Id, pid)?.map(|it| it.id))
+        }
+
+        fn session(&mut self, pid: u32) -> io::Result<Option<u32>> {
+            let it = self.ask(Question::Session, pid)?;
+            Ok(it.filter(|it| !it.exited).map(|it| it.session))
+        }
+
+        fn is_past_exit(&mut self, pid: u32) -> io::Result<bool> {
+            let it = self.ask(Question::IsPastExit, pid)?;
+            Ok(it.is_some_and(|it| it.exited))
+        }
+
+        fn group(&mut self, pid: u32) -> io::Result<Option<u32>> {
+            Ok(self.ask(Question::Group, pid)?.map(|it| it.group))
+        }
+
+        fn members_of_group(&mut self, group: u32) -> io::Result<Vec<u32>> {
+            self.note(Question::MembersOfGroup);
+            let members = self.procs.iter().filter(|it| it.group == group);
+            Ok(members.map(|it| it.pid).collect())
+        }
+
+        fn born(&mut self, pid: u32) -> io::Result<Option<u64>> {
+            Ok(self.ask(Question::Born, pid)?.map(|it| it.born))
+        }
+    }
+
+    /// Whichever question time runs out in, the kernel isn't asked another one.
+    #[test]
+    fn nothing_is_asked_after_time_ran_out() {
+        /// Puts the clock right, also if the test fails.
+        struct Clock;
+        impl Drop for Clock {
+            fn drop(&mut self) {
+                AHEAD.set(Duration::ZERO);
+            }
+        }
+        let ask = |last| {
+            let _clock = Clock;
+            let mut table = Table::new(&[
+                // Has exited. Of its group, 61 has exited as well, and 62 tells
+                // the session.
+                exited(proc(60, 2, 60)),
+                exited(proc(61, 2, 60)),
+                proc(62, 2, 60),
+                // Leads a session, so there is a second list.
+                proc(2, 2, 2),
+                proc(1, 1, 1),
+            ]);
+            table.last = last;
+            let mut system = System::new(table, SID, None, later());
+            let look = look_at_all(&mut system, &mut HashMap::new(), None, later());
+            (look.map(|look| look.proof), system.kernel.asked)
+        };
+        let (proof, all) = ask(None);
+        assert_eq!(proof.expect("time enough"), Proof::Empty);
+        for question in [
+            Question::Id,
+            Question::Session,
+            Question::IsPastExit,
+            Question::Group,
+            Question::Born,
+            Question::List,
+            Question::MembersOfGroup,
+        ] {
+            assert!(all.contains(&question), "{question:?} is never asked");
+        }
+        for last in 1..all.len() {
+            let (proof, asked) = ask(Some(last));
+            assert_eq!(asked, all[..last], "time ran out in question {last}");
+            let err = proof.expect_err("cut short");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+    }
+
+    /// A process whose id is its pid.
+    fn proc(pid: u32, session: u32, group: u32) -> Proc {
+        Proc {
+            pid,
+            id: u64::from(pid),
+            session,
+            group,
+            born: u64::from(pid),
+            exited: false,
+        }
+    }
+
+    fn exited(it: Proc) -> Proc {
+        Proc { exited: true, ..it }
+    }
+
+    /// What the answers of the system mean for one process, and that changes
+    /// between two answers don't mislead.
+    #[test]
+    fn who_was_never_a_member() {
+        use Question::{Group, Id, IsPastExit, Session};
+        let builder = proc(2, 2, 2);
+        let look = |table: &mut Table, leader| {
+            look_at_process(table, 60, SID, leader, later()).expect("look")
+        };
+        let (never, outside, exited_one) = (never(60), outside(60), Seen::Exited(60));
+        let member = Seen::Member(Member {
+            pid: 60,
+            born: 60,
+            dead: false,
+        });
+        for (what, procs, then, seen) in [
+            ("elsewhere", vec![proc(60, 2, 2)], None, never),
+            ("leads a session", vec![proc(60, 60, 60)], None, outside),
+            ("a member", vec![proc(60, SID, 60)], None, member),
+            (
+                "a member that exits just now",
+                vec![proc(60, SID, 60)],
+                Some((Session, exited(proc(60, SID, 60)))),
+                exited_one,
+            ),
+            ("gone", vec![], None, Seen::Vanished),
+            (
+                "exited, in the builder's group",
+                vec![exited(proc(60, 2, 2)), builder],
+                None,
+                never,
+            ),
+            (
+                "exited, led a group that somebody else is still in",
+                vec![exited(proc(60, 2, 60)), proc(61, 2, 60)],
+                None,
+                never,
+            ),
+            (
+                "exited, a member",
+                vec![exited(proc(60, SID, SID)), proc(61, SID, SID)],
+                None,
+                exited_one,
+            ),
+            (
+                "exited, alone in its group",
+                vec![exited(proc(60, 2, 60)), builder],
+                None,
+                exited_one,
+            ),
+            (
+                "exited, led a session that it may have made itself",
+                vec![exited(proc(60, 60, 60)), proc(61, 60, 60)],
+                None,
+                exited_one,
+            ),
+            (
+                "exited, a member, and the other one leaves the session",
+                vec![exited(proc(60, SID, SID)), proc(61, SID, SID)],
+                Some((Group, proc(61, 61, 61))),
+                exited_one,
+            ),
+            (
+                "exited, a member, and the other one's pid is reused",
+                vec![exited(proc(60, SID, SID)), proc(61, SID, SID)],
+                Some((
+                    Group,
+                    Proc {
+                        id: 99,
+                        ..proc(61, 2, 2)
+                    },
+                )),
+                exited_one,
+            ),
+            (
+                "exited, and was changing its group",
+                vec![exited(proc(60, 2, 2)), builder],
+                Some((Group, exited(proc(60, 2, 60)))),
+                exited_one,
+            ),
+            (
+                "gone, and its pid is reused",
+                vec![proc(60, SID, SID)],
+                Some((
+                    Id,
+                    Proc {
+                        id: 99,
+                        ..proc(60, 2, 2)
+                    },
+                )),
+                Seen::Vanished,
+            ),
+            (
+                "exited and gone, and its pid is reused",
+                vec![exited(proc(60, SID, SID)), builder],
+                Some((
+                    IsPastExit,
+                    Proc {
+                        id: 99,
+                        ..exited(proc(60, 2, 2))
+                    },
+                )),
+                Seen::Vanished,
+            ),
+        ] {
+            let mut table = Table::new(&procs);
+            table.then = then;
+            assert_eq!(look(&mut table, None), seen, "{what}");
+            assert_eq!(table.then.map(|_| ()), None, "{what}: nothing changed");
+            // Younger than the leader: the same.
+            let mut table = Table::new(&procs);
+            table.then = then;
+            assert_eq!(look(&mut table, Some(59)), seen, "{what}");
+        }
+
+        // Older than the leader: whatever it did since, and nothing is asked.
+        for it in [proc(60, 60, 60), exited(proc(60, 60, 60))] {
+            let mut table = Table::new(&[it]);
+            assert_eq!(look(&mut table, Some(61)), never);
+            assert_eq!(table.asked, [Id]);
+        }
+        // The leader itself.
+        let mut table = Table::new(&[exited(proc(60, SID, SID))]);
+        assert_eq!(look(&mut table, Some(60)), exited_one);
+
+        for question in [Id, Session, IsPastExit] {
+            let mut table = Table::new(&[exited(proc(60, 2, 60))]);
+            table.refuses = Some(question);
+            assert_eq!(look(&mut table, None), Seen::Refused);
+        }
+    }
+
+    /// A process counts as listed only if it had its pid before the list was
+    /// asked for (at 100), and only if that is known.
+    #[test]
+    fn a_later_process_with_a_listed_pid_isnt_the_listed_one() {
+        let it = |born| Proc {
+            born,
+            ..proc(60, 2, 2)
+        };
+        let later_one = Proc { id: 99, ..it(50) };
+        let refuses = Some(Question::Born);
+        for (procs, leader, then, refuses, listed) in [
+            (vec![it(99)], None, None, None, true),
+            (vec![it(100)], None, None, None, false),
+            (vec![it(101)], Some(59), None, None, false),
+            (vec![], None, None, None, false),
+            (vec![it(99)], None, None, refuses, false),
+            // Another one has the pid, and tells when it was started.
+            (vec![later_one], None, None, None, false),
+            (
+                vec![it(99)],
+                None,
+                Some((Question::Born, later_one)),
+                None,
+                false,
+            ),
+            // Older than the leader, so older than any list.
+            (vec![], Some(61), None, refuses, true),
+        ] {
+            let mut table = Table::new(&procs);
+            (table.then, table.refuses) = (then, refuses);
+            let mut system = System::new(table, SID, leader, later());
+            system.list().expect("list");
+            let answer = system.was_listed(60, 60).expect("answer");
+            assert_eq!(answer, listed, "{procs:?} {leader:?} {then:?}");
+        }
+    }
+
+    /// What the proof takes from XNU's source, asked of the system that this
+    /// runs on, whose source may not be published yet.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_kernel_answers_as_its_source_says() {
+        /// More than any pid, and so than any session's number.
+        const NO_SESSION: u32 = u32::MAX;
+        if is_translated() {
+            // Then births aren't used: see `macos_clock`.
+            assert_eq!(macos_clock(), 0);
+            return;
+        }
+        let mut xnu = Xnu;
+        let me = std::process::id();
+        let my_id = xnu.unique_id(me).expect("ask").expect("my id");
+        let my_group = xnu.group(me).expect("ask");
+        let mut last_id = my_id;
+        for round in 0..50 {
+            let before = mach_absolute_time();
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn");
+            let after = mach_absolute_time();
+            let pid = child.id();
+            let id = xnu.unique_id(pid).expect("ask").expect("its id");
+            let born = xnu.born(pid).expect("ask").expect("its birth");
+            let session = xnu.session(pid).expect("ask");
+            // A list isn't whole if many start at that moment.
+            let limit = Instant::now() + Duration::from_secs(60);
+            let (listing, listed) = loop {
+                let (listing, listed) = xnu.list(later()).expect("list");
+                if listing.whole {
+                    break (listing, listed);
+                }
+                assert!(Instant::now() < limit, "no list is whole");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            // Its input ends, and it exits. It isn't reaped yet.
+            drop(child.stdin.take());
+            while xnu.session(pid).expect("ask").is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let exited = (
+                xnu.is_past_exit(pid).expect("ask"),
+                xnu.unique_id(pid).expect("ask"),
+                xnu.group(pid).expect("ask"),
+                xnu.born(pid).expect("ask"),
+            );
+            // I am in its group, so I tell its session.
+            let seen = look_at_process(&mut xnu, pid, NO_SESSION, None, later()).expect("look");
+            child.wait().expect("reap");
+
+            assert!(id > last_id, "round {round}: {id} after {last_id}");
+            last_id = id;
+            assert!((before..after).contains(&born), "{before} {born} {after}");
+            assert!(born < listed && listing.pids.contains(&pid));
+            assert_eq!(session, xnu.session(me).expect("ask"));
+            assert_eq!(exited, (true, Some(id), my_group, Some(born)));
+            assert_eq!(seen, Seen::Never(id));
+            assert_ne!(xnu.unique_id(pid).expect("ask"), Some(id));
+        }
+        // An older process, and one of another user.
+        assert!(xnu.unique_id(1).expect("ask").expect("launchd's id") < my_id);
+        assert_eq!(xnu.session(1).expect("ask"), Some(1));
     }
 
     /// A process that takes a pid over after its owner was checked isn't
