@@ -1,17 +1,74 @@
-# contract-s16-macos handoff (rounds 4 and 5)
+# contract-s16-macos handoff (rounds 4 to 6)
 
 Worker: Claude Opus 5.6 · Branch `pedro/contract-s16-macos` · Status: written. `cargo fmt --all` and `cargo clippy -p atrium-host --all-targets -- -D warnings` pass on macOS. No test was run (D-123), and nothing ran on Linux.
 
 ## Done
 - `docs/agents/reviews/contract-s16-macos-round4-astra.md`: Astra's review as posted on PR #45.
 - `docs/contracts/m2-stage1.md`: §2 (07b, 18, 19, new 20), §3.5, S16 with its Test, §5 (the handshake's limits), §8, Appendix C.
-- `crates/atrium-host/src/peer.rs`: comments, and the stubs `VerifiedDaemon::is_same_process`, `OwnDaemon` and `own_daemon`. No behaviour.
+- `crates/atrium-host/src/peer.rs`: comments, and the stubs `VerifiedDaemon::is_same_process`, `OwnDaemon` and `own_daemon`, and `PeerError::Closed`, which nothing returns yet. No behaviour.
 - `docs/contracts/m1.md` is unchanged: the two contracts don't contradict each other. M1 §4 already asks for rule 1 before `replace` is acted on; m2 named the wrong function.
 
 `drop_inherited_sockets` and `without_sockets` are declared in §3.5 only. `process.rs` and `inherit.rs` aren't in this task's paths, so they have no stub.
 
+## Round 6's five findings
+All five are right, checked against `connect`, `same_user`, `replace_hello` and `Upgrade` on `dev`.
+
+| # | What changed |
+|---|---|
+| 1 | After the reply, a proven end counts only at the second look at the lock, which on macOS comes after `after_reply` passed. An error of `after_reply` is never a proof. One row for both |
+| 2 | 07b writes the hostile versions of its macOS rows; 13b's sentence names it |
+| 3, 4 | S16's prose is now two tables, one for an ordinary connection and one for a replacement. Each end has one outcome and one text, and the first line that fits decides. The user check keeps the socket's path. A replacement that isn't accepted has its own text, with only the fixed words |
+| 5 | The two rows as proposed. The hook covers the other answers that can't be made from outside, too |
+
+Texts that differ from `dev` and weren't in the review, all for a replacement and all M2S1-18's:
+- no answer: "The older daemon didn't answer. Try again.", in place of the verification text;
+- a protocol below 3 that the app may not signal is always the user's to quit. On Linux outside a development install `dev` says that the daemon couldn't be verified. No such daemon should exist;
+- a lock that can't be looked at any more: T2, in place of the system's error.
+
+`PeerError::Closed` is new because T3 depends on `ENOTCONN`, and `after_reply` had no way to say it.
+
+### Rule and row
+Each rule of S16's step 7, the four rules and "Unreachable or refused", with the Test row that fails without it. **New** means that the rule had no row before this round.
+
+| Rule | Row |
+|---|---|
+| 7.1: none of 0, 1 and 2 is the connection | the program's descriptor 0, 1 or 2 |
+| 7.1: not open, not a socket or another kind isn't it | **new:** a file, a pipe, another Unix socket, none open: accepted |
+| 7.1: another error, another size or no peer leaves it open; 7.2: then `EAGAIN` is a failure | **new:** the hook |
+| 7.2: the look comes after all three descriptors | `before_hello` held between its two reads |
+| 7.2: right before `Hello`, with no wait between | none. A test would have to put the wait there itself. `before_hello` isn't async; the review of M2S1-18 looks at the line after it |
+| 7.2: bytes are a failure, also after a close | the reply waits before `Hello`, also when its sender has closed |
+| 7.2: the end of the stream is unreachable | the peer that closes before `Hello` |
+| 7.2: `ECONNRESET` is unreachable; any other error is a failure | **new:** the hook. Neither was seen on a Mac |
+| 7.3: the whole token, after the first frame is whole | a child replies; the program runs again by `exec` |
+| 7.3: `ENOTCONN` is a failure | an `Incompatible` followed by a close |
+| 7.3: any other error is a failure | **new:** the hook |
+| 7.3: before anything in the frame is parsed or shown | the refused reply, each kind of frame |
+| 7.3: not a control frame, or over the limit | **new:** two more frames in that row |
+| 7.3: on the same connection | none of its own. Another connection has another last user only in an attack; `CheckedPeer` carries its own connection's check (18, requirement 2) |
+| Rule 1: nothing before `Hello`, also when full | it sends nothing before `Hello` |
+| Rule 2: half-close, then wait for the client, at most `REFUSAL_CLOSE_WAIT`, not longer if it keeps sending | after `Incompatible` the client reads the end of the stream |
+| Rule 2: within `REFUSAL_PATIENCE`, else closed at once | **new:** a write that fails, and one that is held |
+| Rule 2: a buffer of fixed size | none. Memory isn't something a test here can see reliably; the review of M2S1-19 looks at it |
+| Rule 2: `FINISH_PATIENCE` for all together | it stops within its limits in each of the waits |
+| Rule 3: before the arguments and any output | `--help` with a socket as descriptor 1 |
+| Rule 3: before a thread or another file | **new:** the first statement of `main`, read from its source |
+| Rule 3: what is replaced, closed and kept, a listener included | the row with descriptors 0, 1, 2, 20 and above 1,000; the listener is **new** |
+| Rule 3: a failure exits and writes nothing | the hook in `drop_inherited_sockets` |
+| Rule 4: no program that is started has a copy | each start place; the source list; for `Pty::spawn`, `req2_no_fd_above_2_leaks_into_the_shell` in `m2s1_pty.rs`, there already |
+| Rule 4: takes no lock | **new:** a start finishes while another child is held |
+| Rule 4: accepting never waits for a start | none. `server.rs` isn't M2S1-20's, so a lock around `accept` would be a change that its review sees |
+| Rule 4: passes its listener and connections to nobody on purpose | none of its own. The start places' row and the source list cover starts; nothing in `atriumd` sends a descriptor over a socket, and a test can't prove that nothing ever will |
+| Unreachable: before `Hello` | the peer that closes before `Hello` |
+| Unreachable: an end or `ANSWER_TIMEOUT` before the first frame is whole | **new:** every line of the two tables |
+| Unreachable: a proven end at the second look | **new:** the peer ends between its reply and that look |
+| Refused: every other end, its text, and no other try until asked | **new** for all but T1, T2 and T3: every line of the two tables |
+| Refused: another user's process | **new** in S16; `dev` has a unit test with a made-up uid |
+| Refused: a wrong pid in the reply | the fabricated handshake |
+| Replacement: only "replacement accepted" counts, and an unknown word isn't shown | the replacement row; the unknown word is **new** |
+
 ## Round 5's nine findings
-All nine are right. 3 is answered in another way than proposed.
+All nine are right. 3 is answered in another way than proposed. Round 6 replaced 8's texts by the two tables.
 
 | # | What changed |
 |---|---|
@@ -103,4 +160,4 @@ env CARGO_TARGET_DIR=/Users/pedro/.t-45 CARGO_BUILD_JOBS=2 cargo clippy --locked
 git diff 0a4c1d5c --stat
 ```
 
-The last one names the three files under "Done" that changed, this one and round 5's review, nothing else.
+The last one names the three files under "Done" that changed, this one and the reviews of rounds 5 and 6, nothing else.
