@@ -1,7 +1,7 @@
 #![doc = "Inspects Codex configuration files and active profile into ConfigSource entries."]
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 use atrium_protocol::policy::{ConfigSource, ConfigSourceKind, EnforcementReason, ReasonCode};
@@ -26,6 +26,10 @@ pub struct Inspection {
 
 /// The configuration key that chooses Codex's reasoning summaries.
 const SUMMARY_KEY: &str = "model_reasoning_summary";
+
+/// The largest configuration file that is read; a larger one counts as one
+/// that can't be read. Real ones are a few KB.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Inspection {
     /// The `summary` to send with `turn/start`: "auto", unless the user's
@@ -82,6 +86,9 @@ enum FileRole {
 ///   (managed hooks) and `rules/`;
 /// - the user folder (`CODEX_HOME`, or `~/.codex`): `config.toml`,
 ///   `hooks.json`, `rules/` and `plugins/`;
+/// - the active profile's `<name>.config.toml` in the user folder, which
+///   Codex 0.177 layers on top of the user's `config.toml`, or else its
+///   `[profiles.<name>]` table, which older versions read;
 /// - project layers: Codex "checks `.codex` directories from the project
 ///   root to the working directory". Atrium doesn't know which ancestor
 ///   Codex takes as the project root, nor which projects are trusted, so
@@ -176,7 +183,7 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
 
     for (kind, role, path, label) in files {
         let shown = display_path(&path, input.env);
-        match fs::read(&path) {
+        match read_config(&path) {
             Ok(bytes) => {
                 let sha = Some(sha256_hex(&bytes));
                 if role == FileRole::Hooks {
@@ -246,18 +253,33 @@ pub fn inspect(input: InspectInput<'_>) -> Inspection {
         }
     }
 
-    let active_profile = cli_profile.or(config_profile);
-    out.reasoning_summary_set = args_set_summary(input.args)
-        || parsed_configs
-            .iter()
-            .any(|(_, table)| table.contains_key(SUMMARY_KEY))
-        || active_profile
-            .as_deref()
-            .is_some_and(|name| profile_sets_summary(name, &parsed_configs, user_dir.as_deref()));
-    if let Some(profile_name) = active_profile {
-        out.active_profile = Some(profile_name.clone());
-        record_profile(&mut out, &profile_name, &parsed_configs);
+    out.active_profile = cli_profile.or(config_profile);
+    // `-p a -c profile=b` names two, and which one Codex loads depends on its
+    // version: both are inspected, so neither hides what the other enables.
+    let mut profiles: Vec<String> = out.active_profile.iter().cloned().collect();
+    for name in cli_profiles(input.profile, input.args) {
+        if !profiles.contains(&name) {
+            profiles.push(name);
+        }
     }
+    let pairs = record_config_pairs(&mut out, input.args, &profiles);
+    out.reasoning_summary_set = pairs
+        .iter()
+        .chain(parsed_configs.iter().map(|(_, table)| table))
+        .any(|table| table.contains_key(SUMMARY_KEY));
+    let mut upper_layers = Vec::new();
+    for name in &profiles {
+        let file = read_profile_file(&mut out, name, user_dir.as_deref(), input.env);
+        out.reasoning_summary_set |= profile_sets_summary(name, &parsed_configs, &file);
+        record_profile(&mut out, name, &parsed_configs, &file);
+        if let ProfileFile::Layer(shown, table) = file {
+            upper_layers.push((shown, table));
+        }
+    }
+    // Only now: the `[profiles]` tables of a profile's file, if any, name
+    // nothing, and those of the pairs are already accounted for.
+    parsed_configs.extend(upper_layers);
+    parsed_configs.extend(pairs.into_iter().map(|t| ("command line".to_owned(), t)));
 
     // Rules (.rules) and plugins folders are outside Atrium's parser and may
     // alter provider gating (`prefix_rule` allow-prefixes, plugin MCP/hooks).
@@ -484,6 +506,30 @@ fn hook_handlers(v: &Value) -> Option<usize> {
     Some(handlers)
 }
 
+/// Reads one configuration file of at most [`MAX_CONFIG_BYTES`]. A folder, a
+/// pipe or a device is an error: reading one could block or never end.
+fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Without `NONBLOCK`, opening a pipe waits for a writer. With `NOCTTY`, a
+    // terminal at the path doesn't become Atrium's own.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
+        .open(path)?;
+    // The opened file is checked, not the path, which may lead to something
+    // else by now.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::other("too large"));
+    }
+    Ok(bytes)
+}
+
 fn parse_toml(bytes: &[u8]) -> Option<toml::Table> {
     let text = std::str::from_utf8(bytes).ok()?;
     text.parse::<toml::Table>().ok()
@@ -692,7 +738,19 @@ fn plugins_from_entries(
     }
 }
 
+/// Records the plugins that the config layers name. A plugin is left out only
+/// when every layer that names it has `enabled = false`: otherwise Codex may
+/// merge the layers into an enabled plugin with the hooks of all of them.
 fn record_config_plugins(out: &mut Inspection, parsed_configs: &[(String, toml::Table)]) {
+    let disabled =
+        |val: &toml::Value| val.get("enabled").and_then(toml::Value::as_bool) == Some(false);
+    let may_run: std::collections::HashSet<&String> = parsed_configs
+        .iter()
+        .filter_map(|(_, table)| table.get("plugins")?.as_table())
+        .flatten()
+        .filter(|(_, val)| !disabled(val))
+        .map(|(name, _)| name)
+        .collect();
     for (shown, table) in parsed_configs {
         let Some(plugins) = table.get("plugins").and_then(toml::Value::as_table) else {
             continue;
@@ -701,12 +759,7 @@ fn record_config_plugins(out: &mut Inspection, parsed_configs: &[(String, toml::
         names.sort();
         for name in names {
             let val = &plugins[name];
-            if val
-                .as_table()
-                .and_then(|t| t.get("enabled"))
-                .and_then(toml::Value::as_bool)
-                == Some(false)
-            {
+            if !may_run.contains(name) {
                 continue;
             }
             if val
@@ -733,149 +786,318 @@ fn record_config_plugins(out: &mut Inspection, parsed_configs: &[(String, toml::
     }
 }
 
-fn record_profile(out: &mut Inspection, name: &str, parsed_configs: &[(String, toml::Table)]) {
-    let mut found = None;
-    for (shown, table) in parsed_configs.iter().rev() {
-        if let Some(profiles) = table.get("profiles").and_then(toml::Value::as_table)
-            && let Some(profile_val) = profiles.get(name)
-        {
-            found = Some((shown.clone(), profile_val));
-            break;
-        }
+/// What `$CODEX_HOME/<name>.config.toml` says about the active profile.
+#[derive(Debug)]
+enum ProfileFile {
+    /// There is no such file, or no user folder.
+    Missing,
+    /// The name isn't a plain file name, so nothing was read.
+    BadName,
+    /// The file exists, but can't be read or isn't TOML.
+    Broken,
+    /// The file as shown, and its settings.
+    Layer(String, toml::Table),
+}
+
+/// Reads the active profile's own file as Codex 0.177 does
+/// (`-p`: "Layer `$CODEX_HOME/<name>.config.toml` on top of the base user
+/// config") and records it as a source, with its hooks. A file that can't be
+/// read may declare hooks, as in a broken `config.toml`: fail closed.
+fn read_profile_file(
+    out: &mut Inspection,
+    name: &str,
+    user_dir: Option<&Path>,
+    env: &[(String, String)],
+) -> ProfileFile {
+    // The name can come from a project's config: only a plain file name is looked up, so it
+    // can't point outside the user folder.
+    let plain = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
+    if !plain {
+        // Codex may refuse the name or read a file that Atrium doesn't.
+        out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: format!(
+                "profile '{name}' isn't a plain file name, so its config isn't read: treated as hooks outside Atrium"
+            ),
+        });
+        return ProfileFile::BadName;
     }
-    match found {
+    let Some(dir) = user_dir else {
+        return ProfileFile::Missing;
+    };
+    let path = dir.join(format!("{name}.config.toml"));
+    let shown = display_path(&path, env);
+    let (sha256, table, problem) = match read_config(&path) {
+        Ok(bytes) => (
+            Some(sha256_hex(&bytes)),
+            parse_toml(&bytes),
+            "doesn't parse",
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => return ProfileFile::Missing,
+        Err(_) => (None, None, "can't be read"),
+    };
+    out.sources.push(ConfigSource {
+        kind: ConfigSourceKind::ExplicitSettings,
+        path: shown.clone(),
+        sha256,
+        inspected: table.is_some(),
+    });
+    let Some(table) = table else {
+        out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: format!(
+                "profile '{name}' config {problem} ({shown}): treated as hooks outside Atrium"
+            ),
+        });
+        return ProfileFile::Broken;
+    };
+    if has_hooks_feature(&table) {
+        out.reasons.push(profile_hooks_reason(name, &shown));
+    }
+    ProfileFile::Layer(shown, table)
+}
+
+fn profile_hooks_reason(name: &str, shown: &str) -> EnforcementReason {
+    EnforcementReason {
+        code: ReasonCode::ExternalHooks,
+        message: format!("profile '{name}' enables Codex hooks ({shown})"),
+    }
+}
+
+/// Records the profile's `[profiles.<name>]` table, where Codex versions
+/// before `<name>.config.toml` keep it. When the file exists it is the
+/// profile's source and the table isn't one. The hooks of every such table
+/// count either way: the Codex version isn't known here, and an older one
+/// reads the tables, of any layer, and not the file.
+fn record_profile(
+    out: &mut Inspection,
+    name: &str,
+    parsed_configs: &[(String, toml::Table)],
+    file: &ProfileFile,
+) {
+    let mut found = None;
+    for (shown, table) in parsed_configs {
+        let Some(profile_val) = table.get("profiles").and_then(|p| p.get(name)) else {
+            continue;
+        };
+        if profile_val.as_table().is_some_and(has_hooks_feature) {
+            out.reasons.push(profile_hooks_reason(name, shown));
+        }
+        found = Some((shown, profile_val));
+    }
+    if matches!(file, ProfileFile::Broken | ProfileFile::Layer(..)) {
+        return;
+    }
+    out.sources.push(match found {
         Some((shown, profile_val)) => {
-            if let Some(pt) = profile_val.as_table()
-                && has_hooks_feature(pt)
-            {
-                out.reasons.push(EnforcementReason {
-                    code: ReasonCode::ExternalHooks,
-                    message: format!("profile '{name}' enables Codex hooks ({shown})"),
-                });
-            }
             let bytes = toml::to_string(profile_val)
                 .map(String::into_bytes)
                 .unwrap_or_default();
-            out.sources.push(ConfigSource {
+            ConfigSource {
                 kind: ConfigSourceKind::ExplicitSettings,
                 path: format!("{shown}#profiles.{name}"),
                 sha256: Some(sha256_hex(&bytes)),
                 inspected: true,
-            });
+            }
         }
-        None => {
-            out.sources.push(ConfigSource {
-                kind: ConfigSourceKind::ExplicitSettings,
-                path: format!("profile:{name}"),
-                sha256: None,
-                inspected: false,
-            });
-        }
-    }
+        None => ConfigSource {
+            kind: ConfigSourceKind::ExplicitSettings,
+            path: format!("profile:{name}"),
+            sha256: None,
+            inspected: false,
+        },
+    });
 }
 
-/// The active profile sets the summary: in a `[profiles.<name>]` table, or in
-/// its own `<name>.config.toml` file in the user folder.
+/// The active profile sets the summary: in its own file, or, when that has
+/// no settings to read, in a `[profiles.<name>]` table.
 fn profile_sets_summary(
     name: &str,
     parsed_configs: &[(String, toml::Table)],
-    user_dir: Option<&Path>,
+    file: &ProfileFile,
 ) -> bool {
-    let in_table = parsed_configs.iter().any(|(_, table)| {
+    if let ProfileFile::Layer(_, table) = file {
+        return table.contains_key(SUMMARY_KEY);
+    }
+    parsed_configs.iter().any(|(_, table)| {
         table
             .get("profiles")
             .and_then(|p| p.get(name))
             .and_then(|p| p.get(SUMMARY_KEY))
             .is_some()
-    });
-    // The name can come from a project's config: only a plain file name is looked up, so it
-    // can't point outside the user folder.
-    let plain = !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..";
-    in_table
-        || user_dir
-            .filter(|_| plain)
-            .and_then(|dir| fs::read(dir.join(format!("{name}.config.toml"))).ok())
-            .and_then(|bytes| parse_toml(&bytes))
-            .is_some_and(|table| table.contains_key(SUMMARY_KEY))
+    })
 }
 
-/// A `-c` / `--config` override on the command line sets the summary.
-fn args_set_summary(args: &[String]) -> bool {
+/// A command-line argument that chooses a profile or sets a config key.
+#[derive(Debug, Clone, Copy)]
+enum CliArg<'a> {
+    /// The value of `-p` / `--profile`.
+    Profile(&'a str),
+    /// The `key=value` of `-c` / `--config`, as written.
+    Pair(&'a str),
+}
+
+impl CliArg<'_> {
+    /// The profile it names, if any.
+    fn profile(self) -> Option<String> {
+        let name = match self {
+            Self::Profile(name) => name.to_owned(),
+            Self::Pair(raw) => match read_pair(raw)?.remove("profile")? {
+                toml::Value::String(name) => name,
+                toml::Value::Array(_) | toml::Value::Table(_) => return None,
+                // `profile=5`, unquoted.
+                other => other.to_string(),
+            },
+        };
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+/// The arguments that matter here, in order.
+fn cli_args(args: &[String]) -> Vec<CliArg<'_>> {
+    /// The value attached to a short flag: `-pNAME` or `-p=NAME`.
+    fn attached<'a>(arg: &'a str, flag: &str) -> Option<&'a str> {
+        let rest = arg.strip_prefix(flag)?;
+        Some(rest.strip_prefix('=').unwrap_or(rest))
+    }
+    let mut out = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        let pair = if arg == "-c" || arg == "--config" {
-            iter.next().map(String::as_str)
-        } else {
-            arg.strip_prefix("--config=").or_else(|| {
-                arg.strip_prefix("-c")
-                    .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
-            })
-        };
-        if pair
-            .and_then(|pair| pair.split_once('='))
-            .is_some_and(|(key, _)| key.trim() == SUMMARY_KEY)
-        {
-            return true;
+        match arg.as_str() {
+            "-p" | "--profile" => out.extend(iter.next().map(|v| CliArg::Profile(v))),
+            "-c" | "--config" => out.extend(iter.next().map(|v| CliArg::Pair(v))),
+            arg => {
+                let profile = arg
+                    .strip_prefix("--profile=")
+                    .or_else(|| attached(arg, "-p"));
+                let pair = arg
+                    .strip_prefix("--config=")
+                    .or_else(|| attached(arg, "-c"));
+                out.extend(profile.map(CliArg::Profile));
+                out.extend(pair.map(CliArg::Pair));
+            }
         }
     }
-    false
+    out
 }
 
+/// Reads a `key=value` pair into the settings it stands for, or `None` when
+/// its key can't be read.
+fn read_pair(raw: &str) -> Option<toml::Table> {
+    if let Some(table) = parse_toml(raw.as_bytes()) {
+        return Some(table);
+    }
+    let (key, value) = split_pair(raw)?;
+    // Codex takes a value that isn't TOML as a plain string.
+    let text = toml::Value::String(value.to_owned());
+    if let Some(table) = parse_toml(format!("{key} = {text}").as_bytes()) {
+        return Some(table);
+    }
+    if key.contains(['"', '\'', '\\']) {
+        return None;
+    }
+    // A bare key that TOML wants quoted (`plugins.a@b.enabled`): each part
+    // between dots is a name.
+    let mut value = parse_toml(format!("v = {value}").as_bytes())
+        .and_then(|mut table| table.remove("v"))
+        .unwrap_or(text);
+    let mut parts: Vec<&str> = key.split('.').map(str::trim).collect();
+    let first = parts.remove(0);
+    for part in parts.into_iter().rev() {
+        value = toml::Value::Table(toml::Table::from_iter([(part.to_owned(), value)]));
+    }
+    Some(toml::Table::from_iter([(first.to_owned(), value)]))
+}
+
+/// Splits a pair at its first `=` outside quotes.
+fn split_pair(raw: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (at, c) in raw.char_indices() {
+        match quote {
+            _ if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '=' => return Some((raw[..at].trim(), raw[at + 1..].trim())),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Reads the `-c` / `--config` pairs, which Codex puts above every file, one
+/// table each, and records the hooks they enable or declare at the top level
+/// or in the table of one of these profiles. Their plugins are recorded with
+/// the files' (`record_config_plugins`). A pair that turns hooks off changes
+/// nothing: a hook that a file declares is reported all the same.
+fn record_config_pairs(
+    out: &mut Inspection,
+    args: &[String],
+    profiles: &[String],
+) -> Vec<toml::Table> {
+    let mut tables = Vec::new();
+    let mut unread = false;
+    for arg in cli_args(args) {
+        let CliArg::Pair(raw) = arg else { continue };
+        match read_pair(raw) {
+            Some(table) => tables.push(table),
+            // Its key can't be read: it may name hooks, also through an
+            // escape. Fail closed.
+            None => unread |= raw.contains("hooks") || raw.contains('\\'),
+        }
+    }
+    // The pair itself isn't shown: it may hold a secret.
+    if unread {
+        out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: "a -c / --config argument can't be read: treated as hooks outside Atrium"
+                .into(),
+        });
+    }
+    if tables.iter().any(|table| {
+        has_hooks_feature(table)
+            || profiles
+                .iter()
+                .filter_map(|name| table.get("profiles")?.get(name)?.as_table())
+                .any(has_hooks_feature)
+    }) {
+        out.reasons.push(EnforcementReason {
+            code: ReasonCode::ExternalHooks,
+            message: "a -c / --config argument enables Codex hooks".into(),
+        });
+    }
+    tables
+}
+
+/// The profiles that the command line names in its two ways: the last `-p`
+/// (the `profile` option is one) and the last `profile` pair.
+fn cli_profiles(profile: Option<&str>, args: &[String]) -> Vec<String> {
+    let option = profile.filter(|p| !p.is_empty()).map(str::to_owned);
+    let (flags, pairs): (Vec<_>, Vec<_>) = cli_args(args)
+        .into_iter()
+        .partition(|arg| matches!(arg, CliArg::Profile(_)));
+    let last = |args: Vec<CliArg<'_>>| args.into_iter().rev().find_map(CliArg::profile);
+    option
+        .or_else(|| last(flags))
+        .into_iter()
+        .chain(last(pairs))
+        .collect()
+}
+
+/// The profile that the options or the arguments name; the last argument wins.
+///
+/// Codex 0.177 refuses the config-pair forms (`-c profile=…`,
+/// `--config profile=…`) at startup and wants `-p`. Older versions take them,
+/// so they are still read; with a newer Codex there is no session to report.
 fn cli_profile_override(profile: Option<&str>, args: &[String]) -> Option<String> {
     if let Some(p) = profile
         && !p.is_empty()
     {
         return Some(p.to_owned());
     }
-    let mut iter = args.iter();
-    let mut from_args = None;
-    while let Some(arg) = iter.next() {
-        if matches!(arg.as_str(), "-p" | "--profile") {
-            if let Some(val) = iter.next()
-                && !val.is_empty()
-            {
-                from_args = Some((*val).clone());
-            }
-        } else if let Some(val) = arg.strip_prefix("--profile=").or_else(|| {
-            arg.strip_prefix("-p")
-                .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
-        }) {
-            if !val.is_empty() {
-                from_args = Some(val.to_owned());
-            }
-        } else if matches!(arg.as_str(), "-c" | "--config") {
-            if let Some(kv) = iter.next()
-                && let Some(val) = parse_profile_kv(kv)
-            {
-                from_args = Some(val);
-            }
-        } else if let Some(kv) = arg.strip_prefix("--config=").or_else(|| {
-            arg.strip_prefix("-c")
-                .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
-        }) && let Some(val) = parse_profile_kv(kv)
-        {
-            from_args = Some(val);
-        }
-    }
-    from_args
-}
-
-fn parse_profile_kv(kv: &str) -> Option<String> {
-    let (k, v) = kv.split_once('=')?;
-    if k.trim() != "profile" {
-        return None;
-    }
-    let trimmed = v.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
-        .unwrap_or(trimmed);
-    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+    cli_args(args).into_iter().rev().find_map(CliArg::profile)
 }
 
 fn resolve_codex_home(env: &[(String, String)], override_dir: Option<&str>) -> Option<PathBuf> {
@@ -1101,6 +1323,529 @@ mod tests {
         for name in ["../outside", "nested/inner", absolute.as_str()] {
             assert!(!summary_set(&root, name), "{name}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Inspects with the user folder at `root/codex`, the cwd at `root/work`
+    /// and these command-line arguments.
+    fn inspect_args(root: &Path, args: &[&str]) -> Inspection {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        inspect(InspectInput {
+            cwd: &root.join("work"),
+            env: &[],
+            profile: None,
+            args: &args,
+            user_dir: Some(&root.join("codex").display().to_string()),
+            system_dir: Some(&root.join("system")),
+        })
+    }
+
+    /// The one source recorded for the active profile.
+    fn profile_source(i: &Inspection) -> &ConfigSource {
+        let found: Vec<_> = i
+            .sources
+            .iter()
+            .filter(|s| s.kind == ConfigSourceKind::ExplicitSettings)
+            .collect();
+        assert_eq!(found.len(), 1, "{:?}", i.sources);
+        found[0]
+    }
+
+    const HOOKS_ON: &str = "[features]\nhooks = true\n";
+    const TABLE_HOOKS_ON: &str = "[profiles.strict.features]\nhooks = true\n";
+
+    #[test]
+    fn a_profile_file_is_the_profiles_source() {
+        let root = tmp_dir("profile-file-only");
+        let text = "model = \"gpt-5\"\n";
+        write(&root.join("codex/strict.config.toml"), text);
+        write(&root.join("codex/config.toml"), "model = \"other\"\n");
+        for args in [
+            &["-p", "strict"][..],
+            &["--profile", "strict"],
+            &["--profile=strict"],
+        ] {
+            let i = inspect_args(&root, args);
+            let src = profile_source(&i);
+            assert!(src.path.ends_with("codex/strict.config.toml"), "{src:?}");
+            assert!(src.inspected);
+            assert_eq!(src.sha256, Some(sha256_hex(text.as_bytes())));
+            assert!(i.reasons.is_empty(), "{:?}", i.reasons);
+        }
+        // Without the profile, the file isn't read.
+        let i = inspect_args(&root, &[]);
+        assert_eq!(i.sources.len(), 1, "{:?}", i.sources);
+
+        // Its hooks and plugins count as the base config's do.
+        write(
+            &root.join("codex/strict.config.toml"),
+            "[[hooks.PreToolUse]]\n\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"x\"\n\n[plugins.extra]\nenabled = true\n",
+        );
+        let i = inspect_args(&root, &["-p", "strict"]);
+        assert!(profile_source(&i).inspected);
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        assert!(gated_classes_are_unknown(&i));
+        assert!(
+            i.sources.iter().any(|s| s.kind == ConfigSourceKind::Plugin
+                && s.path.ends_with("codex/strict.config.toml#plugins.extra")),
+            "{:?}",
+            i.sources
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_table_is_read_when_there_is_no_file() {
+        let root = tmp_dir("profile-table-only");
+        write(&root.join("codex/config.toml"), TABLE_HOOKS_ON);
+        let i = inspect_args(&root, &["-p", "strict"]);
+        let src = profile_source(&i);
+        assert!(src.path.ends_with("codex/config.toml#profiles.strict"));
+        assert!(src.inspected);
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+
+        // A project's table for the same profile doesn't hide the user's hooks.
+        write(
+            &root.join("work/.codex/config.toml"),
+            "[profiles.strict]\nmodel = \"gpt-5\"\n",
+        );
+        let i = inspect_args(&root, &["-p", "strict"]);
+        let src = profile_source(&i);
+        assert!(
+            src.path
+                .ends_with("work/.codex/config.toml#profiles.strict")
+        );
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_file_wins_over_the_table() {
+        let root = tmp_dir("profile-both");
+        let base = root.join("codex/config.toml");
+        let file = root.join("codex/strict.config.toml");
+        write(
+            &base,
+            "[profiles.strict]\nmodel_reasoning_summary = \"none\"\n",
+        );
+        write(&file, "model = \"gpt-5\"\n");
+        let i = inspect_args(&root, &["-p", "strict"]);
+        assert!(
+            profile_source(&i)
+                .path
+                .ends_with("codex/strict.config.toml")
+        );
+        assert!(!i.reasoning_summary_set, "the table's setting isn't used");
+        assert!(i.reasons.is_empty(), "{:?}", i.reasons);
+
+        write(&file, "model_reasoning_summary = \"none\"\n");
+        write(&base, "[profiles.strict]\nmodel = \"gpt-5\"\n");
+        assert!(inspect_args(&root, &["-p", "strict"]).reasoning_summary_set);
+
+        // An older Codex reads the table: its hooks are never left out.
+        write(&base, TABLE_HOOKS_ON);
+        write(&file, "[features]\nhooks = false\n");
+        let i = inspect_args(&root, &["-p", "strict"]);
+        assert!(
+            profile_source(&i)
+                .path
+                .ends_with("codex/strict.config.toml")
+        );
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_without_a_file_or_a_table_is_uninspected() {
+        let root = tmp_dir("profile-neither");
+        write(&root.join("codex/config.toml"), "model = \"gpt-5\"\n");
+        write(&root.join("codex/other.config.toml"), HOOKS_ON);
+        let i = inspect_args(&root, &["-p", "ghost"]);
+        let src = profile_source(&i);
+        assert_eq!(src.path, "profile:ghost");
+        assert!(!src.inspected && src.sha256.is_none());
+        assert!(i.reasons.is_empty(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Codex could read a file for such a name that Atrium doesn't look at,
+    /// so the gated classes are Unknown.
+    #[test]
+    fn a_profile_name_that_is_not_a_file_name_reads_nothing_and_downgrades() {
+        let root = tmp_dir("profile-hostile");
+        write(&root.join("outside.config.toml"), HOOKS_ON);
+        write(&root.join("codex/nested/inner.config.toml"), HOOKS_ON);
+        let absolute = root.join("outside").display().to_string();
+        for name in [
+            "../outside",
+            "nested/inner",
+            "nested\\inner",
+            ".",
+            "..",
+            absolute.as_str(),
+        ] {
+            let i = inspect_args(&root, &["-p", name]);
+            let src = profile_source(&i);
+            assert_eq!(src.path, format!("profile:{name}"));
+            assert!(!src.inspected && src.sha256.is_none(), "{name}");
+            assert_eq!(i.reasons.len(), 1, "{name}: {:?}", i.reasons);
+            assert!(i.external_hooks(), "{name}");
+            assert!(gated_classes_are_unknown(&i), "{name}");
+        }
+        // An empty name names no profile.
+        let i = inspect_args(&root, &["--profile="]);
+        assert!(i.active_profile.is_none() && i.sources.is_empty());
+
+        // A name that a project's config chose is checked too.
+        write(
+            &root.join("work/.codex/config.toml"),
+            "profile = \"../outside\"\n",
+        );
+        let i = inspect_args(&root, &[]);
+        assert_eq!(profile_source(&i).path, "profile:../outside");
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_broken_profile_file_downgrades_as_a_broken_config_does() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tmp_dir("profile-broken");
+        let file = root.join("codex/strict.config.toml");
+        // The table is no answer for a file that exists.
+        write(
+            &root.join("codex/config.toml"),
+            "[profiles.strict]\nmodel = \"gpt-5\"\n",
+        );
+        let check = |case: &str, hashed: bool| {
+            let i = inspect_args(&root, &["-p", "strict"]);
+            let src = profile_source(&i);
+            assert!(src.path.ends_with("codex/strict.config.toml"), "{case}");
+            assert!(!src.inspected, "{case}");
+            assert_eq!(src.sha256.is_some(), hashed, "{case}");
+            assert!(i.external_hooks(), "{case}: {:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i), "{case}");
+        };
+        fs::write(&file, "not valid = [toml").unwrap();
+        check("not TOML", true);
+        fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+        check("not UTF-8", true);
+
+        // No read permission (skipped as root, which reads it anyway).
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&file).is_err() {
+            check("no permission", false);
+        }
+        fs::remove_file(&file).unwrap();
+
+        fs::create_dir(&file).unwrap();
+        check("a folder", false);
+        fs::remove_dir(&file).unwrap();
+
+        symlink("/dev/null", &file).unwrap();
+        check("a device", false);
+        fs::remove_file(&file).unwrap();
+
+        // Valid TOML, one byte too long.
+        let mut big = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+        fs::write(&file, &big).unwrap();
+        check("too large", false);
+        big.pop();
+        fs::write(&file, &big).unwrap();
+        let i = inspect_args(&root, &["-p", "strict"]);
+        assert!(profile_source(&i).inspected, "the largest size is read");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_base_config_that_is_too_large_downgrades() {
+        let root = tmp_dir("config-too-large");
+        let big = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+        fs::create_dir_all(root.join("codex")).unwrap();
+        fs::write(root.join("codex/config.toml"), &big).unwrap();
+        let i = inspect_args(&root, &[]);
+        assert_eq!(i.sources.len(), 1, "{:?}", i.sources);
+        assert!(!i.sources[0].inspected && i.sources[0].sha256.is_none());
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_pairs_come_before_the_profile_file() {
+        let root = tmp_dir("profile-pairs");
+        let file = root.join("codex/strict.config.toml");
+        write(&file, "[features]\nhooks = false\n");
+        assert!(!inspect_args(&root, &["-p", "strict"]).external_hooks());
+        for pair in [
+            "features.hooks=true",
+            "features={hooks=true}",
+            "hooks.PreToolUse=[{hooks=[{type=\"command\",command=\"x\"}]}]",
+            // Not TOML: Codex takes the value as a string.
+            "hooks.managed_dir=/x",
+            "profiles.strict.features.hooks=true",
+        ] {
+            for args in [
+                vec!["-p".to_owned(), "strict".into(), "-c".into(), pair.into()],
+                vec!["--profile=strict".to_owned(), format!("--config={pair}")],
+            ] {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let i = inspect_args(&root, &args);
+                assert!(i.external_hooks(), "{args:?}: {:?}", i.reasons);
+                assert!(gated_classes_are_unknown(&i), "{args:?}");
+            }
+        }
+        for pair in [
+            "features.hooks=false",
+            "hooks={}",
+            "mcp_servers.hooks.command=/x",
+            "profiles.other.features.hooks=true",
+        ] {
+            let i = inspect_args(&root, &["-p", "strict", "-c", pair]);
+            assert!(!i.external_hooks(), "{pair}: {:?}", i.reasons);
+        }
+
+        // The summary: the pair sets it whatever the file says.
+        let pair = "model_reasoning_summary=none";
+        assert!(!inspect_args(&root, &["-p", "strict"]).reasoning_summary_set);
+        assert!(inspect_args(&root, &["-p", "strict", "-c", pair]).reasoning_summary_set);
+
+        // Turning hooks off on the command line doesn't hide the file's.
+        write(&file, HOOKS_ON);
+        let i = inspect_args(&root, &["-p", "strict", "-c", "features.hooks=false"]);
+        assert!(i.external_hooks(), "{:?}", i.reasons);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review round 1, finding 1: the spellings of a pair that declares hooks.
+    #[test]
+    fn hooks_in_a_config_pair_are_found_in_every_spelling() {
+        let root = tmp_dir("pair-spellings");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        for (profile, pair) in [
+            ("strict", r#""hooks".managed_dir=/x"#),
+            ("strict", "'hooks'.managed_dir=/x"),
+            ("strict", r#""hooks"."k=v"="/x""#),
+            ("strict", r#""hooks"."k=v"=/x"#),
+            ("strict", r#""hooks"."k\"=v"=/x"#),
+            ("strict", r#""\u0068ooks".managed_dir=/x"#),
+            ("strict", r#""features"."hooks"=true"#),
+            ("strict", "profiles.strict.hooks.managed_dir=/x"),
+            ("a.b", r#"profiles."a.b".hooks.managed_dir=/x"#),
+            ("a=b", r#"profiles."a=b".features.hooks=true"#),
+            ("a b", "profiles.a b.features.hooks=true"),
+            (
+                "strict",
+                r#"plugins.extra.hooks.PreToolUse=[{hooks=[{type="command",command="x"}]}]"#,
+            ),
+            ("strict", "plugins.extra.hooks.managed_dir=/x"),
+            ("strict", "plugins.extra@market.hooks.managed_dir=/x"),
+            (
+                "strict",
+                "plugins.extra@market={hooks={managed_dir=\"/x\"}}",
+            ),
+            // Keys that can't be read.
+            ("strict", r#""hooks.managed_dir=/x"#),
+            ("strict", r#""hooks"x.managed_dir=/x"#),
+            ("strict", r#""\u0068ooks"x.managed_dir=/x"#),
+        ] {
+            let i = inspect_args(&root, &["-p", profile, "-c", pair]);
+            assert!(i.external_hooks(), "{pair}: {:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i), "{pair}");
+            assert!(
+                i.reasons.iter().all(|r| !r.message.contains("/x")),
+                "a value is shown: {:?}",
+                i.reasons
+            );
+        }
+        for pair in [
+            r#""model"=hooks"#,
+            "model=a=hooks",
+            r#"mcp_servers."hooks".command=/x"#,
+            r#"profiles."other".hooks.managed_dir=/x"#,
+            "plugins.extra.enabled=true",
+        ] {
+            let i = inspect_args(&root, &["-p", "strict", "-c", pair]);
+            assert!(!i.external_hooks(), "{pair}: {:?}", i.reasons);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quoted_profile_and_summary_keys_are_read() {
+        let root = tmp_dir("pair-quoted-keys");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        for value in ["strict", "\"strict\"", "'strict'"] {
+            for key in ["\"profile\"", "'profile'"] {
+                let args = vec!["-c".into(), format!("{key}={value}")];
+                assert_eq!(
+                    cli_profile_override(None, &args).as_deref(),
+                    Some("strict"),
+                    "{args:?}"
+                );
+            }
+        }
+        for pair in [
+            "\"model_reasoning_summary\"=none",
+            "'model_reasoning_summary'=\"none\"",
+        ] {
+            assert!(
+                inspect_args(&root, &["-c", pair]).reasoning_summary_set,
+                "{pair}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review round 1, finding 2: `-p` and a `profile` pair that disagree.
+    /// `active_profile` is the last one (#40), but an older Codex may prefer
+    /// `-p`, so neither hides what the other enables.
+    #[test]
+    fn a_profile_flag_and_a_different_profile_pair_are_both_reported() {
+        let root = tmp_dir("profile-two");
+        let calm = "model = \"gpt-5\"\n";
+        let plugin = "[plugins.extra]\nenabled = true\n";
+        let strict = root.join("codex/strict.config.toml");
+        write(&root.join("codex/calm.config.toml"), calm);
+        write(&strict, &format!("{HOOKS_ON}{plugin}"));
+        let sources = |i: &Inspection| -> Vec<String> {
+            i.sources
+                .iter()
+                .filter(|s| s.kind == ConfigSourceKind::ExplicitSettings)
+                .map(|s| s.path.rsplit('/').next().unwrap().to_owned())
+                .collect()
+        };
+        for (args, active) in [
+            (["-p", "strict", "-c", "profile=calm"], "calm"),
+            (["-c", "profile=calm", "-p", "strict"], "strict"),
+            (["-p", "calm", "-c", "profile=strict"], "strict"),
+            (["-c", "profile=strict", "-p", "calm"], "calm"),
+        ] {
+            let i = inspect_args(&root, &args);
+            assert_eq!(i.active_profile.as_deref(), Some(active), "{args:?}");
+            let mut found = sources(&i);
+            assert!(found[0].starts_with(active), "{args:?}: {found:?}");
+            found.sort();
+            assert_eq!(found, ["calm.config.toml", "strict.config.toml"]);
+            assert!(i.external_hooks(), "{args:?}: {:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i), "{args:?}");
+            assert!(
+                i.sources
+                    .iter()
+                    .any(|s| s.path.ends_with("strict.config.toml#plugins.extra")),
+                "{args:?}: {:?}",
+                i.sources
+            );
+        }
+
+        // The profile that isn't active, in each other form.
+        let args = ["-p", "strict", "-c", "profile=calm"];
+        fs::write(&strict, "not valid = [toml").unwrap();
+        assert!(inspect_args(&root, &args).external_hooks(), "broken");
+        fs::remove_file(&strict).unwrap();
+        write(&root.join("codex/config.toml"), TABLE_HOOKS_ON);
+        assert!(inspect_args(&root, &args).external_hooks(), "a table");
+        fs::remove_file(root.join("codex/config.toml")).unwrap();
+        assert!(!inspect_args(&root, &args).external_hooks());
+        let hostile = ["-p", "../strict", "-c", "profile=calm"];
+        assert!(inspect_args(&root, &hostile).external_hooks(), "a bad name");
+        let pair = "profiles.strict.features.hooks=true";
+        let i = inspect_args(&root, &["-p", "strict", "-c", "profile=calm", "-c", pair]);
+        assert!(i.external_hooks(), "a pair");
+
+        // The same name twice is one profile.
+        let i = inspect_args(&root, &["-p", "calm", "-c", "profile=calm"]);
+        assert_eq!(sources(&i), ["calm.config.toml"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review round 1, finding 3: only a regular file is read.
+    #[test]
+    fn an_opened_device_is_not_an_empty_config() {
+        assert!(read_config(Path::new("/dev/null")).is_err());
+
+        let root = tmp_dir("open-config");
+        let path = root.join("config.toml");
+        write(&path, "model = \"gpt-5\"\n");
+        assert_eq!(read_config(&path).unwrap(), b"model = \"gpt-5\"\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review round 1, finding 3: a pipe that nobody writes to is a file that
+    /// can't be read, and doesn't hold up the session.
+    #[test]
+    fn a_named_pipe_without_a_writer_never_blocks() {
+        let root = tmp_dir("config-pipe");
+        fs::create_dir_all(root.join("codex")).unwrap();
+        for file in ["config.toml", "strict.config.toml"] {
+            // rustix has no `mkfifo` on macOS.
+            let made = std::process::Command::new("mkfifo")
+                .arg(root.join("codex").join(file))
+                .status()
+                .unwrap();
+            assert!(made.success(), "{file}: {made:?}");
+        }
+        // On its own thread: an open that waits would never come back.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cwd = root.clone();
+        std::thread::spawn(move || tx.send(inspect_args(&cwd, &["-p", "strict"])));
+        let i = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("opening a pipe waited for a writer");
+        assert_eq!(i.sources.len(), 2, "{:?}", i.sources);
+        assert!(i.sources.iter().all(|s| !s.inspected && s.sha256.is_none()));
+        assert_eq!(i.reasons.len(), 2, "{:?}", i.reasons);
+        assert!(
+            i.reasons
+                .iter()
+                .all(|r| r.message.contains("can't be read"))
+        );
+        assert!(gated_classes_are_unknown(&i));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Review round 1, finding 4: `enabled = false` in one layer doesn't hide
+    /// the plugin's hooks when another layer, or a pair, can turn it on.
+    #[test]
+    fn a_disabled_plugins_hooks_count_when_another_layer_names_it() {
+        let root = tmp_dir("plugin-reenabled");
+        let off = "[plugins.extra]\nenabled = false\n\n[[plugins.extra.hooks.PreToolUse]]\nmatcher = \"Bash\"\n";
+        let on = "[plugins.extra]\nenabled = true\n";
+        let base = root.join("codex/config.toml");
+        let project = root.join("work/.codex/config.toml");
+        write(&base, off);
+        write(&root.join("codex/strict.config.toml"), on);
+
+        // Off in every layer that names it: it runs nothing.
+        let i = inspect_args(&root, &[]);
+        assert!(i.reasons.is_empty(), "{:?}", i.reasons);
+        assert_eq!(i.sources.len(), 1, "{:?}", i.sources);
+        let i = inspect_args(&root, &["-c", "plugins.extra.enabled=false"]);
+        assert!(i.reasons.is_empty(), "{:?}", i.reasons);
+
+        for args in [
+            &["-p", "strict"][..],
+            &["-c", "plugins.extra.enabled=true"],
+            &["-c", "\"plugins\".\"extra\".enabled=true"],
+        ] {
+            let i = inspect_args(&root, args);
+            assert!(i.external_hooks(), "{args:?}: {:?}", i.reasons);
+            assert!(gated_classes_are_unknown(&i), "{args:?}");
+        }
+
+        // Either way round between the user's config and a project's.
+        write(&project, on);
+        assert!(inspect_args(&root, &[]).external_hooks());
+        write(&base, on);
+        write(&project, off);
+        assert!(inspect_args(&root, &[]).external_hooks());
+
+        // A plugin that only a pair turns on is a source, as in a file.
+        fs::remove_file(&base).unwrap();
+        fs::remove_file(&project).unwrap();
+        let i = inspect_args(&root, &["-c", "plugins.a@b.enabled=true"]);
+        assert_eq!(i.sources.len(), 1, "{:?}", i.sources);
+        assert_eq!(i.sources[0].path, "command line#plugins.a@b");
+        assert!(!i.sources[0].inspected);
         let _ = fs::remove_dir_all(&root);
     }
 

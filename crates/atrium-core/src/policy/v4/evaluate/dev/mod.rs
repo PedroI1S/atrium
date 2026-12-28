@@ -431,16 +431,20 @@ pub(super) fn check_command_noting_cd(
     }
     if !units.is_empty() && !m.is_exhausted() {
         let seen = RawUnits::of(&checked, m);
-        let mut conv = Vec::with_capacity(units.len().min(shell::MAX_UNITS + 1));
+        // charged as it grows, before the memory is taken (§8; issue 48): the
+        // units a raw text covers take no room
+        let mut conv = vec![];
         for u in units.iter().take(shell::MAX_UNITS + 1) {
-            match convert(u, literal, m) {
-                Some(c) => {
-                    if !seen.covers(&c, m) {
-                        conv.push(c);
-                    }
-                }
-                None => return finish(m),
+            let Some(c) = convert(u, literal, m) else {
+                return finish(m);
+            };
+            if seen.covers(&c, m) {
+                continue;
             }
+            if grow(&mut conv, m) {
+                return finish(m);
+            }
+            conv.push(c);
         }
         if conv.is_empty() {
             return finish(m);

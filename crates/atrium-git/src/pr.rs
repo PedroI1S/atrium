@@ -33,7 +33,9 @@ impl Git {
         if req.draft {
             command.arg("--draft");
         }
-        let output: Output = self.execute(ctx, wt, command, None, &[], None).await?;
+        let output: Output = self
+            .execute(ctx, wt, command, Default::default(), &[], None)
+            .await?;
         let url = String::from_utf8(output.bytes)
             .map_err(|_| GitError::Unknown("PR returned invalid URL".into()))?;
         let url = url.trim();

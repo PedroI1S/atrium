@@ -1,7 +1,6 @@
 //! M1-02: store (contract §7).
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1558,19 +1557,19 @@ async fn three_million_token_stream_appends_and_closes() {
     let store = fx.open().await;
     let (t, inc) = started_thread(&store).await;
     let pid = std::process::id();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let (mut rss, mut fp) = (0, 0);
-            while !stop.load(Ordering::Relaxed) {
-                rss = rss.max(rss_kib(pid));
-                fp = fp.max(footprint_kib(pid));
-                std::thread::sleep(std::time::Duration::from_millis(250));
+    // The sampler runs until `sampling` is dropped, also when the test fails.
+    let (sampling, stopped) = std::sync::mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let (mut rss, mut fp) = (0, 0);
+        let pause = std::time::Duration::from_millis(250);
+        loop {
+            rss = rss.max(rss_kib(pid));
+            fp = fp.max(footprint_kib(pid));
+            if stopped.recv_timeout(pause) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return (rss, fp);
             }
-            (rss, fp)
-        })
-    };
+        }
+    });
     let before = rss_kib(pid);
     let started = std::time::Instant::now();
     const TOTAL: u64 = 3_000_000;
@@ -1597,7 +1596,20 @@ async fn three_million_token_stream_appends_and_closes() {
         assert_eq!(stored.len() as u64, BATCH);
     }
     let appended = started.elapsed();
+    // Asking what is open costs the open items, not the history: it must not
+    // read a single stored event. While `events` is away, a read of it fails.
+    let history = rusqlite::Connection::open(fx.path()).unwrap();
+    history
+        .busy_timeout(std::time::Duration::from_secs(60))
+        .unwrap();
+    let rename = |from: &str, to: &str| {
+        history
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("events", "events_away");
     let open = store.open_items(&t, inc).await.unwrap();
+    rename("events_away", "events");
     let m = &open.messages[0];
     assert_eq!((m.deltas, m.chars), (TOTAL, chars));
     let sha: String = hasher
@@ -1639,7 +1651,7 @@ async fn three_million_token_stream_appends_and_closes() {
     assert_eq!(store.integrity_errors(), 0);
     assert_eq!(store.open_items(&t, inc).await.unwrap(), Default::default());
     let closed = started.elapsed();
-    stop.store(true, Ordering::Relaxed);
+    drop(sampling);
     let (peak_rss, peak_fp) = sampler.join().unwrap();
     eprintln!(
         "3M-stream: appended in {appended:.1?}, closed at {closed:.1?}; RSS before {} MiB, \
@@ -1649,11 +1661,9 @@ async fn three_million_token_stream_appends_and_closes() {
         peak_fp / 1024,
         rss_kib(pid) / 1024
     );
-    // The closing step is O(open items): the open-items query is instant even now.
-    let t0 = std::time::Instant::now();
-    store.open_items(&t, inc).await.unwrap();
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
-    let _: &Path = fx.dir.path();
+    // The same with nothing open any more.
+    rename("events", "events_away");
+    assert_eq!(store.open_items(&t, inc).await.unwrap(), Default::default());
 }
 
 #[tokio::test]
@@ -2032,7 +2042,7 @@ async fn unfinished_incarnations_lists_open_current_incarnations_archived_or_not
     let fx = Fixture::new();
     let store = fx.open().await;
 
-    // Incarnation 0 and zero-event incarnations are omitted.
+    // Incarnation 0 and a listed thread's zero-event incarnation are omitted.
     let unstarted = store.create_thread(new_thread()).await.unwrap().thread_id;
     let (_zero_events, _) = started_thread(&store).await;
     assert!(store.unfinished_incarnations().await.unwrap().is_empty());
@@ -2145,6 +2155,63 @@ async fn unfinished_incarnations_lists_open_current_incarnations_archived_or_not
         )
         .unwrap();
     assert_eq!(b_process, None);
+}
+
+/// #66: `threads` leaves an archived thread out, so its incarnation without
+/// events is listed here, until its `SessionEnded` is stored.
+#[tokio::test]
+async fn unfinished_incarnations_lists_an_archived_incarnation_without_events() {
+    let fx = Fixture::new();
+    let store = fx.open().await;
+    let over = |seq| {
+        vec![env(
+            seq,
+            AgentEvent::SessionEnded {
+                exit_code: None,
+                reason: None,
+            },
+        )]
+    };
+
+    // Archived, but it never had a session.
+    let unstarted = store.create_thread(new_thread()).await.unwrap().thread_id;
+    store.archive(&unstarted).await.unwrap();
+    // Archived, and its session is over.
+    let (closed, inc) = started_thread(&store).await;
+    store.append(&closed, inc, over(0)).await.unwrap();
+    store.archive(&closed).await.unwrap();
+    assert!(store.unfinished_incarnations().await.unwrap().is_empty());
+
+    // Listed only once it is archived.
+    let (a, ai) = started_thread(&store).await;
+    assert!(store.unfinished_incarnations().await.unwrap().is_empty());
+    store.archive(&a).await.unwrap();
+    let expected = vec![(a.clone(), ai)];
+    assert_eq!(store.unfinished_incarnations().await.unwrap(), expected);
+
+    // A recovery that failed before the closing events is tried again.
+    store
+        .signal(
+            &a,
+            Signal::Recovered {
+                cleanup: Cleanup::Unverified,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.unfinished_incarnations().await.unwrap(), expected);
+    store.append(&a, ai, over(0)).await.unwrap();
+    assert!(store.unfinished_incarnations().await.unwrap().is_empty());
+
+    // The events of an incarnation before don't count for the current one.
+    let (b, bi) = started_thread(&store).await;
+    store.append(&b, bi, over(0)).await.unwrap();
+    let next = store.begin_incarnation(&b).await.unwrap();
+    store.archive(&b).await.unwrap();
+    assert_eq!(
+        store.unfinished_incarnations().await.unwrap(),
+        vec![(b.clone(), next)]
+    );
 }
 
 #[tokio::test]

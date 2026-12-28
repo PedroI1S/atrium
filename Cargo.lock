@@ -90,6 +90,7 @@ dependencies = [
  "atrium-host",
  "atrium-protocol",
  "globset",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

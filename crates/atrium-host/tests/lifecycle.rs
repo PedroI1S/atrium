@@ -1,8 +1,10 @@
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use atrium_host::lifecycle::{
     InstanceLock, LifecycleError, Paths, default_paths, install_keep_running, remove_keep_running,
@@ -488,6 +490,234 @@ fn default_paths_and_keep_running_service_use_temporary_home_and_xdg_only() {
             "real HOME LaunchAgents must never be touched by tests"
         );
     }
+}
+
+/// For what a busy machine may take long to do.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A `startup_wait` that no test waits for: longer than [`PATIENCE`].
+const FOREVER: Duration = Duration::from_secs(600);
+
+/// How long a call that must go on waiting is watched. A slow machine can
+/// only hide a wrong answer here, never make a right one fail.
+const WATCHED: Duration = Duration::from_millis(200);
+
+/// The most questions for a daemon that comes up during a start. The system
+/// changes its socket file once more while `bind` runs, so two are right, and
+/// one is to spare. A question at every poll makes well over ten in
+/// [`WATCHED`].
+const FEW: usize = 3;
+
+/// Not a test by itself: the process that [`Start`] runs as the daemon. It
+/// does what the test tells it, one byte at a time, and goes with the test.
+#[test]
+fn scripted_daemon() {
+    use std::io::Read;
+    let Some(folder) = std::env::var_os("ATRIUM_SCRIPTED_DAEMON").map(PathBuf::from) else {
+        return;
+    };
+    let mut orders = UnixStream::connect(folder.join("orders")).expect("connect to the test");
+    let mut listener = None;
+    let mut order = [0];
+    while orders.read_exact(&mut order).is_ok() {
+        match order[0] {
+            b'l' => {
+                let socket = folder.join("daemon.sock");
+                let _ = std::fs::remove_file(&socket);
+                listener = Some(UnixListener::bind(&socket).expect("bind"));
+            }
+            b'f' => {
+                eprintln!("atriumd: refused: bad runtime dir");
+                std::process::exit(1);
+            }
+            other => panic!("unknown order {other}"),
+        }
+    }
+    drop(listener);
+    std::process::exit(0);
+}
+
+/// The next connection. Leaves `listener` non-blocking.
+fn accept(listener: &UnixListener) -> UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let began = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("accept: {e}"),
+        }
+        assert!(began.elapsed() < PATIENCE, "nobody connected");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A call of `spawn_detached_wait` in a thread, and the daemon it started.
+struct Start {
+    orders: UnixStream,
+    /// With how long the call took.
+    answer: Receiver<(std::io::Result<u32>, Duration)>,
+}
+
+impl Start {
+    /// Returns once the daemon runs and waits for orders.
+    fn new(folder: &Path, startup_wait: Duration) -> Self {
+        let listener = UnixListener::bind(folder.join("orders")).expect("bind orders");
+        let (send, answer) = channel();
+        let args = [
+            format!("ATRIUM_SCRIPTED_DAEMON={}", folder.display()),
+            std::env::current_exe().unwrap().display().to_string(),
+            "--exact".into(),
+            "scripted_daemon".into(),
+            "--nocapture".into(),
+        ];
+        let folder = folder.to_path_buf();
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            let answer = spawn_detached_wait(
+                Path::new("env"),
+                &args,
+                &folder.join("daemon.log"),
+                &folder.join("daemon.sock"),
+                startup_wait,
+            );
+            let _ = send.send((answer, began.elapsed()));
+        });
+        Self {
+            orders: accept(&listener),
+            answer,
+        }
+    }
+
+    fn order(&mut self, order: u8) {
+        std::io::Write::write_all(&mut self.orders, &[order]).expect("the daemon runs");
+    }
+
+    fn still_waits(&self, when: &str) {
+        if let Ok((answer, _)) = self.answer.recv_timeout(WATCHED) {
+            panic!("{when}: answered {answer:?} for a daemon that isn't ready");
+        }
+    }
+
+    fn answer(&self) -> (std::io::Result<u32>, Duration) {
+        self.answer.recv_timeout(PATIENCE).expect("an answer")
+    }
+}
+
+/// What a daemon that crashed leaves behind.
+fn leave_socket_file(socket: &Path) {
+    drop(UnixListener::bind(socket).expect("bind the old socket"));
+    assert!(socket.exists());
+}
+
+/// #82: the old file says nothing about the new daemon, whether it stays or a
+/// daemon that is ending removes it meanwhile.
+#[test]
+fn an_old_socket_file_is_not_the_new_daemon_being_ready() {
+    for removed in [false, true] {
+        for fails in [false, true] {
+            let case = format!("removed: {removed}, fails: {fails}");
+            let tmp = TempDir::new("old-socket");
+            let socket = tmp.path().join("daemon.sock");
+            leave_socket_file(&socket);
+            let mut start = Start::new(tmp.path(), FOREVER);
+            start.still_waits(&case);
+            if removed {
+                std::fs::remove_file(&socket).unwrap();
+                start.still_waits(&case);
+            }
+            if fails {
+                start.order(b'f');
+                let error = start.answer().0.expect_err(&case).to_string();
+                assert!(
+                    error.contains("refused: bad runtime dir"),
+                    "{case}: {error}"
+                );
+                assert_eq!(socket.exists(), !removed, "{case}");
+            } else {
+                start.order(b'l');
+                start.answer().0.expect(&case);
+                UnixStream::connect(&socket).expect("the new daemon listens");
+            }
+        }
+    }
+}
+
+/// #82: a daemon that lives and doesn't listen in time is no error, and the
+/// old file doesn't cut the wait short.
+#[test]
+fn a_daemon_that_never_listens_is_waited_for_despite_an_old_socket_file() {
+    let tmp = TempDir::new("never-listens");
+    leave_socket_file(&tmp.path().join("daemon.sock"));
+    let startup_wait = Duration::from_millis(300);
+    let start = Start::new(tmp.path(), startup_wait);
+    let (answer, took) = start.answer();
+    answer.expect("it is alive");
+    assert!(took >= startup_wait, "answered after {took:?}");
+}
+
+/// #82: another daemon may listen while the new one starts. It isn't the new
+/// one. One that was there before is never asked who it is, since it may be
+/// full; one that comes up meanwhile isn't asked at every poll.
+#[test]
+fn a_socket_of_another_daemon_is_not_the_new_one_being_ready() {
+    let tmp = TempDir::new("other-daemon");
+    let socket = tmp.path().join("daemon.sock");
+    let before = UnixListener::bind(&socket).expect("bind the daemon from before");
+    before.set_nonblocking(true).unwrap();
+    let mut start = Start::new(tmp.path(), FOREVER);
+    start.still_waits("a daemon from before listens");
+    // Strict: its file was finished before the start, and is still there.
+    assert!(before.accept().is_err(), "the one from before was asked");
+
+    drop(before);
+    std::fs::remove_file(&socket).unwrap();
+    let during = UnixListener::bind(&socket).expect("bind the daemon that comes up");
+    // Kept open: macOS names nobody once this end has closed.
+    let _asked = accept(&during);
+    start.still_waits("a daemon that came up listens");
+    let asked = 1 + std::iter::from_fn(|| during.accept().ok()).count();
+    assert!(asked <= FEW, "asked {asked} times");
+
+    // It ends, and the new one takes its place.
+    drop(during);
+    start.still_waits("the other daemon has ended");
+    start.order(b'l');
+    start.answer().0.expect("the new daemon listens");
+}
+
+/// #82: a full daemon closes a connection at once, and macOS then doesn't say
+/// whose it was. It isn't asked at every poll all the same. The system may
+/// still be quick enough to name it, so this takes several rounds.
+#[test]
+fn another_daemon_that_closes_at_once_is_not_asked_at_every_poll() {
+    let tmp = TempDir::new("closes-at-once");
+    let socket = tmp.path().join("daemon.sock");
+    let mut start = Start::new(tmp.path(), FOREVER);
+    for round in 0..5 {
+        let _ = std::fs::remove_file(&socket);
+        let other = UnixListener::bind(&socket).expect("bind the other daemon");
+        other.set_nonblocking(true).unwrap();
+        let began = Instant::now();
+        let mut asked = 0;
+        let mut first: Option<Instant> = None;
+        // Without a sleep, to close every one before its name is asked: one
+        // that waits to be accepted has a name.
+        while first.is_none_or(|first| first.elapsed() < WATCHED) {
+            if other.accept().is_ok() {
+                asked += 1;
+                first.get_or_insert_with(Instant::now);
+            }
+            assert!(
+                first.is_some() || began.elapsed() < PATIENCE,
+                "round {round}: never asked"
+            );
+            std::thread::yield_now();
+        }
+        assert!(asked <= FEW, "round {round}: asked {asked} times");
+    }
+    start.order(b'l');
+    start.answer().0.expect("the new daemon listens");
 }
 
 #[test]

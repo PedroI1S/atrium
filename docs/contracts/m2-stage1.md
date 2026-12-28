@@ -98,7 +98,7 @@ Status: **frozen 2026-12-13 (draft 8, D-245).** Changes go through `change-reque
 
 Rules for the types below:
 - **Protocol types** (§3.1–3.4, including `CheckDef` and `RunConfig`) are `Serialize`/`Deserialize`, with `specta::Type` behind `ts`, as in M1.
-- **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
+- **Persisted records** (§3.6, and `ProcessOwner`, `ProcessIdentity`, `KernelId`, `WorktreeOp`, `LeafId` inside them) are `Serialize`/`Deserialize` (stored as JSON columns where they aren't plain columns), without `specta`.
 - **Runtime types** are neither: `CancelToken`, `GitCtx`, `Repo`, `RepoInfo`, `OwnedTree`, `BranchDelete`, `WorktreeEntry`, `PushSpec`, `MergeSpec`, `GitError`, `PtySpec`, `Pty`, `DaemonInstall`, `VerifiedDaemon`, `RunnerConfig`, `RunRequest`, `StartDecision`, `RunError`, `AtriumToml`, `WorktreeConfig`, `Runner` and the traits.
 - Enums with data use `#[serde(tag = "type", rename_all = "snake_case")]`.
 - Ids are transparent strings: a prefix plus 16 lowercase hex digits from a CSPRNG. The prefixes are `ws_`, `rt_`, `wt_`, `run_`, `term_`, `op_`, `blk_` and `pv_`.
@@ -287,7 +287,13 @@ ResizeTerminal { terminal_id, cols, rows } / DetachStream { stream_id: u32 } / C
 ### 3.5 Crate interfaces used by another task
 
 ```rust
-// atrium_host::supervise (new items; M1's spawn_group / terminate / kill_recorded unchanged)
+// atrium_host::supervise (new items; M1's spawn_group / terminate / kill_recorded keep their signatures)
+/// What the kernel gives to one process only, and what that process keeps when it runs another program (#117; the rule is in `m1.md` §10).
+/// `ProcessIdentity` gains `#[serde(default, skip_serializing_if = "Option::is_none")] pub kernel_id: Option<KernelId>`. Only `spawn_group`,
+/// `spawn_recorded` and `Pty::spawn` fill it, while the child is unreaped; if the number can't be read, it is `None` and the spawn still succeeds.
+/// `None` also in an older record, and where the system has no such number. `identify` always leaves it `None`: whoever writes a newer `identify`
+/// over a record must copy the record's `kernel_id` into it, or the write erases it; whoever compares the two must leave the field out.
+pub struct KernelId { pub boot: String /* Linux `boot_id`, macOS `kern.bootsessionuuid` */, pub number: u64 /* macOS `p_uniqueid`; Linux 6.9 or later, 64-bit: the inode of a pidfd */ }
 pub struct ProcessId(pub i64);
 #[derive(Clone, Default)] pub struct CancelToken(/* Arc<tokio::sync::watch::Sender<bool>> */);
 impl CancelToken { pub fn cancel(&self); pub fn is_cancelled(&self) -> bool; pub async fn cancelled(&self); }
@@ -414,6 +420,9 @@ impl Runner {
 pub trait RunSink: Send + Sync {
     /// Order per run, each awaited before the next: may_start → fingerprint (before) → updated(Running)
     /// → [per check: updated(check Running) → output* → updated(check done)] → fingerprint (after) → updated(Finished).
+    /// A failed `updated` pauses the runner. After the pause, `may_start` is asked again before the next check process
+    /// (`prepare` included) of a run whose `Start` was asked for before it, also of a running one. No fingerprint (after)
+    /// if the run started no check process.
     fn may_start(&self, run: &CheckRunId, worktree: &WorktreeId, slot: u32, config_sha256: &str) -> BoxFuture<'_, StartDecision>;
     /// Ok only once persisted. Err: the runner stops the run's processes (S13), starts nothing more until `wake`,
     /// and leaves the stored row as it was; recovery finishes it Interrupted.
@@ -424,7 +433,9 @@ pub trait RunSink: Send + Sync {
 }
 ```
 
-`Hold` keeps the run queued until `wake`. `Reject` finishes it `Error`.
+`Hold` keeps a queued run queued until `wake`. `Reject` finishes it `Error`.
+
+For a run that is already running (#99), `Hold` keeps it running, in its slot, without a process or a process record, until `wake`; a cancel or `shutdown` ends the wait. `Reject` ends its current check and the run as `Error`. S2's four conditions decide here too. That the daemon starts no new runs while it waits for running turns to finish before it stops (`WhenIdle`, `SIGTERM`) is no reason to hold a run that is already running. Once it is stopping, S13 allows no new check process, and `Hold` is right for every run.
 
 ### 3.6 Store (`atrium-core`; `Store::workspaces() -> Arc<dyn WorkspaceStore>`)
 
@@ -568,7 +579,7 @@ Presets that can't be chosen:
   - untrusted bytes: `Untrusted`;
   - an empty selection or an unknown check name: `Invalid`.
 - **What a run executes:** exactly its stored `RunConfig`.
-- **At start**, `may_start` checks four things:
+- **At start**, and when asked again after a pause (§3.5), `may_start` checks four things:
   - the root's trusted hash still equals the run's; otherwise `Reject` ("configuration changed since it was queued");
   - the folder of an `Owned` worktree is still that worktree (S7, Use); otherwise `Reject`, with the reason;
   - no block covers the run's worktree, root or slot; otherwise `Hold`;
@@ -792,7 +803,7 @@ After the spawn, git's own nonzero exit gives `Failed`. Anything else that isn't
   5. `clear` after a verified-empty group or session.
 
   A failing `confirm` kills the group, and the operation fails with `Record` (a push with `Unknown`, S4; a commit or merge that landed all the same is the success that S5 or S6 can prove).
-- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`).
+- **At start:** every row is handled with `kill_recorded` (or `kill_recorded_session`): `Verified` clears it; `Unverified`, or a row with no identity (a crash between `intent` and `confirm`), is retired with its blocks (`process_retire_unverified`). A process that has run another program since it was recorded is still the recorded one if its pid, group, start time and `KernelId` match (`m1.md` §10).
 - **Disposition:** a process row exists only while its cleanup is pending. Once retired unverified, the uncertainty lives only in its blocks, one per affected resource, each acknowledged on its own. A restart never recreates a block that was acknowledged, and never claims a verified cleanup that didn't happen.
 - **What an unverified cleanup blocks** (persisted `CleanupUnverified` blocks):
   - for a check: its worktree, its root and its slot;
@@ -1086,7 +1097,7 @@ That makes **20 tasks**.
 5. run `prepare` as result 0;
 6. run each check under `/bin/sh -c`, with stdin `/dev/null`, one pipe for output, the daemon's environment without `ATRIUM_*` plus the `ATRIUM_*` run variables and the config's `env`;
 7. on timeout, SIGTERM then SIGKILL after `CHECK_KILL_GRACE` for the whole group: `request_stop`, then `wait_group_exited` for at most that long, then `terminate` with no grace. Take the exit code or signal from `wait_exited`;
-8. compute `changed_during_run` from the before and after fingerprints, or `None` if either one failed;
+8. compute `changed_during_run` from the before and after fingerprints, or `None` if either one failed or the run started no check process;
 9. follow S8, S13, S15 and the `RunSink` order;
 10. keep two runners with distinct `RunnerConfig.data_dir`s in one process fully apart: logs, slot folders and markers.
 

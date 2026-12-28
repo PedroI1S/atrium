@@ -1,8 +1,9 @@
 //! M1-13: fuzz-style tests of the policy. Random command lines from a hostile
 //! alphabet (no panic, no hang, nothing sensitive reaches Allow), and random
 //! spellings of sensitive paths inside random command shapes (always a hard
-//! deny). Deterministic (fixed seeds; `ATRIUM_FUZZ_ITERS` raises the count),
-//! bounded to about a minute on a CI runner.
+//! deny). Deterministic (fixed seeds; `ATRIUM_FUZZ_ITERS` raises the count).
+//! About a minute on a CI runner, longer on a busy machine: only a single
+//! check has a time limit.
 //!
 //! No `proptest` dependency: the crate's `Cargo.toml` isn't this task's, so a
 //! small xorshift generator does the same job.
@@ -41,6 +42,20 @@ fn iters(default: usize) -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// `check`, one check of `line`, which takes milliseconds: over a minute is a
+/// blowup, on a busy machine too. The limit is for each check, not for a whole
+/// test, whose many quick lines add up to minutes on such a machine (issue 94).
+/// It catches a gross blowup; the guards in `policy.rs` catch superlinear
+/// growth.
+#[track_caller]
+fn not_hanging<T>(line: &str, check: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let answer = check();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{line:?} took {took:?}");
+    answer
 }
 
 fn allow_everything() -> Vec<atrium_protocol::policy::Rule> {
@@ -204,14 +219,15 @@ fn random_hostile_lines_never_panic_and_nothing_sensitive_is_allowed() {
     let env = Env::home();
     let any = allow_everything();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let started = Instant::now();
     let n = iters(40_000);
     let mut allowed = 0usize;
     for i in 0..n {
         let len = rng.below(16) + 1;
         let line: String = (0..len).map(|_| *rng.pick(ALPHABET)).collect();
         // Home, no rules
-        let v = env.eval_check(&cmd_check(&line), &[], Preset::Home);
+        let v = not_hanging(&line, || {
+            env.eval_check(&cmd_check(&line), &[], Preset::Home)
+        });
         if matches!(v, PolicyVerdict::Allow { .. }) {
             allowed += 1;
             assert!(
@@ -224,12 +240,14 @@ fn random_hostile_lines_never_panic_and_nothing_sensitive_is_allowed() {
         let mut c = cmd_check(&line);
         c.subject = ToolSubject::Unknown;
         c.input = serde_json::json!({ "x": line });
-        let u = env.eval_check(&c, &any, Preset::Home);
+        let u = not_hanging(&line, || env.eval_check(&c, &any, Preset::Home));
         assert!(
             !matches!(u, PolicyVerdict::Allow { .. }),
             "iteration {i}: an Unknown subject reached Allow for {line:?}"
         );
-        let w = env.eval_check(&cmd_check(&line), &any, Preset::Home);
+        let w = not_hanging(&line, || {
+            env.eval_check(&cmd_check(&line), &any, Preset::Home)
+        });
         if matches!(v, PolicyVerdict::HardDeny { .. }) {
             assert!(
                 matches!(w, PolicyVerdict::HardDeny { .. }),
@@ -238,17 +256,10 @@ fn random_hostile_lines_never_panic_and_nothing_sensitive_is_allowed() {
             );
         }
         // parse_command is the rules' view: it must not panic either
-        let _ = atrium_core::policy::parse_command(&line, std::path::Path::new("/h/u"));
+        let _ = not_hanging(&line, || {
+            atrium_core::policy::parse_command(&line, std::path::Path::new("/h/u"))
+        });
     }
-    // a debug-build wall-clock bound with room for a loaded machine (M1-13
-    // re-review minor 1); `policy.rs`'s `pipe_to_shell_fan_out_is_linear_and_denied` is
-    // the guard against a blowup. The same code took from 40 to 63 s on
-    // GitHub's Linux runners on one day (M2S1-06)
-    assert!(
-        started.elapsed().as_secs() < 240,
-        "too slow: {:?}",
-        started.elapsed()
-    );
     // the alphabet reaches Allow now and then (plain `ls`, `cat x`): the
     // oracle above was exercised
     assert!(
@@ -476,7 +487,6 @@ fn random_spellings_of_sensitive_paths_are_always_hard_denied() {
     let env = Env::home();
     let any = allow_everything();
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-    let started = Instant::now();
     let n = iters(30_000);
     for i in 0..n {
         let parts = *rng.pick(TARGETS);
@@ -497,9 +507,15 @@ fn random_spellings_of_sensitive_paths_are_always_hard_denied() {
             2 => format!("echo $({line})"),
             _ => line,
         };
-        let h = env.eval_check(&cmd_check(&line), &[], Preset::Home);
-        let r = env.eval_check(&cmd_check(&line), &any, Preset::Home);
-        let f = env.eval_check(&cmd_check(&line), &[], Preset::FullAccess);
+        let h = not_hanging(&line, || {
+            env.eval_check(&cmd_check(&line), &[], Preset::Home)
+        });
+        let r = not_hanging(&line, || {
+            env.eval_check(&cmd_check(&line), &any, Preset::Home)
+        });
+        let f = not_hanging(&line, || {
+            env.eval_check(&cmd_check(&line), &[], Preset::FullAccess)
+        });
         for (label, v) in [("home", &h), ("any-rule", &r), ("full-access", &f)] {
             assert!(
                 matches!(v, PolicyVerdict::HardDeny { .. }),
@@ -508,16 +524,6 @@ fn random_spellings_of_sensitive_paths_are_always_hard_denied() {
             );
         }
     }
-    // A debug-build wall-clock bound with room for a loaded machine (N21,
-    // D-192): it catches a gross blowup, not a regression of a few seconds.
-    // At 40 s it failed under ordinary load on a 4-core Linux machine (42.9 s
-    // while other builds ran; ~21–26 s quiet). The linearity guards in
-    // `policy.rs` catch superlinear growth.
-    assert!(
-        started.elapsed().as_secs() < 120,
-        "too slow: {:?}",
-        started.elapsed()
-    );
 }
 
 // ---------------------------------------------------------------------------

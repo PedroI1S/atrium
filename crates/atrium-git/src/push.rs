@@ -1,5 +1,5 @@
 use crate::{Git, GitCtx, GitError, PushSpec, runner::args};
-use atrium_protocol::limits::{MAX_PATH_BYTES, MAX_REMOTE_NAME_BYTES};
+use atrium_protocol::limits::{MAX_PATH_BYTES, MAX_REF_BYTES, MAX_REMOTE_NAME_BYTES};
 use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
@@ -51,6 +51,13 @@ impl Git {
             .await?
             .ok_or_else(|| pre("detached HEAD"))?;
         self.check_branch(ctx, wt, &branch).await?;
+        let dest_ref = format!("refs/heads/{branch}");
+        if dest_ref.len() > MAX_REF_BYTES {
+            return Err(GitError::Invalid(format!(
+                "the branch name is too long to push: with refs/heads/ it has more than \
+                 {MAX_REF_BYTES} bytes"
+            )));
+        }
         let commit = self
             .head(ctx, wt)
             .await?
@@ -167,7 +174,7 @@ impl Git {
             None
         };
         let spec = PushSpec {
-            dest_ref: format!("refs/heads/{branch}"),
+            dest_ref,
             branch,
             commit,
             remote,

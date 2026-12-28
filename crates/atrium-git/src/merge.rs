@@ -47,12 +47,8 @@ impl Git {
         if !info.is_main {
             return Err(GitError::NotMainWorktree);
         }
-        let branch_commit = self
-            .resolve_at(ctx, main, &format!("refs/heads/{branch}"))
-            .await?;
-        let into_commit = self
-            .resolve_at(ctx, main, &format!("refs/heads/{into}"))
-            .await?;
+        let branch_commit = self.branch_tip(ctx, main, branch).await?;
+        let into_commit = self.branch_tip(ctx, main, into).await?;
         let mut blockers = vec![];
         if info.branch.as_deref() != Some(into) || info.head.as_deref() != Some(&into_commit) {
             blockers.push("main checkout is not on the target branch".into());
@@ -111,7 +107,9 @@ impl Git {
                 &spec.branch_commit,
             ]),
         };
-        let (ending, result) = self.run_write(ctx, main, &argv, true, None).await;
+        let (ending, result) = self
+            .run_write(ctx, main, &argv, true, Default::default())
+            .await;
         let cleanup = cleanup_ctx(ctx);
         let path = self
             .path_to_head(&cleanup, main, Some(&spec.into_commit))

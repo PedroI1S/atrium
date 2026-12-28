@@ -2,6 +2,16 @@
 
 > **Orchestrator: read this whole file at the start of every session, and again after a context compaction**, together with [`WORKFLOW.md`](../WORKFLOW.md). It is Rodrigo's workspace configuration and **overrides** the shared defaults in `CLAUDE.md`, `PLAN.md` §8 and `docs/agents/` where they conflict. Only the file of the person whose session this is applies.
 
+## Short orchestrator sessions
+
+Rodrigo's rule, 2026-12-20. Every call reads the session's whole context again, so a long session uses up the 5-hour and weekly limits. In the 8 days before this rule, about 97% of what the orchestrator read was context it had read before.
+
+- **One session, one task:** an issue, or one stage or review round of a large one. Don't take up the next task in the same session.
+- **End at the first good point:** a pull request is merged, a review round is dealt with and pushed, or only another person or a usage limit can move the work on. Don't wait for the context to fill up. If it is compacted, finish the step in hand and end there.
+- **Before ending,** follow *Ending a session* in `WORKFLOW.md`. The comment on the issue must be enough to go on from, without this conversation.
+- **Then tell Rodrigo** that it is a good point to stop, and give the one line to start the next session with (after `/clear`, or on another machine). Only Rodrigo can start it.
+- **If Rodrigo is away** and has already given the go for more work, go on instead of leaving it idle, and end at the first good point after Rodrigo is back.
+
 ## Orchestrator rules
 
 `WORKFLOW.md` has the rules for issues, pull requests, merging and decisions. These also hold:

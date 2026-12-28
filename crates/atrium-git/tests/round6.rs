@@ -2,6 +2,7 @@
 mod support;
 use atrium_git::{Git, GitError};
 use atrium_protocol::git::{DiffContext, DiffScope, FileStatus};
+use atrium_protocol::limits::COMMAND_DEADLINE;
 use std::ffi::OsString;
 use std::time::{Duration, Instant};
 use support::{Fixture, changed_lines, executable, wait_for};
@@ -760,69 +761,113 @@ async fn relative_path_filter_covers_both_scopes_real_index_deadline_and_cancel(
 
     // Deadline honored during filter execution.
     {
-        let f_dead = Fixture::new();
-        executable(
-            &f_dead.path().join("hooks/bin/slowfilter"),
-            "#!/bin/sh\nsleep 10\ncat\n",
-        );
-        f_dead.write(".gitattributes", "*.dat filter=slow\n");
-        f_dead.cmd(&["config", "filter.slow.clean", "slowfilter"]);
-        f_dead.cmd(&["config", "filter.slow.required", "true"]);
-        f_dead.write("a.dat", "hello\n");
-        let git = git_with_env(
-            &f_dead,
-            None,
-            &[("PATH", OsString::from("hooks/bin:/usr/bin:/bin"))],
-        );
-        let mut ctx = f_dead.ctx.clone();
-        ctx.deadline = Instant::now() + Duration::from_millis(250);
-        let started = Instant::now();
-        let res = git
-            .diff_summary(&ctx, f_dead.path(), DiffScope::Uncommitted, None)
-            .await;
-        assert!(
-            matches!(res, Err(GitError::Timeout { .. } | GitError::Deadline)),
-            "expected timeout/deadline, got {res:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(3));
+        let (f_dead, git, marker) = endless_filter();
+        let trying = Instant::now();
+        let mut patience = Duration::from_millis(250);
+        loop {
+            let _ = std::fs::remove_file(&marker);
+            let started = Instant::now();
+            let mut ctx = f_dead.ctx.clone();
+            ctx.deadline = started + patience;
+            let op = git.diff_summary(&ctx, f_dead.path(), DiffScope::Uncommitted, None);
+            // The filter never ends, and nothing else ends the command if no
+            // deadline is honored at all.
+            let res = tokio::time::timeout(TRYING, op)
+                .await
+                .expect("a diff past its deadline never answered");
+            let took = started.elapsed();
+            assert!(
+                matches!(res, Err(GitError::Timeout { .. } | GitError::Deadline)),
+                "expected timeout/deadline, got {res:?}"
+            );
+            let filtering = marker.exists();
+            if filtering && took < COMMAND_DEADLINE.min(patience + STOP_GRACE) {
+                break;
+            }
+            assert!(
+                trying.elapsed() < TRYING,
+                "with a deadline of {patience:?} the answer took {took:?} \
+                 (filter started: {filtering})"
+            );
+            if !filtering {
+                patience = (patience * 2).min(COMMAND_DEADLINE / 2);
+            }
+        }
     }
 
     // Cancellation honored during filter execution.
     {
-        let f_cancel = Fixture::new();
-        let marker = f_cancel.path().join("hooks/filter-started");
-        executable(
-            &f_cancel.path().join("hooks/bin/slowfilter"),
-            format!(
-                "#!/bin/sh\n: > \"{}\"\nwhile :; do sleep 0.05; done\n",
-                marker.display()
-            ),
-        );
-        f_cancel.write(".gitattributes", "*.dat filter=slow\n");
-        f_cancel.cmd(&["config", "filter.slow.clean", "slowfilter"]);
-        f_cancel.cmd(&["config", "filter.slow.required", "true"]);
-        f_cancel.write("a.dat", "hello\n");
-        let git = git_with_env(
-            &f_cancel,
-            None,
-            &[("PATH", OsString::from("hooks/bin:/usr/bin:/bin"))],
-        );
-        let ctx = f_cancel.ctx.clone();
-        let cancel = ctx.cancel.clone();
-        let started = Instant::now();
-        let op = git.diff_summary(&ctx, f_cancel.path(), DiffScope::Uncommitted, None);
-        tokio::pin!(op);
-        let res = tokio::select! {
-            res = &mut op => panic!("diff ended before filter marker: {res:?}"),
-            () = wait_for(&marker) => {
-                cancel.cancel();
-                op.await
+        let (f_cancel, git, marker) = endless_filter();
+        let trying = Instant::now();
+        loop {
+            let _ = std::fs::remove_file(&marker);
+            let started = Instant::now();
+            let mut ctx = f_cancel.ctx.clone();
+            ctx.cancel = Default::default();
+            ctx.deadline = started + TRYING;
+            let cancel = ctx.cancel.clone();
+            let op = git.diff_summary(&ctx, f_cancel.path(), DiffScope::Uncommitted, None);
+            tokio::pin!(op);
+            let mut cancelled = started;
+            let res = tokio::select! {
+                res = &mut op => res,
+                () = wait_for(&marker) => {
+                    cancelled = Instant::now();
+                    cancel.cancel();
+                    op.await
+                }
+            };
+            let took = started.elapsed();
+            if took < COMMAND_DEADLINE && cancelled.elapsed() < STOP_GRACE {
+                assert!(
+                    matches!(res, Err(GitError::Cancelled { .. })),
+                    "expected Cancelled, got {res:?}"
+                );
+                break;
             }
-        };
-        assert!(
-            matches!(res, Err(GitError::Cancelled { .. })),
-            "expected Cancelled, got {res:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(3));
+            assert!(
+                trying.elapsed() < TRYING,
+                "a cancelled diff answered after {took:?}: {res:?}"
+            );
+        }
     }
+}
+
+/// How long a test tries again on a busy machine.
+///
+/// The filter of [`endless_filter`] never ends, so what ends a command is the
+/// deadline or the cancel under test, or else the product's own limit for one
+/// command (`COMMAND_DEADLINE`, 8 s). An answer before that limit shows that
+/// it was not the limit; one after it shows nothing, on a slow machine. If the
+/// deadline or the cancel is not honored, every answer comes after it. In the
+/// same way, every answer takes [`STOP_GRACE`] if the filter isn't told to stop.
+const TRYING: Duration = Duration::from_secs(120);
+
+/// How long the product waits for a git command that it told to stop
+/// (`GIT_STOP_GRACE` in `src/runner.rs`), before it kills it.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// A changed file whose clean filter leaves the marker (the path returned)
+/// once it runs, and goes on while the marker is there: so it ends with the
+/// fixture, if nothing else ended it.
+fn endless_filter() -> (Fixture, Git, std::path::PathBuf) {
+    let f = Fixture::new();
+    let marker = f.path().join("hooks/filter-started");
+    executable(
+        &f.path().join("hooks/bin/slowfilter"),
+        format!(
+            "#!/bin/sh\n: > \"{0}\"\nwhile [ -e \"{0}\" ]; do sleep 0.05; done\n",
+            marker.display()
+        ),
+    );
+    f.write(".gitattributes", "*.dat filter=slow\n");
+    f.cmd(&["config", "filter.slow.clean", "slowfilter"]);
+    f.cmd(&["config", "filter.slow.required", "true"]);
+    f.write("a.dat", "hello\n");
+    let git = git_with_env(
+        &f,
+        None,
+        &[("PATH", OsString::from("hooks/bin:/usr/bin:/bin"))],
+    );
+    (f, git, marker)
 }

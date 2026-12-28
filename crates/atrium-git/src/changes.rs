@@ -494,6 +494,7 @@ impl Git {
         } else {
             None
         };
+        // A name over its cap is left out, and the counts with it (S14).
         let upstream = if let Some(name) = self
             .optional(
                 ctx,
@@ -506,6 +507,7 @@ impl Git {
                 ],
             )
             .await?
+            .filter(|name| name.len() <= MAX_REF_BYTES)
         {
             let counts = self
                 .text(
